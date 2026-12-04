@@ -35,8 +35,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public AlbumRelease CandidateRelease;
         public List<Track> AlbumTracks = new List<Track>();
         public Dictionary<int, TrackFile> TrackFiles = new Dictionary<int, TrackFile>();
+
+        /// <summary>M29: track files of this album's tracks whose row belongs to ANOTHER album (shown, never assumed owned).</summary>
+        public Dictionary<int, TrackFile> OtherAlbumFiles = new Dictionary<int, TrackFile>();
         public List<LyricFile> AlbumLyrics = new List<LyricFile>();
         public MergePlan Plan;
+
+        /// <summary>M29: exactly the inputs the verified plan was computed from (read by the audit-only preview, never by a writer).</summary>
+        public DownloadSnapshot PlannedDownload;
+        public AlbumSnapshot PlannedAlbum;
+        public IHostQualityPolicy PlannedQuality;
         public string Blocked;
     }
 
@@ -49,38 +57,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public List<string> Notes = new List<string>();
     }
 
-    /// <summary>Quality comparison supplied by the artist's ACTUAL stock quality profile, never by format or size.</summary>
-    public sealed class StockQualityPolicy : IHostQualityPolicy
-    {
-        private readonly QualityProfile _profile;
-        private readonly Dictionary<string, QualityModel> _tokens;
-
-        public StockQualityPolicy(QualityProfile profile, Dictionary<string, QualityModel> tokens)
-        {
-            _profile = profile;
-            _tokens = tokens;
-        }
-
-        public static string Token(QualityModel quality) =>
-            $"{quality.Quality.Id}:{quality.Quality.Name}:v{quality.Revision.Version}:r{quality.Revision.Real}";
-
-        public IncomingQuality Compare(long albumId, string incomingHostQualityToken, string existingHostQualityToken)
-        {
-            if (!_tokens.TryGetValue(incomingHostQualityToken, out var incoming) || !_tokens.TryGetValue(existingHostQualityToken, out var existing))
-                return IncomingQuality.Incomparable;
-            var allowed = _profile.Items.Any(i => (i.Allowed && i.Quality?.Id == incoming.Quality.Id) ||
-                (i.Allowed && i.Items != null && i.Items.Any(n => n.Allowed && n.Quality?.Id == incoming.Quality.Id)));
-            if (!allowed) return IncomingQuality.Incomparable;
-            if (!_profile.UpgradeAllowed) return IncomingQuality.Inferior;
-            var compare = new QualityModelComparer(_profile).Compare(incoming, existing);
-            return compare > 0 ? IncomingQuality.StrictlyPreferred : compare == 0 ? IncomingQuality.Equal : IncomingQuality.Inferior;
-        }
-    }
-
     public sealed partial class HostAdapter
     {
         // Exact stock UpgradeSpecification rejection prefix (v3.1.6.5079). Any other rejection is NOT eligible.
-        private const string StockNotAnUpgrade = "Not an upgrade for existing track file(s)";
+        public const string StockNotAnUpgrade = "Not an upgrade for existing track file(s)";
 
         private readonly IDownloadClientFactory _clients;
         private readonly IDiskScanService _diskScan;
@@ -169,10 +149,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             foreach (var (key, decision) in o.ByCandidate.OrderBy(k => k.Key, StringComparer.Ordinal))
             {
                 if (!string.Equals(Path.GetExtension(decision.Item.Path), ".mp3", StringComparison.OrdinalIgnoreCase)) continue;
-                var problem = global::Crescendarr.Core.Domain.AudioIntegrity.Mp3Problem(File.ReadAllBytes(decision.Item.Path));
+                var bytes = File.ReadAllBytes(decision.Item.Path);
+                var problem = global::Crescendarr.Core.Domain.AudioIntegrity.Mp3Problem(bytes);
                 if (problem != null)
                 {
-                    o.Blocked = $"incoming audio failed the integrity check ({key}: {problem}); the download may be incomplete";
+                    // M29: the diagnosis only explains the refusal; acceptance is decided by Mp3Problem alone.
+                    var diagnosis = global::Crescendarr.Core.Domain.AudioIntegrity.Diagnose(bytes);
+                    o.Blocked = $"incoming audio failed the integrity check ({key}: {problem}); the download may be incomplete" + (diagnosis == null ? string.Empty : $" [{diagnosis}]");
                     break;
                 }
             }
@@ -247,7 +230,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             foreach (var track in ownedTracks)
             {
                 o.TrackFiles.TryGetValue(track.TrackFileId, out var file);
-                file ??= _mediaFiles.Get(track.TrackFileId);
+                if (file == null)
+                {
+                    file = _mediaFiles.Get(track.TrackFileId);
+                    if (file != null) o.OtherAlbumFiles[file.Id] = file;
+                }
 
                 // Includes every global sharer, even when the owner belongs to a different album.
                 var sharers = sharersByFile.TryGetValue(track.TrackFileId, out var linked) ? linked : new List<Track>();
@@ -268,7 +255,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 Disk.Sha(Encoding.UTF8.GetBytes(inventory.ToString())), incoming.ToImmutable());
             var album = new AlbumSnapshot(o.Album.Id, o.MonitoredRelease.ForeignReleaseId,
                 Disk.Sha(Encoding.UTF8.GetBytes(state.ToString())), existing.ToImmutable());
-            var plan = new MergePlanner().Plan(download, album, new StockQualityPolicy(o.Artist.QualityProfile.Value, tokens));
+            var quality = new StockQualityPolicy(o.Artist.QualityProfile.Value, tokens);
+            var plan = new MergePlanner().Plan(download, album, quality);
+            o.PlannedDownload = download;
+            o.PlannedAlbum = album;
+            o.PlannedQuality = quality;
 
             // Stock must agree with every write the planner wants; anything else blocks the whole plan.
             var disagreements = plan.Decisions.Where(d => d.Action is MergeAction.Upgrade or MergeAction.AddMissing && !o.ByCandidate[d.CandidateKey].Approved).ToList();
