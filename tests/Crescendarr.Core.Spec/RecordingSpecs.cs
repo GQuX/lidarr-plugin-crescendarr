@@ -31,6 +31,7 @@ internal static class RecordingSpecs
         ("Q19 different recording IDs with near-identical length are neighbours for review, never merged", Neighbours),
         ("Q20 SAFETY: nothing is ever action-eligible and verified-actionable space is 0 without verified audio", NeverEligible),
         ("Q21 space figures are separated and never double counted", SpaceSeparation),
+        ("Q23 a single copy on its only release needs no storage check; a single copy other releases depend on does", SingleCopyProbeScope),
         ("Q22 scale: 5,000 albums / 50,000 tracks / 25,000 files inventory well under 60 s with no I/O", Scale),
     };
 
@@ -482,5 +483,22 @@ internal static class RecordingSpecs
         Expect(l.Tracks.Count == 50_000 && l.Files.Count == 25_000, "fixture size");
         Expect(clock.Elapsed < TimeSpan.FromSeconds(60), $"inventory took {clock.Elapsed.TotalSeconds:0.0} s");
         Console.WriteLine($"  Q22 inventory of 50,000 tracks: {clock.Elapsed.TotalSeconds:0.00} s, groups={r.Groups.Length}, overlaps={r.Overlaps.Length}");
+    }
+
+    private static void SingleCopyProbeScope()
+    {
+        var l = new Lib();
+        var album = l.Album(1, "Album");
+        var single = l.Album(2, "Single", "Single");
+        var lonely = l.Track(album, 0xA0, "Only Here", 200, "FLAC");
+        var shared = l.Track(single, 0xA1, "Also On Album", 200, "MP3-320");
+        l.Track(album, 0xA1, "Also On Album", 200);
+        l.Availability.Remove(lonely);    // not probed: the host never stats it
+        l.Availability.Remove(shared);    // not probed (in the real host it IS probed because the album depends on it)
+        var r = l.Build();
+        Expect(Group(r, 0xA0).Decision == GroupDecision.Decided && r.Counters["undecidedRecordings"] == 1, "the lonely copy is not 'undecided'; only the shared one is");
+        Expect(Group(r, 0xA1).Decision == GroupDecision.Undecided, "an unprobed copy that another release depends on stays undecided");
+        Verdict(r, album, ReleaseVerdict.ContainsExclusive);
+        Expect(r.Space.TheoreticalCopies == 0 && r.Space.UndecidedCopies == 1, "nothing reclaimable; only the shared copy counts as undecided");
     }
 }

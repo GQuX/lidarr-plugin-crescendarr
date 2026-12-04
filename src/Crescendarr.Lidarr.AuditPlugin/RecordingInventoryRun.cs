@@ -92,7 +92,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             // Phase 2: bounded, isolated stat-only probe of copies in recordings with two or more files.
             var preliminary = RecordingInventory.Build(input, ranking);
             var roots = _rootFolders.All().Select(r => Path.GetFullPath(r.Path).TrimEnd('/')).OrderByDescending(r => r.Length).ToList();
-            var wanted = preliminary.Groups.Where(g => g.Copies.Length > 1).SelectMany(g => g.Copies).Select(c => c.TrackFileId).Distinct().OrderBy(i => i).ToList();
+            // Copies that a verdict depends on: recordings with several copies, or with a copy and appearances on several releases.
+            var wanted = preliminary.Groups.Where(g => g.Copies.Length > 1 || (g.Copies.Length == 1 && g.Appearances.Select(a => a.AlbumId).Distinct().Count() > 1))
+                .SelectMany(g => g.Copies).Select(c => c.TrackFileId).Distinct().OrderBy(i => i).ToList();
             var availability = new Dictionary<int, Availability>();
             var requests = new List<ProbeRequest>();
             var fileById = input.Files.ToDictionary(f => f.TrackFileId);

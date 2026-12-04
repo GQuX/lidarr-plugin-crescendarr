@@ -145,7 +145,8 @@ public static class RecordingInventory
                 .Select(t => new AppearanceView(t.TrackId, t.AlbumId, Category(albums, t.AlbumId), albums.TryGetValue(t.AlbumId, out var a) && a.Monitored,
                     t.OnMonitoredRelease, t.Medium, t.Position, t.Title, t.DurationMs, t.TrackFileId)).ToImmutableArray();
             var copyFiles = g.Where(t => t.TrackFileId > 0).Select(t => t.TrackFileId).Distinct().Where(files.ContainsKey).Select(id => files[id]).OrderBy(f => f.TrackFileId).ToList();
-            var (decision, preferred, reasons, lyricOnly) = Choose(copyFiles, albums, input.FileAvailability, evidence, fileKeys, quality);
+            var onlyRelease = g.Select(t => t.AlbumId).Distinct().Count() == 1;
+            var (decision, preferred, reasons, lyricOnly) = Choose(copyFiles, albums, input.FileAvailability, evidence, fileKeys, quality, onlyRelease);
             preferredByKey[g.Key] = (decision, preferred);
 
             var copies = copyFiles.Select(f =>
@@ -286,13 +287,18 @@ public static class RecordingInventory
     /// <summary>Design §6, in order. Returns the decision, the preferred file and copies holding the only lyric.</summary>
     private static (GroupDecision, CatalogFile?, ImmutableArray<string>, HashSet<int>) Choose(List<CatalogFile> copies, Dictionary<int, CatalogAlbum> albums,
         IReadOnlyDictionary<int, Availability> availability, IReadOnlyDictionary<int, AudioEvidence> evidence, Dictionary<int, List<string?>> fileKeys,
-        IRecordingQualityComparer quality)
+        IRecordingQualityComparer quality, bool onlyRelease)
     {
         var none = new HashSet<int>();
         ImmutableArray<string> R(params string[] reasons) => reasons.ToImmutableArray();
         if (copies.Count == 0) return (GroupDecision.NoCopy, null, R("no file in the library for this recording"), none);
         if (copies.Any(c => fileKeys.TryGetValue(c.TrackFileId, out var k) && k.Count > 1))
             return (GroupDecision.Undecided, null, R("a file is linked to tracks of different recordings (multi-recording file)"), none);
+
+        // One copy, and the recording appears on no other release: no deduplication decision depends on it, so storage is
+        // not checked. Nothing is ever redundant or reclaimable in such a group.
+        if (copies.Count == 1 && onlyRelease)
+            return (GroupDecision.Decided, copies[0], R("the only copy, on the only release with this recording; storage not checked (no decision depends on it)"), none);
 
         Availability Of(CatalogFile f) => availability.TryGetValue(f.TrackFileId, out var a) ? a : Availability.NotProbed;
         var unknown = copies.Where(c => Of(c) is Availability.Unavailable or Availability.NotProbed).ToList();
