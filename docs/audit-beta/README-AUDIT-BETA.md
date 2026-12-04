@@ -88,6 +88,21 @@ Installing changes nothing. Crescendarr does nothing until you configure it.
 - **`<AppData>/crescendarr-audit/report.md`**: a readable table per album with each track's action, current and incoming quality, the reason, and whether its lyric would be kept.
 - **`report.json`**: the same data, machine-readable.
 
+### Recording inventory (M31a, catalog level)
+
+Once a day, starting about 10 minutes after Lidarr starts, the audit build also writes three files to `<AppData>/crescendarr-audit/recordings/`:
+- `inventory.md`: the readable summary;
+- `inventory.json`: the full findings;
+- `inventory-redacted.json`: a version safe to share.
+
+The inventory groups your files by MusicBrainz recording. It lists:
+- **singles and EPs** whose every recording appears on another release;
+- releases that **must stay monitored** because they hold exclusive recordings;
+- **editions fully contained in another,** such as standard vs deluxe;
+- **same-title recordings** worth a catalog review.
+
+These are **catalog-level findings, not verified audio.** File contents are not read, nothing is ever changed, and every item is marked *NotEligible*. Space figures are kept apart: *theoretical*, *blocked while monitored*, *verified actionable* (0 until audio is verified) and *undecided*. If your NAS is unreachable or frozen, the affected recordings are *undecided*, never "missing" or "redundant".
+
 ### Verified vs Tentative (from M29, report schema 2)
 
 Each track row now has separate columns:

@@ -1,5 +1,9 @@
 # Crescendarr change log (operator-facing)
 
+## Unreleased (M31a, not published)
+
+- **Recording inventory (catalog level, read-only):** groups your library by MusicBrainz recording; finds singles and EPs covered elsewhere, exclusive B-sides, editions contained in a deluxe edition, and same-title recordings to review. It reports theoretical, blocked, verified-actionable (0) and undecided space separately. Storage checks are stat-only, bounded, and isolated on one worker thread; a frozen NAS gives *undecided*, never *redundant*.
+
 ## Unreleased (M29, not published)
 
 **New**
