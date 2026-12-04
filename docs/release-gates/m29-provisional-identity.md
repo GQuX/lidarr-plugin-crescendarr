@@ -70,6 +70,19 @@ stock decisions ──► HostAdapter.BuildPlan ──► MergePlanner (UNCHANGE
 - **Diagnosis:** `WeakHostMatch` (stock thresholds failed; an edition difference is reported as a *guess*), `AlternateEdition` (confident match to another edition), `Identified` or `Unidentified`. This is reporting only. Safety dispositions are unchanged.
 - **MP3:** `AudioIntegrity.Diagnose` explains a refusal: the break offset, frames read, whether valid frames resume later (damage inside the audio), the bytes at the break (Lyrics3, ID3, APE or a zero run), and any LAME/Xing frame count. `Mp3Problem` is byte-for-byte unchanged (the diff adds lines only), and **no new structure is accepted.**
 
+### Review clarifications
+
+- **Positive stock acceptance.** Stock defines `ImportDecision.Approved` as `Rejections.Empty()`, and the list has no public setter, so an unapproved decision always has at least one rejection. The native test `stock_import_decision_is_approved_exactly_when_it_has_no_rejection` pins this. Both acceptance sites still state the rule explicitly, so an empty list is never accepted by itself:
+  - `HostAdapter`'s stock-eligibility flag;
+  - `ProvisionalFacts`' host acceptance.
+
+  The rule is: either stock approved the decision with no rejection, or there is at least one rejection and every one is the quality-only `Not an upgrade for existing track file(s)` text.
+- **Shared quality policy (intentionally stricter).** `MergePlanner`, the verified planner, is **unchanged**. `StockQualityPolicy`, the host policy the planner calls in both the audit build and the write-enabled prototype, now returns `Incomparable` when either quality is `Quality.Unknown`. For the writer prototype this is a deliberate tightening: an Upgrade or Keep that stock's comparer would have produced over an Unknown file now becomes Review (`HOST_QUALITY_COMPARISON_UNAVAILABLE`). Nothing becomes more permissive. Coverage:
+  - the native fixture runs the real policy source against stock's comparer, in both directions, with an MP3-320 vs MP3-256 control;
+  - Core P03 and P15 show that the planner turns `Incomparable` into Review with no Upgrade or Keep;
+  - the writer lanes M17–M24 are green with the change.
+- **Bounded MP3 diagnosis.** `Diagnose` runs only after `Mp3Problem` has refused a file. It examines at most `ResyncScanBudgetBytes` (4 MiB) after the break, checking at most four headers per probe, and says when the search stopped at that limit. P26 covers a malformed file just over 4 MiB. `Mp3Problem` is unchanged.
+
 ### Why uncertain identity cannot authorise a write
 
 1. Provisional files keep `IdentityVerified = false` in the real snapshot, so the verified plan sends them to Review and the plan can never be Ready. Spec P16 checks every combination of verified flags, tiers, existing state and quality.

@@ -32,6 +32,7 @@ internal static class ProvisionalSpecs
         ("P18 identification diagnosis: alternate edition vs weak match vs identified, culture-tolerant parsing", Diagnosis),
         ("P19 title normalization: case/accents/punctuation only; scripts kept; symbol-only titles carry nothing", Titles),
         ("P20 Rocks Off EXACT trailer (operator-verified bytes): Lyrics3 v2 block + ID3v1 after a complete chain; refused in M29, diagnosed as Lyrics3", RocksOffTrailer),
+        ("P26 the MP3 diagnosis search is bounded on large malformed files and never changes acceptance", BoundedDiagnosis),
         ("P21 Gorillaz: same release, worst track shown 60% vs 60% -> weak match, rounding explained, never provisional", Gorillaz),
         ("P22 Slipknot / Smash Mouth / Walrus: other edition (reissue, standard vs bonus) -> alternate edition, never provisional", OtherEditions),
         ("P23 aliases and collaborations (Ye vs Kanye West, joint credits) are never interchangeable", Aliases),
@@ -468,6 +469,27 @@ internal static class ProvisionalSpecs
         var d = AudioIntegrity.Diagnose(file)!;
         Expect(d.FileLength - d.BreakOffset == 180 && d.AudioBytesAfterBreak == 52 && d.ResyncOffset == null && d.BytesAtBreak.Contains("Lyrics3", StringComparison.Ordinal),
             $"diagnosis: 180 trailing bytes, 52 before the ID3v1 tag, no resync, Lyrics3 ({d})");
+    }
+
+    private static void BoundedDiagnosis()
+    {
+        // 100 good frames, then a long run of bytes that look like sync but never chain, then valid frames beyond the budget.
+        var good = Frames(192, 100);
+        var noise = new byte[AudioIntegrity.ResyncScanBudgetBytes + 300_000];
+        for (var i = 0; i < noise.Length; i += 2) { noise[i] = 0xFF; noise[i + 1] = 0xFB; }  // header-like bytes with invalid bitrate 0
+        var file = good.Concat(noise).Concat(Frames(192, 50)).ToArray();
+        Expect(AudioIntegrity.Mp3Problem(file) is not null, "acceptance: still refused");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var d = AudioIntegrity.Diagnose(file)!;
+        watch.Stop();
+        Expect(d.ResyncOffset == null && d.ResyncSearchLimitedTo == AudioIntegrity.ResyncScanBudgetBytes, $"the search stops at the budget ({d})");
+        Expect(d.ToString().Contains("search bounded", StringComparison.Ordinal) && d.ToString().Contains("still refused", StringComparison.Ordinal), d.ToString());
+        Expect(watch.Elapsed < TimeSpan.FromSeconds(5), $"bounded work ({watch.ElapsedMilliseconds} ms)");
+
+        // Within the budget a resync is still found, and a clean file is still accepted with no diagnosis.
+        var near = good.Concat(new byte[1000]).Concat(Frames(192, 50)).ToArray();
+        Expect(AudioIntegrity.Diagnose(near)!.ResyncOffset == good.Length + 1000, "resync within budget");
+        Expect(AudioIntegrity.Mp3Problem(Frames(192, 100)) is null && AudioIntegrity.Diagnose(Frames(192, 100)) is null, "clean file unchanged");
     }
 
     private static void Gorillaz()

@@ -54,8 +54,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var info = local.FileTrackInfo ?? new ParsedTrackInfo();
             var rejections = decision.Rejections.Select(r => r.Reason ?? string.Empty).ToImmutableArray();
 
-            // Positive acceptance only: approved, or rejected solely as "not an upgrade" (every identification spec passed).
-            var accepted = decision.Approved || rejections.All(r => r.StartsWith(HostAdapter.StockNotAnUpgrade, StringComparison.Ordinal));
+            // Positive acceptance only (M29 review): either stock approved it with no rejection at all, or there is at least
+            // one rejection and EVERY one is the quality-only "not an upgrade" text (so every identification spec passed).
+            // An empty rejection list never counts as acceptance by itself; stock's Approved is Rejections.Empty() (native-tested).
+            var accepted = (decision.Approved && rejections.IsEmpty) ||
+                (!rejections.IsEmpty && rejections.All(r => r.StartsWith(HostAdapter.StockNotAnUpgrade, StringComparison.Ordinal)));
             double? trackMatch = local.Distance == null ? null : Math.Round((1 - local.Distance.NormalizedDistance()) * 100, 1);
             var mapped = (local.Tracks ?? new List<Music.Track>()).Select(t => t.ForeignRecordingId).ToImmutableArray();
             var tags = new EmbeddedTags(info.RecordingMBId, info.TrackMBId, info.ReleaseMBId, info.ArtistMBId, info.Title,
