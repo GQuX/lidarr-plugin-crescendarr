@@ -87,6 +87,23 @@ Installing changes nothing. Crescendarr does nothing until you configure it.
 - **System > Status**: a yellow warning when downloads *would* change your library, for example *"3 upgrade(s), 1 addition(s); 1 better existing file(s) would be kept"*. It also reports downloads needing review and clients that could not be read. A red error means the configuration is invalid.
 - **`<AppData>/crescendarr-audit/report.md`**: a readable table per album with each track's action, current and incoming quality, the reason, and whether its lyric would be kept.
 - **`report.json`**: the same data, machine-readable.
+
+### Verified vs Tentative (from M29, report schema 2)
+
+Each track row now has separate columns:
+
+| Column | Meaning |
+|---|---|
+| **Verified action** | What the strict planner decides. Only this column could ever drive a write-enabled build. Files without complete embedded MusicBrainz IDs are always `Review` (`UNVERIFIED_IDENTITY`) here. |
+| **Tentative (unverified)** | A preview-only *Add*, *Keep* or *Upgrade* for files whose identity is **Provisional**. Never imported, never approved, never counted as a would-be change. |
+| **Identity** | `Verified` (all four embedded MusicBrainz IDs match), `Provisional` (Lidarr accepted the match **and** the file's own title, track/disc number, length, album and artist tags agree, but the IDs are missing or incomplete), or `Unverified` (the *Why* column lists every doubt). |
+
+Every album also gets an **Identification** line:
+- **Identified**: Lidarr accepted the match to the edition you monitor.
+- **Weak host match**: Lidarr's own confidence check failed (for example *album match 33% (needs 80%)*). Its guess, even when it names another edition, is not treated as an identification.
+- **Alternate edition**: Lidarr confidently matched a *different* edition of the album. Editions are never merged.
+
+Tentative rows never appear for: rejected Lidarr matches, a different edition, joint artist credits that differ from the library artist (e.g. *Dave & Central Cee* vs *Dave*), titles that differ (remixes, edits), tracks shorter than 10 s, repeated or symbol-only titles, extra files, duplicate recordings, any conflicting embedded ID, or a current file whose quality Lidarr reports as *Unknown*.
 - **`diagnostics-redacted.json`**: safe to share in a bug report. It contains only counts, states, reason codes and quality names, with no paths, titles, artist names or download IDs.
 
 ## Upgrade, roll back, uninstall
@@ -121,6 +138,7 @@ Installing changes nothing. Crescendarr does nothing until you configure it.
 ## Limitations (read before trusting a preview)
 
 - The preview is what *this* plugin would decide. It is not a promise that a future write-enabled build will import.
+- A *Tentative* row is a strong hint, not proof: a different recording with the same title, position and length (e.g. a remaster) cannot be told apart without embedded IDs or fingerprints.
 - Only the incoming **MP3** files' frame integrity is verified. For FLAC and other formats Crescendarr relies on what the client reports as complete.
 - Lidarr's quality profile decides upgrades. Same-quality re-encodes are never treated as upgrades.
 - On an SMB/CIFS library, Lidarr's own rescans can re-import whole albums after a mtime drift (a stock Lidarr behaviour documented in M23). This build does not cause or prevent that.

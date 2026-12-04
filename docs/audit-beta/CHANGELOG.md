@@ -1,5 +1,17 @@
 # Crescendarr change log (operator-facing)
 
+## Unreleased (M29, not published)
+
+**New**
+- **Provisional identity** for files without embedded MusicBrainz IDs: when Lidarr accepted the match to your monitored edition and the files' own tags agree, the report shows a separate, clearly labelled *Tentative* Add/Keep/Upgrade. The verified action and every safety rule are unchanged; tentative rows are never imported or counted as changes.
+- **Identification diagnosis** per album: *weak host match* (Lidarr's confidence check failed) is reported separately from a genuine *alternate edition*.
+- Incoming files that match no track of the monitored edition are listed.
+- **MP3 refusal diagnosis**: where the frame chain broke, whether audio resumes later (damage inside the audio) or not (trailing data), and the bytes at the break. Files are still refused exactly as before.
+- Report schema 2 (`schema` field in `report.json` and the redacted diagnostics).
+
+**Safety**
+- An *Unknown* current or incoming quality is never compared: no Upgrade or Keep is inferred from it.
+
 ## 0.25.0-audit-beta.1 (release candidate, unpublished)
 
 First **audit-only** build: it previews selective imports and cannot write to the library.
