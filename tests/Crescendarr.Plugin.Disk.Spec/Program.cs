@@ -228,9 +228,12 @@ internal static class Program
         var probe = new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available);
         var report = probe.Run(Requests("/lib", 5), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10), 2);
         Check(report.Performed == 2 && report.Answers.Values.Count(a => a == ProbeAnswer.NotProbed) == 3, "budget of 2 stats: 3 not probed");
-        var slow = new BoundedProbe(_ => ProbeAnswer.Available, _ => { Thread.Sleep(150); return ProbeAnswer.Available; });
+        var started = 0;
+        var slow = new BoundedProbe(_ => ProbeAnswer.Available, _ => { Interlocked.Increment(ref started); Thread.Sleep(150); return ProbeAnswer.Available; });
         var timed = slow.Run(Requests("/lib", 20), TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(400), 100);
+        Thread.Sleep(400);   // let any abandoned probe finish, then count what the worker really started
         Check(timed.Answers.Values.Any(a => a == ProbeAnswer.NotProbed) && timed.Performed < 20, $"total deadline stops probing ({timed.Performed} performed)");
+        Check(started <= timed.Performed + 1, $"no I/O is queued beyond the deadline (started {started}, completed {timed.Performed})");
     }
 
     private static void BoundedRealFiles()

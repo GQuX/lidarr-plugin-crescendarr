@@ -24,12 +24,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
         public static readonly BoundedProbe Shared = new BoundedProbe(DefaultRootProbe, DefaultFileProbe);
 
+        /// <summary>No probe is started with less time than this left: it could not finish and would only leave queued I/O.</summary>
+        public static readonly TimeSpan MinimumSlice = TimeSpan.FromMilliseconds(50);
+
         private readonly Func<string, ProbeAnswer> _rootProbe;
         private readonly Func<ProbeRequest, ProbeAnswer> _fileProbe;
         private readonly BlockingCollection<Job> _jobs = new BlockingCollection<Job>();
         private readonly object _gate = new object();
         private Thread _worker;
         private Job _running;
+        private Job _pending;
         private int _threadsCreated;
 
         public BoundedProbe(Func<string, ProbeAnswer> rootProbe, Func<ProbeRequest, ProbeAnswer> fileProbe)
@@ -64,7 +68,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             foreach (var group in requests.GroupBy(r => r.Root, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
             {
                 var remaining = total - clock.Elapsed;
-                var root = remaining <= TimeSpan.Zero ? ProbeAnswer.NotProbed : Execute(() => _rootProbe(group.Key), Min(perProbe, remaining), perProbe);
+                var root = remaining < MinimumSlice ? ProbeAnswer.NotProbed : Execute(() => _rootProbe(group.Key), Min(perProbe, remaining), perProbe, out _);
                 roots[group.Key] = root == ProbeAnswer.Available;
                 if (root != ProbeAnswer.Available)
                 {
@@ -83,9 +87,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     }
 
                     var left = total - clock.Elapsed;
-                    if (performed >= budget || left <= TimeSpan.Zero) break;
-                    answers[r.Id] = Execute(() => _fileProbe(r), Min(perProbe, left), perProbe);
-                    performed++;
+                    if (performed >= budget || left < MinimumSlice) break;
+                    answers[r.Id] = Execute(() => _fileProbe(r), Min(perProbe, left), perProbe, out var completed);
+                    if (completed) performed++;
+                    else if (answers[r.Id] == ProbeAnswer.NotProbed) break;   // budget-cut or worker still busy: stop issuing I/O
                 }
 
                 if (Stuck)
@@ -102,21 +107,30 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
         /// <summary>
-        /// Waits at most <paramref name="timeout"/>. Only a probe that overran the full per-probe timeout latches the worker
-        /// as stuck; one cut short by the run's total budget is just NotProbed (its result is unknown, the worker is busy).
+        /// Waits at most <paramref name="timeout"/>. A probe is only ever queued to an IDLE worker, so nothing piles up behind an
+        /// unfinished call. Only a probe that overran the full per-probe timeout latches the worker as stuck; one cut short by
+        /// the run's total budget is NotProbed (unknown; the worker finishes it and becomes idle again).
         /// </summary>
-        private ProbeAnswer Execute(Func<ProbeAnswer> probe, TimeSpan timeout, TimeSpan perProbe)
+        private ProbeAnswer Execute(Func<ProbeAnswer> probe, TimeSpan timeout, TimeSpan perProbe, out bool completed)
         {
+            completed = false;
             Job job;
             lock (_gate)
             {
                 if (_running != null && _running.Overdue) return ProbeAnswer.Unavailable;
+                if (_running != null || _pending != null || _jobs.Count > 0) return ProbeAnswer.NotProbed;
                 EnsureWorker();
                 job = new Job(probe);
+                _pending = job;
                 _jobs.Add(job);
             }
 
-            if (job.Done.Wait(timeout)) return job.Answer;
+            if (job.Done.Wait(timeout))
+            {
+                completed = true;
+                return job.Answer;
+            }
+
             if (timeout < perProbe) return ProbeAnswer.NotProbed;
             job.MarkOverdue();
             return ProbeAnswer.Unavailable;
@@ -134,7 +148,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             foreach (var job in _jobs.GetConsumingEnumerable())
             {
-                lock (_gate) _running = job;
+                lock (_gate)
+                {
+                    _running = job;
+                    if (ReferenceEquals(_pending, job)) _pending = null;
+                }
                 try { job.Answer = job.Probe(); }
                 catch (Exception) { job.Answer = ProbeAnswer.Unavailable; }
                 finally
