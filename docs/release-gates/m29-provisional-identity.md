@@ -13,8 +13,19 @@ These seven downloads come from the operator's real audit report, with the facts
 | **Sprinter** (1 MP3) | `UNVERIFIED_IDENTITY`; current "Unknown" | MusicBrainz credits the release to **Dave & Central Cee** (two artist IDs). Lidarr's album artist is one artist. Stock rejected the album at 72% (artist, country, label). The release ID "match" is the host's guess within a rejected match. "Unknown" current quality is either stock `Quality.Unknown` or a track file recorded under another album. The report now tells the two apart. | Rejection **confirmed** from the reported text. The source of "Unknown" is **not confirmed**. |
 | **Everyday Life** | `EDITION_MISMATCH`; tracks 9–16 and 25 Missing | The monitored JP CD (`549cc3b6`, 25 tracks) splits the interlude into **8** tiny tracks G, O, D, =, L, O, V, E (4–10 s) and adds the bonus track "Flags". The candidate digital edition (`a51b5f7c`, 22 tracks) has **6** "Sunrise/Sunset Interlude #1–6" tracks with **different recording IDs**. The 16 main recordings are shared. Stock rejected the worst track at 50% on title. The Missing rows are **accurate**: those recordings are not in the download. | **Confirmed** structurally. The exact file titles in the download are unknown. |
 | **Talk** (DVD single) | Album match 71.4%, the three remixes Missing | The monitored *Talk: Remixes* (3 remix recordings, 8–12 min) and the candidate *Talk* (radio edit + Gravity) are different releases in the same release group with no shared recordings. | **Confirmed.** It must stay Review. |
-| **Rocks Off** MP3 | `lost MPEG frame sync at byte 6489442 after 10351 frames` | 6489442 / 10351 ≈ 627 bytes per frame (192 kbps CBR, 44.1 kHz). 10351 frames ≈ 270.4 s, against a track length of about 271 s. | **Not determined.** This is consistent with trailing non-audio data *or* damage in the last second. |
-| **WE PRAY** MP3 | `lost MPEG frame sync at byte 9343393 after 8938 frames` | 9343393 / 8938 ≈ 1045 bytes per frame (320 kbps CBR). 8938 frames ≈ 233.5 s. | **Not determined.** It has the same shape: the chain breaks near the nominal end of a constant-bitrate stream. |
+| **Rocks Off** MP3 | `lost MPEG frame sync at byte 6489442 after 10351 frames` | **The operator inspected the real file:** it is 6,489,622 bytes, so exactly 180 bytes follow the break: a 52-byte Lyrics3 v2 block (`LYRICSBEGININD0000200CRC0000873C14A3C000037LYRICS200`, declared size 37, consistent) and a 128-byte ID3v1 tag. | **Confirmed:** the break is an unsupported trailing Lyrics3 v2 tag, not a mid-stream hole. This does **not** prove every audio frame is intact. Spec P20 reproduces the exact trailer. Acceptance is handled separately (M30). |
+| **WE PRAY** MP3 | `lost MPEG frame sync at byte 9343393 after 8938 frames` | 9343393 / 8938 ≈ 1045 bytes per frame (320 kbps CBR). 8938 frames ≈ 233.5 s. | **Not investigated** (bytes not inspected). It has the same shape as Rocks Off, but that is not evidence. |
+| **Call Me a Spaceman** MP3 | another frame-sync refusal | Bytes not inspected. | **Not investigated.** |
+
+### Expanded dataset (19 downloads)
+
+| Case | Modelled as | Result |
+|---|---|---|
+| Slipknot *All Hope Is Gone* (24-bit reissue vs monitored edition with extra tracks), Smash Mouth *Fush Yu Mang* (standard vs bonus edition), Beatles *I Am the Walrus* (MP3-320 vs existing FLAC 24-bit, other edition) | Alternate edition | `AlternateEdition`; never provisional; no tentative comparison across editions (P22) |
+| Gorillaz (same release, unmatched tracks, worst track shown 60% vs 60%) | Weak match on the monitored release | `WeakHostMatch`; the summary explains that a score displayed equal to its threshold was rounded and was below it (P21) |
+| Ofenbach *Overdrive* (artist folder Absent) | Library unavailable | Wording now separates a never-created folder (root reachable, no files for the artist), a moved folder and a disconnected share. The preview is still stopped (P25) |
+| Ye *Stronger*/*Power*, joint credits | Alias / collaboration | `ARTIST_TAG_MISMATCH` / `COLLABORATIVE_ARTIST_CREDIT`; aliases are not resolved (P23) |
+| Daft Punk *Get Lucky* remix | Remix single | `TITLE_MISMATCH` (+ `DURATION_MISMATCH`) (P24) |
 
 **Common MP3 pattern (a hypothesis, not proof):** both files break after an apparently complete constant-bitrate stream, near the track's nominal length. Frame counts cannot tell a trailing tag (Lyrics3, appended ID3v2, junk) from a truncated or damaged ending. The new diagnosis (below) will tell them apart from the bytes themselves. You can check without changing anything, on your own machine:
 
@@ -29,6 +40,7 @@ tail -c +<offset+1> "<file>.mp3" | head -c 96 | xxd      # offset 6489442 (Rocks
 - **Stock always picks a best guess,** even when it then rejects it (Coltrane 33%, Sprinter 72%). The candidate release ID is populated either way.
 - **Candidates come only from library albums** that fuzzily match the album tag. Compilations and singles not in the library are compared with whatever is nearest.
 - **Stock's quality comparer ranks `Unknown` lowest,** so on its own it would call anything an upgrade over a file of unknown quality (proven in the native fixture).
+- **Stock accepts remixes as the original.** On the real daemon (M25 lane), stock accepted the tagless "Synthetic Track N (Club Remix)" files as the original tracks (81.2% per track; only rejection "not an upgrade"). Crescendarr reported `TITLE_MISMATCH` and showed no tentative row.
 - **A merged (old) recording ID** satisfies stock (`OldForeignRecordingIds`) but not Crescendarr's strict rule. It now counts as Provisional, never Verified.
 
 ## Design: two tiers, one write boundary
