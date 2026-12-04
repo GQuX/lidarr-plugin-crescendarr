@@ -1,6 +1,6 @@
 # M31: recording-first library deduplication and cross-release matching (design for review)
 
-**Status:** research and design only. Nothing has been implemented. No production, monitoring or library change is made, and the published `v0.25.0-audit-beta.1` is unchanged. Write-enabled Crescendarr stays **NO-GO**, and issue #72 (stalled recovery on a frozen SMB share) remains part of any future write assessment.
+**Status:** design reviewed by the operator, with §13 decisions applied (revision 2). M31a is implemented separately in its own draft PR; this document stays the contract. No production, monitoring or library change is made, and the published `v0.25.0-audit-beta.1` is unchanged. Write-enabled Crescendarr stays **NO-GO**, and issue #72 (stalled recovery on a frozen SMB share) remains part of any future write assessment.
 
 **Operator policy (target behaviour, configurable for others):** keep **one preferred physical copy per MusicBrainz Recording ID**, including remasters filed under that recording. Album, single, EP, compilation, deluxe, vinyl and digital *appearances* do not justify extra copies. **Different recordings stay separate:** live performances, remixes, demos, alternate takes and materially different edits.
 
@@ -96,15 +96,16 @@ General properties, to be confirmed by M31b experiments before any reliance:
 
 ## 3. Policy model (configurable)
 
-| Setting | Values | Default (this operator) | Default (others) |
+| Setting | Values | Operator decision | Default for others |
 |---|---|---|---|
-| `RecordingPolicy` | `OneCopyPerRecording` / `KeepPerRelease` (stock behaviour) | `OneCopyPerRecording` | `KeepPerRelease` (report-only) |
-| `PreferredOwnerOrder` | ordered release types | Album > EP > Single > Compilation > other | same |
+| `RecordingPolicy` | `OneCopyPerRecording` / `KeepPerRelease` (stock behaviour) | `OneCopyPerRecording` | report-only either way in M31 |
+| Releases analysed for redundancy | Singles, **EPs**, Compilations/Soundtracks and albums (edition overlaps) | **EPs exactly like singles** | same |
+| `PreferredOwnerOrder` (applies **only** after availability, identity, quality-profile compatibility and lyric preservation) | ordered release categories | **Album > EP > Compilation/Soundtrack > Single > Other** | same |
 | `LosslessPreference` | `ProfileOnly` / `PreferLosslessWhenAllowed` | `ProfileOnly` (the stock quality profile decides) | same |
-| `Fingerprinting` | `Off` / `LocalOnly` / `AcoustIdLookup` | `Off` (opt-in `LocalOnly` for review cases) | `Off` |
-| `CatalogReview` | include title-only / title-plus-duration suspects in the report | On | On |
+| `Fingerprinting` (M31b) | `Off` / `LocalOnly` / `LocalOnly + AcoustIdLookup` | **`LocalOnly`, opt-in**; AcoustID needs separate consent | `Off` |
+| Action lists (M31c) | Markdown + JSON + CSV with Lidarr artist, album and release IDs and recording IDs | **both**; never executable | same |
 
-Bit depth and sample rate never count as proof of better mastering. They matter only where the configured Lidarr profile already ranks qualities (for example FLAC 24-bit above FLAC), and the report says that ranking is a profile preference, not a judgement about the audio.
+Compilations and soundtracks may hold the preferred copy. They are never automatically ranked below an inferior or unavailable album copy. **The goal is one preferred file per recording, not preserving a particular folder.** Bit depth and sample rate never count as proof of better mastering; the profile's ranking is reported as a preference, not a judgement about the audio.
 
 ---
 
@@ -133,87 +134,121 @@ Bit depth and sample rate never count as proof of better mastering. They matter 
 
 ---
 
-## 5. Recording-first identity model (M31a, read-only)
+## 5. Three separate axes (revision 2 correction)
+
+An earlier draft made M31a's verdicts depend on *verified* file audio, which M31a never reads. Every result would then have been Undecided. Every finding now reports three **independent** axes:
+
+| Axis | Question | Values | Source |
+|---|---|---|---|
+| **A. Catalog redundancy** | Do several release appearances share one MusicBrainz recording (after resolving merged IDs)? | `CatalogRedundantWithCopies` / `CatalogRedundantCatalogOnly` / `ContainsExclusive` / `HoldsPreferredCopy` / `CatalogUnknown` | Lidarr's database only (M31a) |
+| **B. Audio identity evidence** | Do the actual file's tags, length or fingerprint corroborate that recording? | `NotRead` (M31a, always) / `Verified` / `Provisional` / `Unverified` (M31b) | File headers or fingerprints, on demand |
+| **C. Action eligibility** | Would it be safe to unmonitor, or one day remove, a copy or release? | `NotEligible` with blocking reasons. In M31 this is **always** `NotEligible`. | Combines A, B, availability, lyrics, sharing, and the write gates (#72, #41, #7) |
+
+M31a gives **useful, explicitly provisional catalog findings** (axis A). It never says "verified", "safe to delete" or "guaranteed reclaimable".
 
 ### 5.1 Entities
 
-- **RecordingKey:** the union-find over each track's `ForeignRecordingId` and its `OldForeignRecordingIds`, Guid-normalised. Two keys merge only through those catalog redirects.
-- **Appearance:** one `Track` on an `AlbumRelease` of an `Album`, with:
-  - artist; album type and secondary types; release (monitored or not);
-  - album monitored; medium and position; catalog duration;
+- **RecordingKey:** the union-find over each track's `ForeignRecordingId` and its `OldForeignRecordingIds`, Guid-normalised.
+- **Appearance:** a track on an album's **monitored release** (or a track linked to a file), with:
+  - album category (Album, EP, Compilation/Soundtrack, Single, Other) and secondary types;
+  - album monitored or not; medium, position and catalog duration;
   - `TrackFileId`.
-- **PhysicalCopy:** one `TrackFile`, with:
-  - path, size, modified, stock quality and profile;
-  - availability: a stat-only probe of existence, size and symlink;
-  - every track linked to it, which is the global sharer set (M15);
-  - lyric rows and the `.lrc` file;
-  - its link evidence tier (below).
-- **RecordingGroup:** a RecordingKey with all its appearances and copies.
+- **Copy:** a `TrackFile`, with:
+  - quality and profile;
+  - `DateAdded` and size;
+  - the global sharer set (M15);
+  - lyric row presence;
+  - availability, from the bounded probe in §8.
+- **RecordingGroup:** a key with its appearances and copies.
 
-### 5.2 Link evidence tier (how sure we are that a file is that recording)
+### 5.2 Availability (from the bounded probe, never assumed)
 
-This reuses M29's tiers for **library** files:
-
-| Tier | Meaning |
+| Value | Meaning |
 |---|---|
-| **Verified** | Lidarr linked the file to a track **and** its embedded recording ID equals that track's recording (or a merged ID of it). |
-| **Provisional** | Lidarr linked it but the file has no embedded recording ID, and its own title, position and length agree with the M29 rules. |
-| **Unverified** | Anything else: conflicting or malformed embedded ID, length mismatch over min(3 s, 10%), or a shared multi-track file. |
+| `Available` | Exists, is a regular file, its size matches the database, and it is not reached through a symlink |
+| `Missing` | The root folder answered but the file is absent |
+| `SizeMismatch` / `ReachedThroughLink` | The file is not trustworthy |
+| `Unavailable` | The root folder or the probe failed, timed out or the worker is stuck; **unknown, not absent** |
+| `NotProbed` | Outside the budget |
 
-Reading embedded tags needs the file's header. That happens **only** in M31b, on demand, for files in groups with two or more copies, and the result is cached. M31a reports catalog-level findings and marks the link tier as `NotRead`.
+`Unavailable` and `NotProbed` are never treated as missing, empty or "safe to deduplicate". They make the group `Undecided`.
 
-### 5.3 Outputs per RecordingGroup
+### 5.3 Release verdicts (axis A, per album row)
 
-1. **All physical copies,** with availability and link tier.
-2. **All appearances** (album, EP, single, compilation, other releases of the same album), each marked as covered by which copy.
-3. **Preferred copy** (§6), or `Undecided` with the reason.
-4. **Incoming upgrade candidates:** from M25/M29 audit downloads whose verified or provisional identity is this recording.
-5. **Redundant copies,** each with "would be reclaimable if …" conditions (§7).
-6. **Distinct-version neighbours:** same artist, normalised title equal, different RecordingKey. Shown as *separate by policy* plus a *catalog-review* hint when the durations are within ±3 s.
-7. **Uncertain identities:** link tier Unverified or NotRead in a multi-copy group, AcoustID ambiguity, or a fingerprint or length mismatch within one recording.
+The verdicts cover Singles, EPs, Compilations/Soundtracks and Albums. For each track of the album's monitored release:
 
-### 5.4 Release-level verdicts (singles, EPs, other releases)
+| Track state | Meaning |
+|---|---|
+| **exclusive** | No other release group in the library has this recording |
+| **covered (copy)** | The group's preferred copy belongs to another album and is `Available` |
+| **covered (catalog only)** | Other release groups have the recording, but no available copy exists anywhere yet |
+| **holds preferred** | This album's own copy is the preferred one |
+| **unknown** | Recording ID missing, group `Undecided`, or a multi-recording file |
 
-- **FullyRedundant:** every catalog track of the release's monitored edition maps to a RecordingGroup whose preferred copy belongs to a **different** release, and that copy is Verified and available. Being downloaded is not required.
-- **ContainsExclusive:** any track's recording has no other appearance with an available preferred copy, as with B-sides or exclusive mixes. The **whole release must stay monitored.**
-- **PartiallyCovered or Undecided:** any Unverified or NotRead link, a missing file, or an unavailable storage path.
+The album's verdict is the **first** that applies, in this order:
+1. `ContainsExclusive`, if any track is exclusive. **The whole release must stay monitored.** This protects unique B-sides, remixes, live tracks and alternate takes.
+2. `CatalogUnknown`, if any track is unknown.
+3. `HoldsPreferredCopy`, if any track holds the preferred copy.
+4. `CatalogRedundantWithCopies`, if every track is covered by an available preferred copy elsewhere.
+5. `CatalogRedundantCatalogOnly` otherwise: every recording appears elsewhere, but at least one has no available copy yet. This is useful for **preventing a download**.
+
+**Edition overlaps:** pairs of the same artist's albums whose monitored releases share recordings. Each pair reports the shared count, both totals, and whether one is fully contained in the other (standard vs deluxe, *Kid A* vs *KID A MNESIA*).
+
+**Version neighbours:** the same artist and the same base title (parenthetical and bracketed suffixes removed, normalised), but **different** keys. They stay separate by policy. Durations within ±3 s give a `catalog-review` hint. They are never consolidated.
 
 ---
 
-## 6. Canonical (preferred) copy selection
+## 6. Preferred copy (per group, deterministic)
 
-The rules below are deterministic and ordered. A tie at any rule falls to the next.
-
-1. **Usable first:** the file exists with its database size, is not reached through a symlink, its storage is reachable, and its link tier is Verified (in M31a, the best available tier). Missing or unreadable files are never preferred.
-2. **Quality by the artist's stock quality profile,** through `StockQualityPolicy`: Unknown is never comparable (M29). If the appearances belong to artists with **different** profiles (compilations, Various Artists), the group is `Undecided` unless every profile agrees.
-3. **`LosslessPreference`** applies only when the profile ranks both as equal.
-4. **Keep the incumbent:** among equal-quality copies, prefer the one whose release is monitored and highest in `PreferredOwnerOrder`. An equal-quality copy is never recommended as a replacement without a stated benefit.
-5. **Lyrics:** prefer a copy that has its own lyric sidecar or row. If the **only** lyric belongs to a non-preferred copy, the group is flagged `LyricOnRedundantCopy` and nothing about that copy is reclaimable.
-6. **Stable final tie-break:** earliest `DateAdded`, then lowest `TrackFileId`, so the output is reproducible.
+Applied in this order:
+1. **Availability.** Only `Available` copies qualify. If any copy is `Unavailable` or `NotProbed`, the group is `Undecided`, because an unknown copy might be the better one. `Missing` copies are excluded.
+2. **Audio identity (axis B).** `Verified` > `Provisional` > `NotRead`. `Unverified` copies are excluded. In M31a everything is `NotRead`, so this rule does not discriminate yet.
+3. **Quality-profile compatibility.** All candidate copies must belong to artists with the **same** profile; otherwise `Undecided` ("quality profiles differ"). Copies are compared with `StockQualityPolicy` (Unknown quality is never comparable). Any incomparable pair makes the group `Undecided`.
+4. **Lyric preservation.** Among the best-quality copies, prefer one with a lyric. If a lyric exists only on a lower-ranked copy, that copy is flagged `LyricOnlyOnThisCopy` and excluded from every reclaimable figure.
+5. **Release category:** Album > EP > Compilation/Soundtrack > Single > Other, then a monitored album over an unmonitored one.
+6. **Stable final tie-break:** earliest `DateAdded`, then lowest file ID.
 
 **Invariants:**
-- never recommend removing the **last usable copy** of a recording;
-- never recommend anything for a copy whose `TrackFile` is shared by several tracks (that is §4 territory);
-- never compare across RecordingKeys.
+- never recommend anything that removes the last usable copy;
+- a file linked to tracks of **different** recordings (a multi-recording or gapless file) puts every group involved in `Undecided`;
+- groups are never compared with each other.
 
 ---
 
-## 7. Reclaimable-space estimate (without overstating)
+## 7. Space estimates (kept apart, never overstated)
 
-Each estimate is a range with categories, never a single "you can free X GB":
-- **Reclaimable under the current stock model:** copies on releases with a **FullyRedundant** verdict, if that release were unmonitored first. These are counted once, Verified only, and exclude lyric-on-redundant and shared-file cases.
-- **Not reclaimable while the release stays monitored:** the redundant title track of a **ContainsExclusive** single. Removing it would make Lidarr search for it again, because monitoring works per album, not per track.
-- **Uncertain:** any group with Undecided, NotRead or Unverified links. Shown separately and never summed into the headline figure.
+| Figure | Definition | Shown as |
+|---|---|---|
+| **Theoretical (catalog-level)** | Sizes of non-preferred `Available` copies in groups with a decided preferred copy, excluding shared files and `LyricOnlyOnThisCopy` | "if every catalog match is confirmed" |
+| …of which **blocked while monitored** | Copies on albums whose verdict is `ContainsExclusive`, `HoldsPreferredCopy` or `CatalogUnknown`. Removing them would make Lidarr search again, because monitoring is per album. | its own line |
+| **Verified actionable** | Copies whose audio identity is Verified (M31b) **and** whose album is `CatalogRedundantWithCopies` **and** that pass every C-axis gate | M31a: **0**, with the reason "audio identity not read" |
+| **Undecided** | Copies in `Undecided` groups (storage unknown, profiles differ, incomparable quality) | its own line, never summed into the others |
 
 ---
 
-## 8. Fingerprinting design (M31b, opt-in)
+## 8. Bounded filesystem access (revision 2; issue #72)
 
-- **Off by default.** `LocalOnly` mode runs an operator-provided `fpcalc` (Lidarr's own if present). It runs **only** for files in groups flagged uncertain, or for M29 provisional downloads, within a per-cycle budget (for example 50 files per cycle and 30 s per file).
-- **Minimal SMB reads:** fpcalc decodes roughly the first 120 s, so it reads only part of each file. Results are cached in `crescendarr-audit/fingerprints/` keyed by (path, size, mtime, inode where available) and are never recomputed while the key holds. Nothing ever does a full-library sweep.
-- **Local comparison:** raw fingerprints are compared at the best alignment, with the bit-error rate recorded. **Same RecordingKey** plus a high BER, or a length difference over min(3 s, 10%), gives `PossibleMislink` (Review). **Different RecordingKeys** plus a low BER gives `CatalogReview: likely same audio` (Review, never consolidated).
-- **`AcoustIdLookup`** is an explicit opt-in with a privacy notice. It sends the fingerprint and duration only, at ≤ 3 requests/s, with its own cache. A result with more than one linked recording counts as **ambiguous**, never as a choice.
-- **Fingerprints never authorise** a consolidation or a removal.
+The frozen-SMB run in #72 showed a kernel CIFS call blocking a Lidarr command for more than 7 minutes, and a timeout wrapped around such a call does not end it. M31a therefore uses this design:
+1. **Database phase first:** artists, albums, releases, tracks, files, lyric rows and profiles, from stock read APIs only. No filesystem access happens in this phase.
+2. **Separate command.** The inventory runs as its own `CrescendarrRecordingInventory` command, never inside the download-audit cycle.
+3. **One isolated probe worker.** A single dedicated background thread, created once, does every `stat`. The command thread only waits on it with a deadline. If a probe overruns its timeout, the worker is marked **stuck**:
+   - the thread is **abandoned, never killed or duplicated** (a thread blocked in the kernel cannot be killed safely);
+   - every later probe returns `Unavailable` at once, until the stuck call finally returns;
+   - so a frozen share costs at most **one** blocked thread, and the command always finishes.
+4. **Root folder first.** Each library root folder is probed before any file in it. An unreachable root makes every file under it `Unavailable`, with no per-file calls.
+5. **Only files that matter.** Only copies in groups with two or more copies are probed (single-copy groups need no decision), within a per-run budget (default 2,000 stats, 2 s per probe, 60 s in total).
+6. **Stat only.** Existence, type, size and the symlink chain. **No content reads** in M31a.
+7. **Never "empty".** `Unavailable`, `NotProbed` and an unreachable root mean unknown, so the groups are `Undecided` and nothing counts as redundant, missing or reclaimable.
+
+**M31b fingerprinting (opt-in)** follows the same worker model:
+- one fingerprint at a time;
+- only files flagged by M31a (uncertain groups, catalog-review neighbours) or M29 provisional downloads;
+- small configurable budgets (files per run, bytes per file);
+- cached by (path, size, mtime, inode) across scans;
+- it stops and reports uncertainty when storage is unavailable;
+- local-only unless AcoustID gets separate consent.
+
+Fingerprints may **challenge or corroborate** identity. They never authorise a consolidation or a removal.
 
 ---
 
@@ -235,10 +270,10 @@ Each estimate is a range with categories, never a single "you can free X GB":
 
 | Milestone | Scope | Exit criteria |
 |---|---|---|
-| **M31a: read-only recording inventory** (audit build only) | Inventory from Lidarr's database through stock services; stat-only availability probe; RecordingGroups; release verdicts; preferred copy; reclaimable ranges; report schema 3 (`recordings.json`, `recordings.md`, a redacted summary). It never touches media content. | §11 criteria; audit-scan OK; library, DB and settings byte-identical before and after on M25/M27-style lanes |
+| **M31a: read-only recording inventory** (audit build only) | A separate inventory command: database phase, then the bounded isolated stat probe (§8). Produces RecordingGroups, the three axes (§5), the preferred copy, release verdicts, edition overlaps, version neighbours and separated space figures (§7). Outputs `recordings/inventory.json`, `inventory.md` and `inventory-redacted.json`. It never reads media content. | §11 criteria; audit-scan OK; library, DB and settings byte-identical before and after on M25/M27-style lanes |
 | **M31b: on-demand evidence** | Embedded-tag reads for multi-copy groups (header-only, cached); optional local fpcalc; optional AcoustID lookup | Bounded reads proven on the CIFS lane; cache hit rate; ambiguous results never chosen |
-| **M31c: operator action lists** | Exports "singles you could unmonitor" and "copies reclaimable after unmonitor" with reasons. The operator acts in Lidarr; Crescendarr changes nothing. | Recommendations reproducible on fixtures; zero false "redundant" on the negative corpus |
-| **M32 (future, write gate):** native unmonitor with approval | Unique Singles-style history-first unmonitor, recording-ID only, for FullyRedundant releases | Requires a separate decision; #72 resolved or explicitly bounded |
+| **M31c: operator action lists** | Markdown + JSON + CSV with Lidarr artist, album and release IDs, recording IDs, the recommended action, evidence and blocking reasons. **No executable scripts.** The operator acts in Lidarr. | Recommendations reproducible on fixtures; zero false "redundant" on the negative corpus |
+| **M32 (future, write gate):** native unmonitor with approval | Unique Singles-style history-first unmonitor, recording-ID only, for `CatalogRedundantWithCopies` releases whose audio identity is Verified (M31b) | Requires a separate decision; #72 resolved or explicitly bounded |
 | **M33 (future, optional):** deletion | Stock deletion service; revalidate before and after; lyric migration first | Requires #41, #7 and #72; probably never automatic |
 
 ---
@@ -254,7 +289,7 @@ Each estimate is a range with categories, never a single "you can free X GB":
 | **Nirvana**, live, demo and alternate versions | Never consolidated |
 | **Duran Duran**, *Rio* mixes ("Hungry Like the Wolf": album, single edit, Night Version) | Different recordings at different lengths are never merged; title-only neighbours are reported |
 | **Radiohead**, *KID A MNESIA* vs *Kid A* / *Amnesiac* | Disc 1 maps exactly onto Kid A's groups; disc 3 is exclusive; the compilation secondary type is shown |
-| Standard album track repeated on a single | FullyRedundant single |
+| Standard album track repeated on a single, and an EP fully covered by an album | `CatalogRedundantWithCopies` (or `CatalogRedundantCatalogOnly` before the album has files); audio `NotRead`; action `NotEligible` |
 | Single with an exclusive B-side | ContainsExclusive; title track not reclaimable |
 | Tagless audio with ambiguous AcoustID (two recordings) | Uncertain; nothing chosen |
 | Same recording ID, two masterings (FLAC 16/44 vs FLAC 24/96) | One group; the profile decides; the report says it is no mastering verdict |
@@ -265,7 +300,7 @@ Each estimate is a range with categories, never a single "you can free X GB":
 | Existing `.lrc` only on the redundant copy | `LyricOnRedundantCopy`; not reclaimable |
 
 **Measurable criteria:**
-- Zero false **FullyRedundant** verdicts on the negative corpus (live, remix, demo, edit, exclusive B-side, ambiguous, unavailable).
+- Zero false **CatalogRedundant** verdicts on the negative corpus (live, remix, demo, edit, exclusive B-side, ambiguous, unavailable).
 - 100% detection of planted same-recording duplicates.
 - Deterministic output: the same database snapshot gives the same report hash.
 - **Read-only proof:**
@@ -286,13 +321,16 @@ Each estimate is a range with categories, never a single "you can free X GB":
 | **M31b lane** | fpcalc pinned by SHA-256; cache behaviour; budget; AcoustID only against a local mock (no real API in CI) |
 | **Boundary** | The `core.yml` grep extends to `Crescendarr.Core.Recordings`; audit-scan on every build |
 
-## 13. Limitations and open questions
+## 13. Limitations and decisions
 
-- **Catalogue errors:** if MusicBrainz gives two different masters one recording ID, or the same audio two IDs, Crescendarr follows the catalogue. M31b evidence only *flags* such cases.
-- **Unmonitoring is best effort** against stock's post-refresh search race (documented by Unique Singles). M31a only recommends.
-- **Various Artists and compilations:** cross-artist groups whose quality profiles differ are `Undecided`.
-- **Open decisions for you:**
-  1. Should a FullyRedundant **EP** be treated like a single, or only singles at first?
-  2. Should *Compilation* or *Soundtrack* releases ever be preferred owners, or always the last choice?
-  3. Is `LocalOnly` fingerprinting acceptable to enable for your library in M31b, given it reads about 120 s of each flagged file over SMB?
-  4. Do you want the M31c action list as a Lidarr-importable format (for example artist and album IDs), or a readable report only?
+**Decisions taken (revision 2):**
+1. EPs are treated like singles. Any unique, remix, live, alternate or uncertain recording protects the whole EP. Recommendation only.
+2. Compilations and soundtracks may own the preferred copy. The category order applies only after availability, identity, profile compatibility and lyrics.
+3. Local fingerprinting is approved as opt-in M31b: local only, flagged files only, cached, one at a time, small budgets, and it stops when storage is unavailable.
+4. M31c outputs Markdown, JSON and CSV with Lidarr and MusicBrainz IDs. Nothing executable.
+
+**Limitations:**
+- **Catalogue errors** are followed, not corrected; M31b only flags them.
+- **Unmonitoring stays best effort** against stock's post-refresh search race. M31 only recommends.
+- **Cross-artist groups** (Various Artists) with different quality profiles stay `Undecided`.
+- **A frozen share** can still leave one probe thread blocked in the kernel until the call returns. It is bounded to one thread and never blocks Lidarr's command.
