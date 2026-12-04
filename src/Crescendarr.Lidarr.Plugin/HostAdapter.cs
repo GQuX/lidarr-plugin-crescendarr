@@ -211,7 +211,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     Same(info.RecordingMBId, track.ForeignRecordingId) && Same(info.TrackMBId, track.ForeignTrackId) &&
                     Same(info.ReleaseMBId, local.Release.ForeignReleaseId) &&
                     Same(info.ArtistMBId, o.Artist.Metadata.Value.ForeignArtistId);
-                var onlyQualityRejections = decision.Rejections.All(r => r.Reason != null && r.Reason.StartsWith(StockNotAnUpgrade, StringComparison.Ordinal));
+                // Explicit positive evidence (M29 review): at least one rejection and every one is the stock quality-only text.
+                // Stock defines Approved as Rejections.Empty(), so an unapproved decision always has a rejection (native-tested).
+                var onlyQualityRejections = decision.Rejections.Count > 0 &&
+                    decision.Rejections.All(r => r.Reason != null && r.Reason.StartsWith(StockNotAnUpgrade, StringComparison.Ordinal));
                 var lrc = File.Exists(Path.ChangeExtension(local.Path, ".lrc"));
                 var stable = File.Exists(local.Path) && new FileInfo(local.Path).Length == local.Size && Disk.Sha(local.Path) == o.IncomingSha[key];
                 incoming.Add(new IncomingFile(key, track == null ? ImmutableArray<string>.Empty : ImmutableArray.Create(track.ForeignRecordingId),

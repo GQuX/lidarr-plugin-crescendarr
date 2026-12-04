@@ -7,6 +7,8 @@ using System.Linq;
 using Crescendarr.Core.Policies;
 using Crescendarr.Core.Preview;
 using NUnit.Framework;
+using NzbDrone.Core.DecisionEngine;
+using NzbDrone.Core.MediaFiles.TrackImport;
 using NzbDrone.Core.MediaFiles.TrackImport.Identification;
 using NzbDrone.Core.MediaFiles.TrackImport.Specifications;
 using NzbDrone.Core.Music;
@@ -91,6 +93,30 @@ namespace NzbDrone.Core.Test.MediaFiles
             Assert.That(decision.Accepted, Is.True);
             Assert.That(IdentificationDiagnoser.Diagnose(Release, Release, null, new string[0]).Category, Is.EqualTo(IdentificationCategory.Identified));
         }
+
+        [Test]
+        public void stock_import_decision_is_approved_exactly_when_it_has_no_rejection()
+        {
+            // M29 review: Crescendarr's positive-acceptance rule relies on stock never producing an unapproved decision
+            // without a rejection. Pin that invariant on the real type.
+            var clean = new ImportDecision<LocalTrack>(new LocalTrack());
+            Assert.That(clean.Approved, Is.True);
+            Assert.That(clean.Rejections, Is.Empty);
+
+            var qualityOnly = new ImportDecision<LocalTrack>(new LocalTrack(), new Rejection(HostAdapterPrefix));
+            Assert.That(qualityOnly.Approved, Is.False, "a quality-only rejection is still a rejection: Crescendarr's exception is explicit");
+            Assert.That(qualityOnly.Rejections, Has.Count.EqualTo(1));
+
+            var later = new ImportDecision<LocalTrack>(new LocalTrack());
+            later.Reject(new Rejection("Album match is not close enough: 33.3 % vs 80 %"));
+            Assert.That(later.Approved, Is.False);
+
+            var setter = typeof(ImportDecision<LocalTrack>).GetProperty(nameof(ImportDecision<LocalTrack>.Rejections)).GetSetMethod(nonPublic: false);
+            Assert.That(setter, Is.Null, "the rejection list cannot be replaced from outside");
+        }
+
+        // Exact stock UpgradeSpecification prefix, mirrored from HostAdapter.StockNotAnUpgrade (that file is not staged here).
+        private const string HostAdapterPrefix = "Not an upgrade for existing track file(s)";
 
         [Test]
         public void stock_ranks_unknown_quality_lowest_but_crescendarr_never_compares_it()

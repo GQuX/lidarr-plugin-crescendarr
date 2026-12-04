@@ -70,6 +70,9 @@ public static class AudioIntegrity
         return frames == 0 ? "no audio frames" : null;
     }
 
+    /// <summary>M29 review: the diagnosis examines at most this many bytes after the break (resync search and zero-run).</summary>
+    public const int ResyncScanBudgetBytes = 4 * 1024 * 1024;
+
     /// <summary>
     /// M29, DIAGNOSIS ONLY: for a file <see cref="Mp3Problem"/> refused, describe where and how the frame chain broke so an
     /// operator can tell a mid-stream hole from trailing data. It never changes acceptance: the file stays refused.
@@ -107,8 +110,11 @@ public static class AudioIntegrity
         }
 
         var breakAt = Math.Clamp(position, 0, data.Length);
+        // Bounded (M29 review): at most ResyncScanBudgetBytes after the break are examined, so a huge malformed file cannot
+        // make the diagnosis expensive. Each probe checks at most four frame headers. Acceptance never depends on this.
         int? resync = null;
-        for (var probe = breakAt + 1; probe + 4 <= end && resync == null; probe++)
+        var scanLimit = (int)Math.Min((long)end, (long)breakAt + 1 + ResyncScanBudgetBytes);
+        for (var probe = breakAt + 1; probe + 4 <= scanLimit && resync == null; probe++)
         {
             if (data[probe] != 0xFF) continue;
             var at = probe;
@@ -118,7 +124,9 @@ public static class AudioIntegrity
         }
 
         var tail = data[breakAt..];
-        return new Mp3Diagnosis(breakAt, frames, data.Length, Math.Max(0, end - breakAt), declared, resync, Signature(tail));
+        var exhausted = resync == null && scanLimit < end;
+        return new Mp3Diagnosis(breakAt, frames, data.Length, Math.Max(0, end - breakAt), declared, resync,
+            Signature(tail[..Math.Min(tail.Length, ResyncScanBudgetBytes)]), exhausted ? ResyncScanBudgetBytes : null);
     }
 
     /// <summary>
@@ -218,7 +226,8 @@ public static class AudioIntegrity
 }
 
 /// <summary>Where an MPEG frame chain broke. Diagnostic text only; never an acceptance decision.</summary>
-public sealed record Mp3Diagnosis(int BreakOffset, int FramesBeforeBreak, int FileLength, int AudioBytesAfterBreak, int? DeclaredFrames, int? ResyncOffset, string BytesAtBreak)
+public sealed record Mp3Diagnosis(int BreakOffset, int FramesBeforeBreak, int FileLength, int AudioBytesAfterBreak, int? DeclaredFrames, int? ResyncOffset, string BytesAtBreak,
+    int? ResyncSearchLimitedTo = null)
 {
     public override string ToString()
     {
@@ -226,7 +235,9 @@ public sealed record Mp3Diagnosis(int BreakOffset, int FramesBeforeBreak, int Fi
         var text = new System.Text.StringBuilder(System.FormattableString.Invariant($"diagnosis: break at {at:0.00}% of the file after {FramesBeforeBreak} frames, {AudioBytesAfterBreak} bytes before the recognised end tags; "));
         text.Append(ResyncOffset is { } r
             ? System.FormattableString.Invariant($"valid frames resume at byte {r}, so data is missing or damaged INSIDE the audio; ")
-            : "no valid frame chain resumes before the end; ");
+            : ResyncSearchLimitedTo is { } limit
+                ? System.FormattableString.Invariant($"no valid frame chain resumes within the {limit} bytes examined after the break (search bounded); ")
+                : "no valid frame chain resumes before the end; ");
         text.Append("bytes at the break: ").Append(BytesAtBreak);
         if (DeclaredFrames is { } d) text.Append(System.FormattableString.Invariant($"; the encoder header declares {d} frames"));
         return text.Append(". The file is still refused.").ToString();
