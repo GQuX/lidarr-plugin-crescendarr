@@ -66,7 +66,8 @@ def wait_summary(host: Host, pattern: str, start: int, deadline: float = 420) ->
 
 
 def summaries(host: Host, start: int = 0) -> list[str]:
-    return re.findall(r"CRESCENDARR CYCLE_SUMMARY [^\n]*", host.text()[start:])
+    """One entry per cycle: the console line only. The NLog copy ("[Info] ...: CRESCENDARR CYCLE_SUMMARY") is the same cycle."""
+    return re.findall(r"(?m)^CRESCENDARR CYCLE_SUMMARY [^\n]*", host.text()[start:])
 
 
 def wait_cycles(host: Host, mark: int, count: int, deadline: float = 400) -> list[str]:
@@ -128,8 +129,13 @@ def lane_guarded(lane: Lane) -> None:
         downloads_intact(lane, [GOOD, WRONG])
         natives = host.text().count("NATIVE_IMPORT")
         mark = len(host.text())
-        later = wait_cycles(host, mark, 2)
-        check(all("imported=0" in s and "alreadyHandled=2" in s for s in later), "two further cycles: duplicates suppressed, nothing re-imported")
+        later = wait_cycles(host, mark, 3)
+        # Stock Blackhole lists completed folders in filesystem order. When the wrong edition was planned BEFORE the good
+        # import in the same cycle, its plan predates the library change and the next cycle re-evaluates it once (M24 by
+        # design). After that every cycle must be quiet.
+        first_ok = "alreadyHandled=2" in later[0] or ("alreadyHandled=1" in later[0] and "reevaluated=1" in later[0])
+        check(all("imported=0" in s for s in later) and first_ok and all("alreadyHandled=2" in s and "reevaluated=0" in s for s in later[1:3]),
+              "further cycles: nothing re-imported; at most one re-evaluation of the stale wrong-edition plan, then duplicates suppressed")
         check(host.text().count("NATIVE_IMPORT") == natives, "no further native import")
         queue = host.api("GET", "queue?includeUnknownArtistItems=true")
         note(f"STOCK_QUEUE {queue.get('totalRecords')} {[(r.get('title'), r.get('trackedDownloadState')) for r in queue.get('records', [])]}")
