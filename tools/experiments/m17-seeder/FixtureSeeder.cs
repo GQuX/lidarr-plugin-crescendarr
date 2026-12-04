@@ -454,7 +454,7 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
                     track.AlbumRelease = release;
                     var flac = spec.File == Quality.FLAC;
                     var ext = flac ? ".flac" : ".mp3";
-                    var path = _fileNames.BuildTrackFilePath(new List<Track> { track }, artist, album, new TrackFile { Path = Path.Combine(artist.Path, key + ext) }, ext);
+                    var path = _fileNames.BuildTrackFilePath(new List<Track> { track }, artist, album, new TrackFile { Path = Path.Combine(artist.Path, $"{key}-{n + 1:00} - {spec.Title}{ext}") }, ext);
                     Directory.CreateDirectory(Path.GetDirectoryName(path));
                     File.WriteAllBytes(path, flac ? SyntheticFlac(spec.Seconds, out _) : SilentMp3(192, spec.Seconds, out _));
                     Tag(path, spec.Recording, release.ForeignReleaseId, track.ForeignTrackId);
