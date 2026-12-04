@@ -4,6 +4,7 @@
 using System.Text;
 using System.Text.Json;
 using Crescendarr.Core.Domain;
+using Crescendarr.Core.Preview;
 using Crescendarr.Core.Registry;
 using NLog;
 using NzbDrone.Common.EnvironmentInfo;
@@ -42,6 +43,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 ["observed"] = 0, ["wouldChange"] = 0, ["wouldUpgrade"] = 0, ["wouldAdd"] = 0, ["wouldKeep"] = 0, ["noImprovement"] = 0,
                 ["review"] = 0, ["refused"] = 0, ["unavailable"] = 0, ["inProgress"] = 0, ["unchanged"] = 0, ["reevaluated"] = 0, ["errors"] = 0,
+                // M29: tentative (provisional, unverified) comparisons are counted apart and never as a would-be change.
+                ["provisionalTracks"] = 0, ["tentativeAdd"] = 0, ["tentativeKeep"] = 0, ["tentativeUpgrade"] = 0, ["weakHostMatch"] = 0, ["alternateEdition"] = 0,
             };
             var settings = CrescendarrAuditConfiguration.Read(_notifications, out var problem);
             var state = AuditBarrier.Initialise(_appFolder, _rootFolders);
@@ -151,7 +154,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var current = new SourceIdentity(clientId, item.DownloadId, folder, Digest(observation.IncomingSha));
             var previous = Read(state, folder);
             var decision = DownloadRegistryPolicy.Decide(previous, current, evaluation, OperationEvidence.None);
-            var tracks = libraryProblem == null ? Tracks(observation) : new List<TrackPreview>();
+            // M29: the provisional preview is computed from the same snapshot, AFTER the verified plan, and never alters it.
+            var provisional = libraryProblem == null ? ProvisionalFacts.Evaluate(observation) : new ProvisionalResult { Diagnosis = null };
+            var tracks = libraryProblem == null ? Tracks(observation, provisional) : new List<TrackPreview>();
+            var unmatched = libraryProblem == null ? Unmatched(observation) : new List<object>();
             var outcome = decision.Action == RegistryAction.Review ||
                 (decision.Action == RegistryAction.SkipUnchanged && DownloadRegistryPolicy.ReviewStates.Contains(decision.State))
                 ? decision.State
@@ -175,6 +181,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             else if (outcome == "LibraryUnavailable") counters["unavailable"]++;
             else counters["review"]++;
 
+            counters["provisionalTracks"] += tracks.Count(t => t.Identity == nameof(IdentityTier.Provisional));
+            counters["tentativeAdd"] += tracks.Count(t => t.Tentative == "Add");
+            counters["tentativeKeep"] += tracks.Count(t => t.Tentative == "Keep");
+            counters["tentativeUpgrade"] += tracks.Count(t => t.Tentative == "Upgrade");
+            if (provisional.Diagnosis?.Category == IdentificationCategory.WeakHostMatch) counters["weakHostMatch"]++;
+            if (provisional.Diagnosis?.Category == IdentificationCategory.AlternateEdition) counters["alternateEdition"]++;
+
             var changed = previous == null || previous.State != outcome || previous.Evaluation != evaluation;
             if (changed)
             {
@@ -195,11 +208,25 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 artist = observation.Artist?.Name, album = observation.Album?.Title,
                 monitoredRelease = observation.MonitoredRelease == null ? null : $"{observation.MonitoredRelease.Title} [{observation.MonitoredRelease.ForeignReleaseId}]",
                 candidateRelease = observation.CandidateRelease == null ? null : $"{observation.CandidateRelease.Title} [{observation.CandidateRelease.ForeignReleaseId}]",
+                identification = provisional.Diagnosis == null ? null : new
+                {
+                    category = provisional.Diagnosis.Category.ToString(), summary = provisional.Diagnosis.Summary, editionDiffers = provisional.Diagnosis.EditionDiffers,
+                    albumMatch = provisional.Diagnosis.AlbumMatchPercent, albumMatchRequired = provisional.Diagnosis.AlbumMatchRequiredPercent,
+                    worstTrackMatch = provisional.Diagnosis.WorstTrackMatchPercent, worstTrackRequired = provisional.Diagnosis.WorstTrackRequiredPercent,
+                    differing = provisional.Diagnosis.DifferingComponents,
+                },
                 tracks,
+                unmatchedIncoming = unmatched,
                 summary = new
                 {
                     upgrade = tracks.Count(t => t.Action == "Upgrade"), keep = tracks.Count(t => t.Action == "Keep"), add = tracks.Count(t => t.Action == "Add"),
                     review = tracks.Count(t => t.Action == "Review"), missing = tracks.Count(t => t.Action == "Missing"),
+                },
+                provisional = new
+                {
+                    notice = "TENTATIVE: not verified. Lidarr accepted the match and the files' own tags agree, but the embedded MusicBrainz IDs are missing or incomplete. Never imported automatically.",
+                    fingerprint = provisional.Preview.Fingerprint, tracks = tracks.Count(t => t.Identity == nameof(IdentityTier.Provisional)),
+                    add = tracks.Count(t => t.Tentative == "Add"), keep = tracks.Count(t => t.Tentative == "Keep"), upgrade = tracks.Count(t => t.Tentative == "Upgrade"),
                 },
             };
         }
@@ -216,7 +243,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (root == null) return "the artist folder is not inside a configured root folder";
             if (Disk.HasLinkInChain(artistPath, root)) return "the artist folder is reached through a symbolic link";
             var artistState = Disk.Probe(artistPath);
-            if (artistState != Disk.PathState.Directory) return $"the artist folder is not reachable ({artistState}); unmounted, offline or no permission";
+            // M29: wording only; any non-directory artist folder still stops the preview.
+            if (artistState != Disk.PathState.Directory)
+                return LibraryAvailability.ExplainArtistFolder(artistState.ToString(), Disk.Probe(root) == Disk.PathState.Directory, o.ArtistTrackFileCount);
             foreach (var file in o.TrackFiles.Values)
             {
                 var fileState = Disk.Probe(file.Path);
@@ -227,23 +256,31 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return null;
         }
 
-        public sealed record TrackPreview(int Track, string Title, string Action, string Current, string Incoming, string Reason, bool KeepsLyric, string Candidate);
+        /// <summary>
+        /// One row per monitored track. <see cref="Action"/> is the VERIFIED planner action (unchanged semantics). The M29 fields are
+        /// separate: <see cref="Identity"/> (Verified/Provisional/Unverified), <see cref="Tentative"/> (an unverified preview only),
+        /// the evidence for it and the uncertainty against it.
+        /// </summary>
+        public sealed record TrackPreview(int Track, string Title, string Action, string Current, string Incoming, string Reason, bool KeepsLyric, string Candidate,
+            int Disc = 1, string Identity = null, string Tentative = null, string TentativeReason = null, string[] Evidence = null, string[] Uncertainty = null,
+            string CurrentNote = null);
 
         /// <summary>Per album track: what a selective import would do, with current and incoming quality as stock names them.</summary>
-        private static List<TrackPreview> Tracks(Observation o)
+        private static List<TrackPreview> Tracks(Observation o, ProvisionalResult provisional)
         {
             var result = new List<TrackPreview>();
             if (o.AlbumTracks == null || o.AlbumTracks.Count == 0) return result;
             var decisions = o.Plan?.Decisions ?? System.Collections.Immutable.ImmutableArray<TrackDecision>.Empty;
+            var identities = provisional.Assessments.ToDictionary(a => a.CandidateKey, StringComparer.Ordinal);
+            var tentative = provisional.Preview.Comparisons.ToDictionary(c => c.CandidateKey, StringComparer.Ordinal);
             foreach (var track in o.AlbumTracks.OrderBy(t => t.MediumNumber).ThenBy(t => t.AbsoluteTrackNumber))
             {
-                o.TrackFiles.TryGetValue(track.TrackFileId, out var file);
-                var current = track.TrackFileId > 0 ? file?.Quality?.Quality?.Name ?? "unknown" : null;
+                var (current, note) = Current(o, track);
                 var decision = decisions.FirstOrDefault(d => d.RecordingIds.Any(r => Same(r, track.ForeignRecordingId)));
                 if (decision == null)
                 {
                     result.Add(new TrackPreview(track.AbsoluteTrackNumber, track.Title, track.TrackFileId > 0 ? "Unchanged" : "Missing", current, null,
-                        track.TrackFileId > 0 ? "not in this download" : "missing and not in this download", false, null));
+                        track.TrackFileId > 0 ? "not in this download" : "missing and not in this download", false, null, track.MediumNumber, CurrentNote: note));
                     continue;
                 }
 
@@ -255,11 +292,42 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     MergeAction.KeepExisting => "Keep",
                     _ => "Review",
                 };
+                identities.TryGetValue(decision.CandidateKey, out var identity);
+                tentative.TryGetValue(decision.CandidateKey, out var guess);
+                string tentativeAction = guess == null || guess.Action == TentativeAction.None ? null : guess.Action.ToString();
                 result.Add(new TrackPreview(track.AbsoluteTrackNumber, track.Title, action, current, stock?.Item.Quality?.Quality?.Name, decision.ReasonCode,
-                    decision.Lyrics.PreserveExistingLrc, decision.CandidateKey));
+                    decision.Lyrics.PreserveExistingLrc, decision.CandidateKey, track.MediumNumber,
+                    identity?.Tier.ToString(), tentativeAction, guess == null ? null : (guess.Action == TentativeAction.None ? "no tentative comparison: " : string.Empty) + guess.Reason,
+                    identity?.Evidence.ToArray(), identity?.Uncertainty.ToArray(), note));
             }
 
             return result;
+        }
+
+        /// <summary>Current quality as stock names it, and why it may not be comparable (never guessed).</summary>
+        private static (string? Quality, string? Note) Current(Observation o, Track track)
+        {
+            if (track.TrackFileId <= 0) return (null, null);
+            if (o.TrackFiles.TryGetValue(track.TrackFileId, out var file))
+                return (file.Quality?.Quality?.Name ?? "unknown", file.Quality?.Quality?.Id == Qualities.Quality.Unknown.Id ? "Lidarr does not know this file's quality; no Upgrade or Keep is inferred from it" : null);
+            if (o.OtherAlbumFiles.TryGetValue(track.TrackFileId, out var other))
+                return (other.Quality?.Quality?.Name ?? "unknown", "the file is recorded under another album; it is not treated as owned by this album");
+            return ("unknown", "the track points at a file record that could not be read");
+        }
+
+        /// <summary>Incoming files whose matched recording is not on the monitored release (e.g. another edition's interludes).</summary>
+        private static List<object> Unmatched(Observation o)
+        {
+            var monitored = (o.AlbumTracks ?? new List<Track>()).Select(t => t.ForeignRecordingId).ToList();
+            return o.ByCandidate.OrderBy(k => k.Key, StringComparer.Ordinal)
+                .Where(k => !(k.Value.Item.Tracks ?? new List<Track>()).Any(t => monitored.Any(r => Same(r, t.ForeignRecordingId))))
+                .Select(k => (object)new
+                {
+                    candidate = k.Key,
+                    lidarrMatched = string.Join(" / ", (k.Value.Item.Tracks ?? new List<Track>()).Select(t => $"{t.MediumNumber}-{t.AbsoluteTrackNumber} {t.Title}")),
+                    reason = (k.Value.Item.Tracks ?? new List<Track>()).Count == 0 ? "Lidarr matched this file to no track" : "matched to a recording that is not on the monitored edition",
+                })
+                .ToList();
         }
 
         /// <summary>Why a plan is not importable as-is: the planner's reason codes and stock's own rejections, never silent.</summary>
@@ -327,7 +395,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             var json = JsonSerializer.Serialize(new
             {
-                version = CrescendarrBuild.Version, build = CrescendarrBuild.Flavor, generatedUtc = DateTime.UtcNow,
+                schema = ReportSchema, version = CrescendarrBuild.Version, build = CrescendarrBuild.Flavor, generatedUtc = DateTime.UtcNow,
                 notice = "AUDIT ONLY: this is a preview. Nothing was imported, moved, deleted, relinked, approved or settled.",
                 counters, clientProblems, downloads,
             }, Indented);
@@ -335,6 +403,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             Disk.WriteDurable(Path.Combine(state, "report.md"), Markdown(JsonDocument.Parse(json).RootElement), replace: true);
             Disk.WriteDurable(Path.Combine(state, "diagnostics-redacted.json"), Redacted(JsonDocument.Parse(json).RootElement), replace: true);
         }
+
+        /// <summary>M29: 2 adds identity tiers, tentative comparisons, identification diagnosis and unmatched incoming files.</summary>
+        public const int ReportSchema = 2;
 
         private static string Markdown(JsonElement report)
         {
@@ -353,20 +424,45 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 text.Append('\n');
                 if (S("monitoredRelease") != null) text.Append("- Monitored edition: ").Append(S("monitoredRelease")).Append('\n');
                 if (S("candidateRelease") != null) text.Append("- Download identified as: ").Append(S("candidateRelease")).Append('\n');
+                if (d.TryGetProperty("identification", out var id) && id.ValueKind == JsonValueKind.Object)
+                    text.Append("- Identification (").Append(id.GetProperty("category").GetString()).Append("): ").Append(id.GetProperty("summary").GetString()).Append('\n');
                 var tracks = d.GetProperty("tracks");
-                if (tracks.GetArrayLength() == 0) continue;
-                text.Append("\n| # | Title | Would | Current | Incoming | Why | Lyric kept |\n|---|---|---|---|---|---|---|\n");
-                foreach (var t in tracks.EnumerateArray())
+                if (tracks.GetArrayLength() > 0)
                 {
-                    string T(string name) => t.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : string.Empty;
-                    text.Append("| ").Append(t.GetProperty("Track").GetInt32()).Append(" | ").Append(T("Title").Replace("|", "/", StringComparison.Ordinal))
-                        .Append(" | ").Append(T("Action")).Append(" | ").Append(T("Current")).Append(" | ").Append(T("Incoming")).Append(" | ").Append(T("Reason"))
-                        .Append(" | ").Append(t.GetProperty("KeepsLyric").GetBoolean() ? "yes" : string.Empty).Append(" |\n");
+                    var anyTentative = tracks.EnumerateArray().Any(t => t.TryGetProperty("Tentative", out var v) && v.ValueKind == JsonValueKind.String);
+                    if (anyTentative)
+                        text.Append("\n> **Tentative = NOT verified.** Lidarr accepted the match and these files' own tags agree with the monitored tracks, ")
+                            .Append("but their embedded MusicBrainz IDs are missing or incomplete. Nothing here is ever imported automatically.\n");
+                    text.Append("\n| # | Title | Verified action | Tentative (unverified) | Identity | Current | Incoming | Why | Lyric kept |\n|---|---|---|---|---|---|---|---|---|\n");
+                    foreach (var t in tracks.EnumerateArray())
+                    {
+                        string T(string name) => t.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : string.Empty;
+                        var why = T("Reason");
+                        if (t.TryGetProperty("Uncertainty", out var u) && u.ValueKind == JsonValueKind.Array && u.GetArrayLength() > 0)
+                            why += "; uncertain: " + string.Join(", ", u.EnumerateArray().Select(x => x.GetString()));
+                        if (T("CurrentNote").Length > 0) why += "; " + T("CurrentNote");
+                        text.Append("| ").Append(t.GetProperty("Track").GetInt32()).Append(" | ").Append(T("Title").Replace("|", "/", StringComparison.Ordinal))
+                            .Append(" | ").Append(T("Action")).Append(" | ").Append(T("Tentative")).Append(" | ").Append(T("Identity"))
+                            .Append(" | ").Append(T("Current")).Append(" | ").Append(T("Incoming")).Append(" | ").Append(why.Replace("|", "/", StringComparison.Ordinal))
+                            .Append(" | ").Append(t.GetProperty("KeepsLyric").GetBoolean() ? "yes" : string.Empty).Append(" |\n");
+                    }
+                }
+
+                if (d.TryGetProperty("unmatchedIncoming", out var extra) && extra.ValueKind == JsonValueKind.Array && extra.GetArrayLength() > 0)
+                {
+                    text.Append("\nIncoming files not on the monitored edition:\n");
+                    foreach (var e in extra.EnumerateArray())
+                        text.Append("- `").Append(e.GetProperty("candidate").GetString()).Append("`: ").Append(e.GetProperty("reason").GetString())
+                            .Append(e.GetProperty("lidarrMatched").GetString() is { Length: > 0 } m ? " (Lidarr: " + m + ")" : string.Empty).Append('\n');
                 }
             }
 
             return text.ToString();
         }
+
+        private static string Text(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+        private static double? Number(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
 
         private static string Verdict(string state) => state switch
         {
@@ -387,15 +483,27 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 id = Disk.Sha(Encoding.UTF8.GetBytes(d.GetProperty("downloadId").GetString() ?? string.Empty))[..12],
                 state = d.GetProperty("state").GetString(),
+                identification = d.TryGetProperty("identification", out var id) && id.ValueKind == JsonValueKind.Object
+                    ? new
+                    {
+                        category = id.GetProperty("category").GetString(), editionDiffers = id.GetProperty("editionDiffers").GetBoolean(),
+                        albumMatch = Number(id, "albumMatch"), albumMatchRequired = Number(id, "albumMatchRequired"),
+                        worstTrackMatch = Number(id, "worstTrackMatch"), worstTrackRequired = Number(id, "worstTrackRequired"),
+                        differing = id.GetProperty("differing").EnumerateArray().Select(x => x.GetString()).ToList(),
+                    }
+                    : null,
+                unmatchedIncoming = d.TryGetProperty("unmatchedIncoming", out var extra) && extra.ValueKind == JsonValueKind.Array ? extra.GetArrayLength() : 0,
                 tracks = d.GetProperty("tracks").EnumerateArray().Select(t => new
                 {
                     action = t.GetProperty("Action").GetString(), current = t.GetProperty("Current").GetString(), incoming = t.GetProperty("Incoming").GetString(),
-                    reason = t.GetProperty("Reason").GetString(),
+                    reason = t.GetProperty("Reason").GetString(), identity = Text(t, "Identity"), tentative = Text(t, "Tentative"),
+                    uncertainty = t.TryGetProperty("Uncertainty", out var u) && u.ValueKind == JsonValueKind.Array ? u.EnumerateArray().Select(x => x.GetString()).ToList() : null,
+                    currentUnknown = Text(t, "CurrentNote") != null,
                 }).ToList(),
             }).ToList();
             return JsonSerializer.Serialize(new
             {
-                version = report.GetProperty("version").GetString(), counters = report.GetProperty("counters"),
+                schema = ReportSchema, version = report.GetProperty("version").GetString(), counters = report.GetProperty("counters"),
                 clientProblems = report.GetProperty("clientProblems").GetArrayLength(), downloads,
             }, Indented);
         }

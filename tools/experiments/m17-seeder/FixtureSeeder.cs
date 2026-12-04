@@ -245,6 +245,31 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
             Download("Crescendarr Synthetic Album [good]", ReleaseMbid, 2);
             Download("Crescendarr Synthetic Album [wrong edition]", AltReleaseMbid, 3);
 
+            // M29: downloads WITHOUT embedded MusicBrainz IDs, as ordinary Usenet releases often are. Title/number/disc/
+            // album/artist tags only; the remix variant changes the titles; the conflict variant carries a wrong recording ID.
+            void Tagless(string name, bool flac, Func<int, string> title, Func<int, string> recording)
+            {
+                var folder = Path.Combine(prepared, name);
+                Directory.CreateDirectory(folder);
+                for (var i = 1; i <= total; i++)
+                {
+                    var path = Path.Combine(folder, $"{i:D2} - {title(i)}.{(flac ? "flac" : "mp3")}");
+                    File.WriteAllBytes(path, flac ? SyntheticFlac(Seconds(i), out _) : SilentMp3(256, Seconds(i), out _));
+                    new AudioTag
+                    {
+                        Title = title(i), Performers = new[] { ArtistName }, AlbumArtists = new[] { ArtistName }, Album = AlbumTitle,
+                        Track = (uint)i, Disc = 1, DiscCount = 1, Year = 2020, MusicBrainzTrackId = recording(i)
+                    }.Write(path);
+                    var check = new AudioTag(path);
+                    if (!check.IsValid || !string.IsNullOrEmpty(check.MusicBrainzReleaseId) || check.Quality?.Quality != (flac ? Quality.FLAC : Quality.MP3_256))
+                        throw new CommandFailedException($"Synthetic tagless track {name}/{i} unreadable or carries a release ID.");
+                }
+            }
+
+            Tagless("Crescendarr Synthetic Album [tagless flac]", true, i => $"Synthetic Track {i}", _ => null);
+            Tagless("Crescendarr Synthetic Album [tagless remix]", false, i => $"Synthetic Track {i} (Club Remix)", _ => null);
+            Tagless("Crescendarr Synthetic Album [conflicting id]", false, i => $"Synthetic Track {i}", i => Uuid(9, i));
+
             var foreign = SeedForeign(rootFolder, profile, metadataProfile);
             SettleModified();
             var seed = new
