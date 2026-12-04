@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import sys
@@ -38,7 +39,7 @@ from run_disposable_m17 import Failure, Host, check, files_state, note, sha, sta
 from run_disposable_m18 import GOOD, MP3_256, Lane, prepare  # noqa: E402
 from run_disposable_m20 import WRONG  # noqa: E402
 
-LANES = ("audit-readonly", "package-lifecycle")
+LANES = ("audit-readonly", "package-lifecycle", "recording-inventory", "recording-inventory-cifs")
 WRITER_COMMANDS = ("CrescendarrImport", "CrescendarrRecover", "CrescendarrApprove", "CrescendarrPropose", "CrescendarrCycle",
                    "CrescendarrPlan", "CrescendarrOperatorStatus", "CrescendarrSeedFixture")
 NORMAL_CLIENT = "Usenet Blackhole"
@@ -402,6 +403,125 @@ def m29_provisional(lane: Lane, entries: dict) -> None:
           "the shareable diagnostics keep identity tiers")
 
 
+# M31a: expected catalog verdicts of the seeder's "three-recordings" fixture (FixtureSeeder.SeedRecordings).
+RECORDING_VERDICTS = {
+    "Crescendarr Synthetic Album": "HoldsPreferredCopy",              # holds the preferred FLAC of recording 2
+    "Synthetic Track 1": "CatalogRedundantWithCopies",                # single: R1's preferred copy is the compilation FLAC
+    "Synthetic Track 3": "HoldsPreferredCopy",                        # single holds the only copy of R3
+    "Synthetic Track 2": "ContainsExclusive",                         # single with an exclusive B-side
+    "Crescendarr Synthetic EP": "CatalogRedundantWithCopies",         # EP treated like a single
+    "Crescendarr Synthetic Hits": "HoldsPreferredCopy",               # a compilation may own the preferred copy
+    "Crescendarr Synthetic Live": "ContainsExclusive",                # a live recording is a different recording
+    "Crescendarr Synthetic Album (Deluxe)": "ContainsExclusive",      # bonus track
+}
+
+
+def run_inventory(lane: Lane, host: Host, deadline: float = 240) -> tuple[dict, str, float]:
+    start = len(host.text())
+    began = time.monotonic()
+    result = host.command({"name": "CrescendarrRecordingInventory", "reason": "test"}, deadline=deadline)
+    elapsed = time.monotonic() - began
+    check(status(result) == "completed", f"the recording inventory command completed ({elapsed:.1f} s)")
+    summary = re.findall(r"CRESCENDARR AUDIT_RECORDINGS_SUMMARY [^\n]*", host.text()[start:])
+    check(summary, "the inventory logged a summary")
+    note("INVENTORY " + summary[-1])
+    data = json.loads((state_dir(lane) / "recordings" / "inventory.json").read_text())
+    verdicts = {r["Title"]: r["Verdict"] for r in data["releases"]}
+    note("INVENTORY_VERDICTS " + json.dumps(verdicts))
+    note("INVENTORY_SPACE " + json.dumps(data["space"]))
+    note("INVENTORY_PROBE " + json.dumps(data["probe"]))
+    return data, summary[-1], elapsed
+
+
+def verdicts(data: dict) -> dict[str, str]:
+    return {r["Title"]: r["Verdict"] for r in data["releases"]}
+
+
+def check_healthy_inventory(data: dict, label: str) -> None:
+    v = verdicts(data)
+    for title, wanted in RECORDING_VERDICTS.items():
+        check(v.get(title) == wanted, f"{label}: {title} -> {wanted} (got {v.get(title)})")
+    space = data["space"]
+    check(space["TheoreticalCopies"] == 3 and space["BlockedWhileMonitoredCopies"] == 1,
+          f"{label}: theoretical = EP R1, EP R2, compilation R2; blocked = the compilation's R2 copy; the album's lyric-holding R1 copy excluded ({space})")
+    check(space["VerifiedActionableCopies"] == 0 and space["VerifiedActionableBytes"] == 0, f"{label}: verified actionable is 0 (audio identity not read)")
+    check(all(r["AudioEvidence"] == "NotRead" and r["ActionEligibility"] == "NotEligible" for r in data["releases"]), f"{label}: every release NotRead / NotEligible")
+    check(data["counters"]["actionEligible"] == 0, f"{label}: nothing is action-eligible")
+    titles = {r["AlbumId"]: r["Title"] for r in data["releases"]}
+    check(any(titles.get(o["AlbumA"]) == "Crescendarr Synthetic Album" and titles.get(o["AlbumB"]) == "Crescendarr Synthetic Album (Deluxe)" and o["AContainedInB"]
+              for o in data["overlaps"]), f"{label}: the standard album is reported as fully contained in the deluxe edition")
+    r1 = next(g for g in data["recordings"] if g["Key"].endswith("000000000001") and g["Key"].startswith("00000001"))
+    preferred = next(c for c in r1["Copies"] if c["Role"] == "Preferred")
+    check(preferred["Category"] == "CompilationOrSoundtrack" and preferred["QualityName"] == "FLAC", f"{label}: R1's preferred copy is the compilation FLAC ({preferred})")
+    check(any(c["Note"] and c["Note"].startswith("LyricOnlyOnThisCopy") for c in r1["Copies"]), f"{label}: the album's R1 copy holding the only lyric is kept out of space figures")
+
+
+def check_unknown_storage(data: dict, label: str) -> None:
+    v = verdicts(data)
+    check(v.get("Synthetic Track 1") == "CatalogUnknown" and v.get("Crescendarr Synthetic EP") == "CatalogUnknown",
+          f"{label}: copies on unreachable storage make the single and EP undecided, never redundant ({v})")
+    check(data["space"]["TheoreticalCopies"] == 0, f"{label}: no space is claimed while storage is unknown")
+    check(not any(r["Verdict"] in ("CatalogRedundantWithCopies",) for r in data["releases"]), f"{label}: nothing is catalog-redundant with copies")
+
+
+def lane_recordings(lane: Lane, share=None) -> None:
+    """M31a on the real stock daemon: catalog-level recording inventory, read-only, bounded storage access."""
+    host = boot(lane)
+    try:
+        client = host.api("GET", "downloadclient")[0]
+        connect(host, 1, [client["id"]], str(lane.watch), cycle=1440)
+        base = Baseline(lane, host, "before-inventory")
+
+        data, summary, elapsed = run_inventory(lane, host)
+        check_healthy_inventory(data, "healthy storage")
+        check("workerStuck=False" in summary and data["probe"]["performed"] > 0, "copies in multi-copy recordings were stat-probed")
+        markdown = (state_dir(lane) / "recordings" / "inventory.md").read_text()
+        check("Catalog-level findings, not verified audio" in markdown and "Synthetic Track 1" in markdown, "the readable report states the evidence level")
+        redacted = (state_dir(lane) / "recordings" / "inventory-redacted.json").read_text()
+        check("Synthetic" not in redacted and str(lane.base) not in redacted, "the shareable inventory contains no names or paths")
+        base.compare(host, "after-inventory", settings=False)
+
+        if share is None:
+            # Unreadable artist folder (the same signal as an unmounted or stale share): unknown, never redundant.
+            artist = lane.artist_path
+            mode = artist.stat().st_mode
+            os.chmod(artist, 0)
+            try:
+                blocked, _, _ = run_inventory(lane, host)
+                check_unknown_storage(blocked, "unreadable artist folder")
+            finally:
+                os.chmod(artist, stat.S_IMODE(mode))
+        else:
+            # Frozen SMB server (issue #72): the command must finish within its bounds, and nothing is redundant.
+            share.signal_server(signal.SIGSTOP)
+            note("SMB_SERVER_FROZEN (SIGSTOP) for the inventory")
+            try:
+                frozen, frozen_summary, frozen_elapsed = run_inventory(lane, host, deadline=300)
+                check(frozen_elapsed < 200, f"the inventory command finished while the share was frozen ({frozen_elapsed:.1f} s)")
+                check_unknown_storage(frozen, "frozen SMB server")
+                check(frozen["probe"]["workerStuck"] or any("not reachable" in n for n in frozen["probe"]["notes"]),
+                      f"the report says storage was unresponsive ({frozen['probe']})")
+            finally:
+                share.signal_server(signal.SIGCONT)
+                note("SMB_SERVER_RESUMED (SIGCONT)")
+            limit = time.monotonic() + 300
+            while True:
+                again, again_summary, _ = run_inventory(lane, host)
+                if "workerStuck=False" in again_summary and verdicts(again).get("Synthetic Track 1") == "CatalogRedundantWithCopies":
+                    break
+                check(time.monotonic() < limit, "after the share resumed the inventory recovered")
+                time.sleep(15)
+            check_healthy_inventory(again, "after the share resumed")
+
+        healthy, _, _ = run_inventory(lane, host)
+        check_healthy_inventory(healthy, "storage restored")
+        base.compare(host, "final", settings=False)
+        written = sorted(str(p.relative_to(lane.data)) for p in state_dir(lane).rglob("*") if p.is_file())
+        check(written and all(w.startswith("crescendarr-audit/") for w in written), "every inventory file lives in the audit state folder")
+    finally:
+        host.stop()
+
+
 def lane_lifecycle(lane: Lane, packages: Path) -> None:
     zips = sorted(packages.glob("crescendarr-audit-beta-*.zip"))
     check(len(zips) == 2, f"two candidate packages to install and upgrade ({[z.name for z in zips]})")
@@ -491,6 +611,23 @@ def run(bin_dir: Path, artifact: Path, seeder: Path, name: str, base: Path) -> N
             dll.write_bytes(archive.read("Lidarr.Plugin.Crescendarr.dll"))
         lane = prepare(bin_dir, dll, seeder, base, "three")
         lane_lifecycle(lane, artifact)
+    elif name == "recording-inventory":
+        lane = prepare(bin_dir, artifact, seeder, base, "three-recordings")
+        lane_recordings(lane)
+    elif name == "recording-inventory-cifs":
+        from cifs_fixture import CifsShare
+        export = Path(tempfile.mkdtemp(prefix="crescendarr-m25-export-", dir=base.parent)).resolve()
+        samba = Path(tempfile.mkdtemp(prefix="crescendarr-m25-samba-", dir=base.parent)).resolve()
+        share = CifsShare(export, base / "library", samba)
+        try:
+            share.configure()
+            share.start_server()
+            share.mount()
+            note(f"CIFS_EVIDENCE {json.dumps(share.evidence())}")
+            lane = prepare(bin_dir, artifact, seeder, base, "three-recordings")
+            lane_recordings(lane, share)
+        finally:
+            share.teardown()
     else:
         lane = prepare(bin_dir, artifact, seeder, base, "three")
         lane_readonly(lane)

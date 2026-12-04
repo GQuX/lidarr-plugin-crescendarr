@@ -13,6 +13,9 @@ on:
       - 'src/Crescendarr.Core/Preview/IdentificationDiagnosis.cs'
       - 'src/Crescendarr.Core/Policies/IHostQualityPolicy.cs'
       - 'src/Crescendarr.Lidarr.Plugin/StockQualityPolicy.cs'
+      - 'src/Crescendarr.Core/Recordings/**'
+      - 'src/Crescendarr.Core/Preview/ProvisionalIdentity.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/ProfileRanking.cs'
       - '.github/workflows/native-lidarr-characterization.yml'
   workflow_dispatch:
 
@@ -56,6 +59,9 @@ jobs:
           cp crescendarr/src/Crescendarr.Core/Preview/IdentificationDiagnosis.cs \
             crescendarr/src/Crescendarr.Core/Policies/IHostQualityPolicy.cs \
             crescendarr/src/Crescendarr.Lidarr.Plugin/StockQualityPolicy.cs \
+            crescendarr/src/Crescendarr.Core/Recordings/RecordingInventory.cs \
+            crescendarr/src/Crescendarr.Core/Preview/ProvisionalIdentity.cs \
+            crescendarr/src/Crescendarr.Lidarr.AuditPlugin/ProfileRanking.cs \
             upstream-lidarr/src/NzbDrone.Core.Test/MediaFiles/
           # Upstream Core.Test relies on a platform assembly loaded via Assembly.Load
           # in AutoMoqer. An isolated test-project-only build does not stage it.
