@@ -37,7 +37,12 @@ public static class AudioIntegrity
         }
 
         var end = data.Length;
-        if (end - position >= 128 && data[end - 128] == 'T' && data[end - 127] == 'A' && data[end - 126] == 'G') end -= 128;
+        var hasId3v1 = false;
+        if (end - position >= 128 && data[end - 128] == 'T' && data[end - 127] == 'A' && data[end - 126] == 'G') { end -= 128; hasId3v1 = true; }
+
+        // M30: a Lyrics3 v2.00 block immediately before the ID3v1 tag is metadata, not audio. Only an exactly
+        // self-consistent block is skipped (see Lyrics3V2Start); anything else stays part of the audio and is refused.
+        if (hasId3v1 && Lyrics3V2Start(data, position, end) is { } lyrics) end = lyrics;
         if (end - position >= 32 && data.Slice(end - 32, 8).SequenceEqual("APETAGEX"u8))
         {
             var tag = data.Slice(end - 32, 32);
@@ -80,7 +85,9 @@ public static class AudioIntegrity
         }
 
         var end = data.Length;
-        if (end - start >= 128 && data[end - 128] == 'T' && data[end - 127] == 'A' && data[end - 126] == 'G') end -= 128;
+        var hasId3v1 = false;
+        if (end - start >= 128 && data[end - 128] == 'T' && data[end - 127] == 'A' && data[end - 126] == 'G') { end -= 128; hasId3v1 = true; }
+        if (hasId3v1 && Lyrics3V2Start(data, start, end) is { } lyrics) end = lyrics;
         if (end - start >= 32 && data.Slice(end - 32, 8).SequenceEqual("APETAGEX"u8))
         {
             var tag = data.Slice(end - 32, 32);
@@ -112,6 +119,50 @@ public static class AudioIntegrity
 
         var tail = data[breakAt..];
         return new Mp3Diagnosis(breakAt, frames, data.Length, Math.Max(0, end - breakAt), declared, resync, Signature(tail));
+    }
+
+    /// <summary>
+    /// M30: the start offset of a Lyrics3 v2.00 block that ends exactly at <paramref name="end"/> (the start of a present
+    /// ID3v1 tag), or null. Narrow by design, matching the operator-verified real trailer
+    /// ("LYRICSBEGIN" + fields + 6-digit size + "LYRICS200"):
+    /// the end marker is "LYRICS200"; the six preceding bytes are ASCII digits giving the length N of "LYRICSBEGIN" plus
+    /// all fields; the block begins with "LYRICSBEGIN" at end-15-N, at or after the audio start; the fields fill exactly
+    /// N-11 bytes, each a 3-letter upper-case ID, a 5-digit ASCII length and that many bytes; there is at least one field.
+    /// Lyrics3 v1, a block not followed by ID3v1, any trailing byte between the block and ID3v1, or any length or field
+    /// inconsistency is NOT recognised, so the bytes remain part of the audio and the file is refused as before.
+    /// Recognising the block says nothing about the audio: the frame chain before it is still checked in full.
+    /// </summary>
+    private static int? Lyrics3V2Start(ReadOnlySpan<byte> data, int audioStart, int end)
+    {
+        const int Footer = 6 + 9; // size digits + "LYRICS200"
+        if (end - audioStart < Footer + 11 + 8 || !data.Slice(end - 9, 9).SequenceEqual("LYRICS200"u8)) return null;
+        if (!Digits(data.Slice(end - Footer, 6), out var length) || length < 11 + 8) return null;
+        var start = end - Footer - length;
+        if (start < audioStart || !data.Slice(start, 11).SequenceEqual("LYRICSBEGIN"u8)) return null;
+        var field = start + 11;
+        var fields = 0;
+        while (field < start + length)
+        {
+            if (start + length - field < 8) return null;
+            for (var i = 0; i < 3; i++) if (data[field + i] is < (byte)'A' or > (byte)'Z') return null;
+            if (!Digits(data.Slice(field + 3, 5), out var size)) return null;
+            field += 8 + size;
+            fields++;
+        }
+
+        return field == start + length && fields > 0 ? start : null;
+    }
+
+    private static bool Digits(ReadOnlySpan<byte> text, out int value)
+    {
+        value = 0;
+        foreach (var b in text)
+        {
+            if (b is < (byte)'0' or > (byte)'9') return false;
+            value = (value * 10) + (b - '0');
+        }
+
+        return true;
     }
 
     private static int? DeclaredFrames(ReadOnlySpan<byte> frame)
