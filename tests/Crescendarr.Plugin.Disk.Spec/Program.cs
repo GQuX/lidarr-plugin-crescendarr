@@ -21,6 +21,11 @@ internal static class Program
             ("WriteDurable with replace swaps content atomically", DurableReplace),
             ("WriteDurable refuses to write over a dangling symlink", DanglingLink),
             ("Probe distinguishes absent, file and directory", ProbeStates),
+            ("M31a bounded probe: available files, one worker thread", BoundedAvailable),
+            ("M31a bounded probe: an unreachable root makes its files unknown without per-file calls", BoundedRootDown),
+            ("M31a bounded probe: a frozen call returns within the deadline, latches stuck, never spawns a second thread", BoundedFrozen),
+            ("M31a bounded probe: per-run stat budget and total deadline leave the rest NotProbed (unknown)", BoundedBudget),
+            ("M31a bounded probe: real files on disk (missing, size mismatch, symlink, available)", BoundedRealFiles),
         };
         var failed = 0;
         foreach (var (name, test) in specs)
@@ -167,5 +172,95 @@ internal static class Program
         Check(Disk.Probe(file) == Disk.PathState.File, "file not reported as File");
         Check(Disk.Probe(Path.GetDirectoryName(file)) == Disk.PathState.Directory, "dir not reported as Directory");
         Check(Disk.Probe(Path.Combine(root, "nope", "missing.mp3")) == Disk.PathState.Absent, "missing not reported as Absent");
+    }
+
+    private static List<ProbeRequest> Requests(string rootPath, int count) =>
+        Enumerable.Range(1, count).Select(i => new ProbeRequest(i, $"{rootPath}/f{i}.flac", 10, rootPath)).ToList();
+
+    private static void BoundedAvailable()
+    {
+        var probe = new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available);
+        var report = probe.Run(Requests("/lib", 5), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10), 100);
+        Check(report.Answers.Values.All(a => a == ProbeAnswer.Available) && report.Performed == 5 && probe.ThreadsCreated == 1, "five available, one thread");
+    }
+
+    private static void BoundedRootDown()
+    {
+        var fileCalls = 0;
+        var probe = new BoundedProbe(_ => ProbeAnswer.Unavailable, _ => { Interlocked.Increment(ref fileCalls); return ProbeAnswer.Available; });
+        var report = probe.Run(Requests("/nas", 4), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10), 100);
+        Check(report.Answers.Values.All(a => a == ProbeAnswer.Unavailable) && fileCalls == 0, "root down: every copy unknown, no file stat issued");
+        Check(report.Notes.Any(n => n.Contains("never treated as absent", StringComparison.Ordinal)), "the note says unknown, not absent");
+    }
+
+    private static void BoundedFrozen()
+    {
+        using var frozen = new ManualResetEventSlim(false);
+        var calls = 0;
+        var probe = new BoundedProbe(_ => ProbeAnswer.Available, r =>
+        {
+            Interlocked.Increment(ref calls);
+            if (r.Id == 2) frozen.Wait();          // a kernel CIFS call against a SIGSTOPped server
+            return ProbeAnswer.Available;
+        });
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var first = probe.Run(Requests("/nas", 5), TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(30), 100);
+        clock.Stop();
+        Check(clock.Elapsed < TimeSpan.FromSeconds(3), $"the run returned within its deadline ({clock.ElapsedMilliseconds} ms)");
+        Check(first.Answers[1] == ProbeAnswer.Available && first.Answers[2] == ProbeAnswer.Unavailable &&
+              first.Answers[3] == ProbeAnswer.Unavailable && first.Answers[5] == ProbeAnswer.Unavailable, "frozen call and everything after it are unknown");
+        Check(first.WorkerStuck && probe.Stuck, "the worker is latched stuck");
+
+        var second = probe.Run(Requests("/nas", 3), TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(30), 100);
+        Check(second.Answers.Values.All(a => a == ProbeAnswer.Unavailable) && second.Performed == 0, "while stuck, a later run answers unknown at once");
+        Check(probe.ThreadsCreated == 1 && calls == 2, $"no second thread and no further storage calls while stuck (threads={probe.ThreadsCreated}, calls={calls})");
+
+        frozen.Set();                                  // the share thaws; the stuck call finally returns
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (probe.Stuck && waited.Elapsed < TimeSpan.FromSeconds(5)) Thread.Sleep(20);
+        var third = probe.Run(Requests("/nas", 3), TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(30), 100);
+        Check(!probe.Stuck && third.Answers.Values.All(a => a == ProbeAnswer.Available) && probe.ThreadsCreated == 1, "after the call returns, the same worker resumes");
+    }
+
+    private static void BoundedBudget()
+    {
+        var probe = new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available);
+        var report = probe.Run(Requests("/lib", 5), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10), 2);
+        Check(report.Performed == 2 && report.Answers.Values.Count(a => a == ProbeAnswer.NotProbed) == 3, "budget of 2 stats: 3 not probed");
+        var slow = new BoundedProbe(_ => ProbeAnswer.Available, _ => { Thread.Sleep(150); return ProbeAnswer.Available; });
+        var timed = slow.Run(Requests("/lib", 20), TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(400), 100);
+        Check(timed.Answers.Values.Any(a => a == ProbeAnswer.NotProbed) && timed.Performed < 20, $"total deadline stops probing ({timed.Performed} performed)");
+    }
+
+    private static void BoundedRealFiles()
+    {
+        var lib = Path.Combine(root, "lib");
+        Directory.CreateDirectory(lib);
+        File.WriteAllBytes(Path.Combine(lib, "ok.flac"), new byte[10]);
+        File.WriteAllBytes(Path.Combine(lib, "short.flac"), new byte[3]);
+        var outside = Path.Combine(root, "outside");
+        Directory.CreateDirectory(outside);
+        File.WriteAllBytes(Path.Combine(outside, "real.flac"), new byte[10]);
+        var requests = new List<ProbeRequest>
+        {
+            new(1, Path.Combine(lib, "ok.flac"), 10, lib),
+            new(2, Path.Combine(lib, "gone.flac"), 10, lib),
+            new(3, Path.Combine(lib, "short.flac"), 10, lib),
+        };
+        if (OperatingSystem.IsLinux())
+        {
+            Directory.CreateSymbolicLink(Path.Combine(lib, "linked"), outside);
+            requests.Add(new(4, Path.Combine(lib, "linked", "real.flac"), 10, lib));
+        }
+        else
+        {
+            Console.WriteLine("  (symlink case runs on Linux CI only)");
+        }
+
+        var report = BoundedProbe.Shared.Run(requests, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(20), 100);
+        Check(report.Answers[1] == ProbeAnswer.Available && report.Answers[2] == ProbeAnswer.Missing &&
+              report.Answers[3] == ProbeAnswer.SizeMismatch && (!report.Answers.ContainsKey(4) || report.Answers[4] == ProbeAnswer.ReachedThroughLink),
+            $"real states: {string.Join(",", report.Answers.OrderBy(a => a.Key).Select(a => a.Value))}");
     }
 }

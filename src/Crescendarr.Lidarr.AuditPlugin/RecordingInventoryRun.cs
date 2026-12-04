@@ -1,0 +1,282 @@
+// M31a: READ-ONLY recording-first inventory (docs/architecture/m31-recording-first-deduplication.md).
+// Its own command, never inside the download-audit cycle. Phase 1 reads Lidarr's database through stock READ APIs only.
+// Phase 2 asks the bounded, isolated probe (BoundedProbe) for stat-only availability of copies that matter (recordings
+// with two or more files). It never reads audio, never changes monitoring, files, tags, links or rows, and writes only
+// its reports under <AppData>/crescendarr-audit/recordings/. Every finding is catalog-level: audio identity NotRead,
+// action eligibility NotEligible.
+using System.Collections.Immutable;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Crescendarr.Core.Policies;
+using Crescendarr.Core.Recordings;
+using NLog;
+using NzbDrone.Common.EnvironmentInfo;
+using NzbDrone.Core.Extras.Files;
+using NzbDrone.Core.Extras.Lyrics;
+using NzbDrone.Core.MediaFiles;
+using NzbDrone.Core.Messaging.Commands;
+using NzbDrone.Core.Music;
+using NzbDrone.Core.Notifications;
+using NzbDrone.Core.Profiles.Qualities;
+using NzbDrone.Core.Qualities;
+using NzbDrone.Core.RootFolders;
+
+namespace NzbDrone.Core.Plugins.Crescendarr
+{
+    /// <summary>Recording-first inventory (M31a). Reads; writes nothing but its report folder.</summary>
+    public sealed class CrescendarrRecordingInventoryCommand : Command
+    {
+        public string Reason { get; set; } = "manual";
+        public override bool RequiresDiskAccess => false;
+        public override bool SendUpdatesToClient => true;
+        public override bool UpdateScheduledTask => false;
+    }
+
+    public sealed class CrescendarrRecordingInventoryExecutor : IExecute<CrescendarrRecordingInventoryCommand>
+    {
+        public const int ProbeBudget = 2000;
+        public static readonly TimeSpan PerProbe = TimeSpan.FromSeconds(2);
+        public static readonly TimeSpan ProbeTotal = TimeSpan.FromSeconds(60);
+
+        private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
+
+        private readonly INotificationFactory _notifications;
+        private readonly IArtistService _artists;
+        private readonly IAlbumService _albums;
+        private readonly IReleaseService _releases;
+        private readonly ITrackService _tracks;
+        private readonly ITrackRepository _trackRepository;
+        private readonly IMediaFileService _mediaFiles;
+        private readonly IExtraFileService<LyricFile> _lyrics;
+        private readonly IRootFolderService _rootFolders;
+        private readonly IAppFolderInfo _appFolder;
+        private readonly Logger _logger;
+
+        public CrescendarrRecordingInventoryExecutor(INotificationFactory notifications, IArtistService artists, IAlbumService albums, IReleaseService releases,
+            ITrackService tracks, ITrackRepository trackRepository, IMediaFileService mediaFiles, IExtraFileService<LyricFile> lyrics,
+            IRootFolderService rootFolders, IAppFolderInfo appFolder, Logger logger)
+        {
+            _notifications = notifications;
+            _artists = artists;
+            _albums = albums;
+            _releases = releases;
+            _tracks = tracks;
+            _trackRepository = trackRepository;
+            _mediaFiles = mediaFiles;
+            _lyrics = lyrics;
+            _rootFolders = rootFolders;
+            _appFolder = appFolder;
+            _logger = logger;
+        }
+
+        public void Execute(CrescendarrRecordingInventoryCommand message)
+        {
+            var settings = CrescendarrAuditConfiguration.Read(_notifications, out var problem);
+            if (settings == null || settings.Mode != (int)CrescendarrAuditMode.AuditOnly)
+            {
+                AuditLog.Emit(_logger, $"AUDIT_RECORDINGS_SKIPPED reason=\"{problem ?? "disabled"}\"");
+                return;
+            }
+
+            var state = AuditBarrier.Initialise(_appFolder, _rootFolders);
+            var clock = Stopwatch.StartNew();
+            AuditLog.Emit(_logger, $"AUDIT_RECORDINGS_START reason={message.Reason}");
+
+            // Phase 1: database only (no filesystem access).
+            var (input, profiles, tokens, paths) = ReadCatalog();
+            var ranking = new ProfileRanking(profiles, tokens);
+            var dbSeconds = clock.Elapsed.TotalSeconds;
+
+            // Phase 2: bounded, isolated stat-only probe of copies in recordings with two or more files.
+            var preliminary = RecordingInventory.Build(input, ranking);
+            var roots = _rootFolders.All().Select(r => Path.GetFullPath(r.Path).TrimEnd('/')).OrderByDescending(r => r.Length).ToList();
+            var wanted = preliminary.Groups.Where(g => g.Copies.Length > 1).SelectMany(g => g.Copies).Select(c => c.TrackFileId).Distinct().OrderBy(i => i).ToList();
+            var availability = new Dictionary<int, Availability>();
+            var requests = new List<ProbeRequest>();
+            var fileById = input.Files.ToDictionary(f => f.TrackFileId);
+            foreach (var id in wanted)
+            {
+                var file = fileById[id];
+                var full = Path.GetFullPath(file.Path);
+                var root = roots.FirstOrDefault(r => Disk.IsUnder(r, full));
+                if (root == null) availability[id] = Availability.Unavailable;
+                else requests.Add(new ProbeRequest(id, full, file.Size, root));
+            }
+
+            var probe = BoundedProbe.Shared.Run(requests, PerProbe, ProbeTotal, ProbeBudget);
+            foreach (var (id, answer) in probe.Answers) availability[id] = Enum.Parse<Availability>(answer.ToString());
+            var result = RecordingInventory.Build(input with { FileAvailability = availability }, ranking);
+
+            var notes = new List<string>(probe.Notes);
+            if (wanted.Count != requests.Count) notes.Add($"{wanted.Count - requests.Count} cop(ies) lie outside every configured root folder: treated as unknown");
+            WriteReports(state, input, result, paths, notes, probe, dbSeconds, clock.Elapsed.TotalSeconds, message.Reason);
+            AuditLog.Emit(_logger, "AUDIT_RECORDINGS_SUMMARY " + string.Join(" ", result.Counters.Select(c => c.Key + "=" + c.Value)) +
+                $" probed={probe.Performed} workerStuck={probe.WorkerStuck} theoreticalBytes={result.Space.TheoreticalBytes} verifiedActionableBytes={result.Space.VerifiedActionableBytes} seconds={clock.Elapsed.TotalSeconds:0.0}");
+        }
+
+        private (InventoryInput, Dictionary<string, QualityProfile>, Dictionary<string, QualityModel>, Dictionary<int, string>) ReadCatalog()
+        {
+            var artists = _artists.GetAllArtists();
+            var artistByMetadata = artists.GroupBy(a => a.ArtistMetadataId).ToDictionary(g => g.Key, g => g.First());
+            var monitoredRelease = _releases.GetAllReleases().Where(r => r.Monitored).GroupBy(r => r.AlbumId).ToDictionary(g => g.Key, g => g.OrderBy(r => r.Id).First());
+            var profiles = new Dictionary<string, QualityProfile>(StringComparer.Ordinal);
+            var albums = new List<CatalogAlbum>();
+            foreach (var album in _albums.GetAllAlbums().OrderBy(a => a.Id))
+            {
+                if (!artistByMetadata.TryGetValue(album.ArtistMetadataId, out var artist)) continue;
+                var profileKey = "profile-" + artist.QualityProfileId;
+                if (!profiles.ContainsKey(profileKey)) profiles[profileKey] = artist.QualityProfile.Value;
+                monitoredRelease.TryGetValue(album.Id, out var release);
+                albums.Add(new CatalogAlbum(album.Id, artist.Id, artist.Name, album.Title, album.ForeignAlbumId, album.AlbumType,
+                    (album.SecondaryTypes ?? new List<SecondaryAlbumType>()).Select(s => s.Name).ToImmutableArray(), album.Monitored,
+                    release?.Id ?? 0, release?.ForeignReleaseId, profileKey));
+            }
+
+            var releaseToAlbum = monitoredRelease.Values.ToDictionary(r => r.Id, r => r.AlbumId);
+            var tracks = new Dictionary<int, Track>();
+            foreach (var chunk in monitoredRelease.Values.Select(r => r.Id).Chunk(500))
+                foreach (var t in _tracks.GetTracksByReleases(chunk.ToList())) tracks[t.Id] = t;
+
+            var files = new Dictionary<int, TrackFile>();
+            var lyricFiles = new HashSet<int>();
+            foreach (var artist in artists)
+            {
+                foreach (var f in _mediaFiles.GetFilesByArtist(artist.Id)) files[f.Id] = f;
+                foreach (var l in _lyrics.GetFilesByArtist(artist.Id)) if (l.TrackFileId is int lyricOwner && lyricOwner > 0) lyricFiles.Add(lyricOwner);
+            }
+
+            // Tracks linked to files but not on a monitored release (global sharer set, M15).
+            foreach (var chunk in files.Keys.Chunk(500))
+                foreach (var t in _trackRepository.GetTracksByFileId(chunk)) tracks.TryAdd(t.Id, t);
+            var otherReleases = tracks.Values.Select(t => t.AlbumReleaseId).Where(id => !releaseToAlbum.ContainsKey(id)).Distinct().ToList();
+            foreach (var id in otherReleases)
+            {
+                var r = _releases.GetRelease(id);
+                if (r != null) releaseToAlbum[id] = r.AlbumId;
+            }
+
+            var tokens = new Dictionary<string, QualityModel>(StringComparer.Ordinal);
+            var paths = new Dictionary<int, string>();
+            var catalogFiles = files.Values.OrderBy(f => f.Id).Select(f =>
+            {
+                var token = StockQualityPolicy.Token(f.Quality);
+                tokens[token] = f.Quality;
+                paths[f.Id] = f.Path;
+                return new CatalogFile(f.Id, f.AlbumId, f.Path, f.Size, f.Quality?.Quality?.Name ?? "Unknown", token, f.DateAdded, lyricFiles.Contains(f.Id));
+            }).ToImmutableArray();
+
+            var monitoredIds = monitoredRelease.Values.Select(r => r.Id).ToHashSet();
+            var catalogTracks = tracks.Values.Where(t => releaseToAlbum.ContainsKey(t.AlbumReleaseId)).OrderBy(t => t.Id).Select(t => new CatalogTrack(
+                t.Id, releaseToAlbum[t.AlbumReleaseId], t.AlbumReleaseId, monitoredIds.Contains(t.AlbumReleaseId),
+                t.ForeignRecordingId, (t.OldForeignRecordingIds ?? new List<string>()).ToImmutableArray(), t.Title, t.MediumNumber,
+                t.AbsoluteTrackNumber, t.Duration, t.TrackFileId)).ToImmutableArray();
+
+            return (new InventoryInput(albums.ToImmutableArray(), catalogTracks, catalogFiles, new Dictionary<int, Availability>()), profiles, tokens, paths);
+        }
+
+        private static void WriteReports(string state, InventoryInput input, InventoryResult result, Dictionary<int, string> paths, List<string> notes,
+            ProbeReport probe, double dbSeconds, double totalSeconds, string reason)
+        {
+            var folder = Path.Combine(state, "recordings");
+            var albumTitles = input.Albums.ToDictionary(a => a.AlbumId, a => a.Title);
+            var report = new
+            {
+                schema = 1,
+                version = CrescendarrBuild.Version,
+                build = CrescendarrBuild.Flavor,
+                generatedUtc = DateTime.UtcNow,
+                reason,
+                notice = "AUDIT ONLY, CATALOG-LEVEL. Findings come from Lidarr's database (MusicBrainz recording IDs). Audio identity is NOT read (NotRead); " +
+                    "every action is NotEligible. Nothing was unmonitored, deleted, moved, linked, retagged or imported.",
+                axes = new { catalogRedundancy = "Lidarr database", audioIdentity = "NotRead (M31a)", actionEligibility = "NotEligible (recommendations only)" },
+                counters = result.Counters,
+                space = result.Space,
+                probe = new { performed = probe.Performed, workerStuck = probe.WorkerStuck, notes, databaseSeconds = dbSeconds, totalSeconds },
+                releases = result.Releases,
+                overlaps = result.Overlaps,
+                neighbours = result.Neighbours,
+                recordings = result.Groups.Where(g => g.Appearances.Select(a => a.AlbumId).Distinct().Count() > 1 || g.Copies.Length > 1),
+            };
+            Disk.WriteDurable(Path.Combine(folder, "inventory.json"), JsonSerializer.Serialize(report, Json), replace: true);
+            Disk.WriteDurable(Path.Combine(folder, "inventory.md"), Markdown(result, albumTitles, notes), replace: true);
+            Disk.WriteDurable(Path.Combine(folder, "inventory-redacted.json"), JsonSerializer.Serialize(new
+            {
+                schema = 1,
+                version = CrescendarrBuild.Version,
+                counters = result.Counters,
+                space = new
+                {
+                    result.Space.TheoreticalCopies, result.Space.TheoreticalBytes, result.Space.BlockedWhileMonitoredCopies, result.Space.BlockedWhileMonitoredBytes,
+                    result.Space.VerifiedActionableCopies, result.Space.VerifiedActionableBytes, result.Space.UndecidedCopies, result.Space.UndecidedBytes,
+                },
+                verdicts = result.Releases.GroupBy(r => (r.Category, r.Verdict)).Select(g => new { category = g.Key.Category, verdict = g.Key.Verdict, count = g.Count() }),
+                undecidedReasons = result.Groups.Where(g => g.Decision == GroupDecision.Undecided).SelectMany(g => g.Reasons.Take(1))
+                    .Select(r => r.Split(':')[0]).GroupBy(r => r).Select(g => new { reason = g.Key, count = g.Count() }),
+                probe = new { performed = probe.Performed, workerStuck = probe.WorkerStuck, unknownRootFolders = notes.Count(n => n.StartsWith("root folder", StringComparison.Ordinal)) },
+            }, Json), replace: true);
+        }
+
+        private static string Markdown(InventoryResult result, Dictionary<int, string> titles, List<string> notes)
+        {
+            string T(int id) => titles.TryGetValue(id, out var t) ? t.Replace("|", "/", StringComparison.Ordinal) : "album " + id;
+            static string Size(long bytes) => bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):0.00} GiB" : $"{bytes / (double)(1L << 20):0.0} MiB";
+            var text = new StringBuilder();
+            text.Append("# Crescendarr recording inventory (audit only, catalog level)\n\n");
+            text.Append("> **Catalog-level findings, not verified audio.** Matches come from MusicBrainz recording IDs in Lidarr's database. ")
+                .Append("The audio of each file was **not** read, and nothing here is safe to act on automatically. Nothing was changed.\n\n");
+            text.Append("## Summary\n\n| | |\n|---|---|\n");
+            foreach (var (k, v) in result.Counters) text.Append("| ").Append(k).Append(" | ").Append(v).Append(" |\n");
+            var s = result.Space;
+            text.Append("\n## Space (kept apart, never summed)\n\n| Figure | Copies | Size |\n|---|---|---|\n")
+                .Append($"| Theoretical, if every catalog match is confirmed | {s.TheoreticalCopies} | {Size(s.TheoreticalBytes)} |\n")
+                .Append($"| ...of which blocked while their release stays monitored | {s.BlockedWhileMonitoredCopies} | {Size(s.BlockedWhileMonitoredBytes)} |\n")
+                .Append($"| Verified actionable | {s.VerifiedActionableCopies} | {Size(s.VerifiedActionableBytes)} |\n")
+                .Append($"| Undecided (storage unknown, profiles differ, incomparable quality) | {s.UndecidedCopies} | {Size(s.UndecidedBytes)} |\n\n")
+                .Append("Verified actionable: ").Append(s.VerifiedActionableNote).Append(".\n");
+            if (notes.Count > 0)
+            {
+                text.Append("\n## Storage notes\n\n");
+                foreach (var n in notes) text.Append("- ").Append(n).Append('\n');
+            }
+
+            void Releases(string heading, Func<ReleaseFinding, bool> filter, int limit)
+            {
+                var list = result.Releases.Where(filter).Take(limit).ToList();
+                if (list.Count == 0) return;
+                text.Append("\n## ").Append(heading).Append("\n\n| Artist | Release | Type | Monitored | Catalog verdict | Why |\n|---|---|---|---|---|---|\n");
+                foreach (var r in list)
+                    text.Append("| ").Append(r.ArtistName.Replace("|", "/", StringComparison.Ordinal)).Append(" | ").Append(r.Title.Replace("|", "/", StringComparison.Ordinal))
+                        .Append(" | ").Append(r.Category).Append(" | ").Append(r.Monitored ? "yes" : "no").Append(" | ").Append(r.Verdict)
+                        .Append(" | ").Append(string.Join("; ", r.Tracks.Select(t => $"{t.Position}. {t.Title}: {t.Coverage}")).Replace("|", "/", StringComparison.Ordinal)).Append(" |\n");
+            }
+
+            Releases("Singles and EPs whose every recording appears elsewhere (catalog-level, review only)",
+                r => r.Category is ReleaseCategory.Single or ReleaseCategory.EP && r.Verdict is ReleaseVerdict.CatalogRedundantWithCopies or ReleaseVerdict.CatalogRedundantCatalogOnly, 500);
+            Releases("Singles and EPs that must stay monitored (exclusive recordings)", r => r.Category is ReleaseCategory.Single or ReleaseCategory.EP && r.Verdict == ReleaseVerdict.ContainsExclusive, 500);
+            Releases("Releases with undecided recordings", r => r.Verdict == ReleaseVerdict.CatalogUnknown, 200);
+
+            var contained = result.Overlaps.Where(o => o.AContainedInB || o.BContainedInA).Take(200).ToList();
+            if (contained.Count > 0)
+            {
+                text.Append("\n## Editions fully contained in another (for example standard vs deluxe)\n\n| Contained | In | Shared recordings |\n|---|---|---|\n");
+                foreach (var o in contained)
+                {
+                    var (inner, outer) = o.AContainedInB ? (o.AlbumA, o.AlbumB) : (o.AlbumB, o.AlbumA);
+                    text.Append("| ").Append(T(inner)).Append(" | ").Append(T(outer)).Append(" | ").Append(o.Shared).Append(" |\n");
+                }
+            }
+
+            var hints = result.Neighbours.Where(n => n.CatalogReviewHint).Take(200).ToList();
+            if (hints.Count > 0)
+            {
+                text.Append("\n## Catalog review: same title, different recordings within 3 s (kept separate)\n\n");
+                foreach (var n in hints)
+                    text.Append("- ").Append(n.BaseTitle).Append(": ").Append(string.Join(", ", n.Variants.Select(v => $"{v.Title} ({v.DurationMs / 1000.0:0.0} s, {v.Albums} release(s), {v.Key[..8]})"))).Append('\n');
+            }
+
+            return text.ToString();
+        }
+    }
+}

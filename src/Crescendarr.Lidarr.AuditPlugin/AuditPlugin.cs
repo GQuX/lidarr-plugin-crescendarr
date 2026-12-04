@@ -250,6 +250,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly Logger _logger;
         private DateTime _lastPush = DateTime.MinValue;
 
+        /// <summary>M31a: the recording inventory runs as its own command, first ~10 minutes after start, then daily.</summary>
+        public static readonly TimeSpan InventoryInterval = TimeSpan.FromHours(24);
+        private DateTime _nextInventory = DateTime.UtcNow.AddMinutes(10);
+
         public CrescendarrAuditScheduler(IManageCommandQueue queue, INotificationFactory notifications, Logger logger)
         {
             _queue = queue;
@@ -282,11 +286,24 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 }
 
                 _queue.Push(new CrescendarrAuditCycleCommand { Reason = reason });
+                ConsiderInventory();
             }
             catch (Exception error)
             {
                 AuditLog.Emit(_logger, "AUDIT_SCHEDULE_FAILED " + error.GetType().Name + ": " + error.Message);
             }
+        }
+
+        private void ConsiderInventory()
+        {
+            lock (Gate)
+            {
+                if (DateTime.UtcNow < _nextInventory) return;
+                if (_queue.All().Any(c => c.Name == "CrescendarrRecordingInventory" && c.Status is CommandStatus.Queued or CommandStatus.Started)) return;
+                _nextInventory = DateTime.UtcNow + InventoryInterval;
+            }
+
+            _queue.Push(new CrescendarrRecordingInventoryCommand { Reason = "schedule" });
         }
     }
 

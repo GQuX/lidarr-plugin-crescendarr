@@ -10,5 +10,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/Disk.cs" Link="Plugin/Disk.cs" />
+    <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/BoundedProbe.cs" Link="Audit/BoundedProbe.cs" />
   </ItemGroup>
 </Project>
