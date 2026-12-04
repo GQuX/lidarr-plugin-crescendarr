@@ -42,6 +42,10 @@ LANES = ("audit-readonly", "package-lifecycle")
 WRITER_COMMANDS = ("CrescendarrImport", "CrescendarrRecover", "CrescendarrApprove", "CrescendarrPropose", "CrescendarrCycle",
                    "CrescendarrPlan", "CrescendarrOperatorStatus", "CrescendarrSeedFixture")
 NORMAL_CLIENT = "Usenet Blackhole"
+# M29: downloads without embedded MusicBrainz IDs (seeded by the fixture seeder).
+TAGLESS = "Crescendarr Synthetic Album [tagless flac]"
+REMIX = "Crescendarr Synthetic Album [tagless remix]"
+CONFLICT = "Crescendarr Synthetic Album [conflicting id]"
 
 
 def audit_env(lane: Lane) -> dict[str, str]:
@@ -226,7 +230,7 @@ def lane_readonly(lane: Lane) -> None:
 
         # 1. Installed and even configured with defaults: nothing is observed.
         connect(host, 0, [], "")
-        for name in (GOOD, WRONG):
+        for name in (GOOD, WRONG, TAGLESS, REMIX, CONFLICT):
             shutil.move(str(lane.base / "prepared" / name), str(lane.watch / name))
         base = Baseline(lane, host, "with-downloads")
         mark = len(host.text())
@@ -241,7 +245,7 @@ def lane_readonly(lane: Lane) -> None:
         while time.monotonic() < deadline:
             run_cycle(host)
             entries = report(lane)
-            if entries.get(GOOD, {}).get("state") == "WouldImport" and WRONG in entries:
+            if entries.get(GOOD, {}).get("state") == "WouldImport" and all(n in entries for n in (WRONG, TAGLESS, REMIX, CONFLICT)):
                 break
             time.sleep(10)
         good, wrong = entries.get(GOOD), entries.get(WRONG)
@@ -250,6 +254,7 @@ def lane_readonly(lane: Lane) -> None:
         track2 = [t for t in good["tracks"] if t["Track"] == 2][0]
         check("FLAC" in (track2["Current"] or ""), f"the kept track shows its better current quality ({track2['Current']})")
         check(wrong is not None and wrong["state"] in ("NeedsReview", "Blocked") and wrong.get("reason"), "the wrong edition says why it needs review")
+        m29_provisional(lane, entries)
         markdown = (state_dir(lane) / "report.md").read_text()
         check("AUDIT ONLY" in markdown and "| 2 |" in markdown and "Keep" in markdown, "the readable report lists the tracks and says AUDIT ONLY")
         redacted = (state_dir(lane) / "diagnostics-redacted.json").read_text()
@@ -352,6 +357,49 @@ def lane_readonly(lane: Lane) -> None:
         check(not any(lane.data.glob("plugins/**/*.probe")) and not any((lane.base / "library").rglob("*probe*")), "no probe file was ever written")
     finally:
         host.stop()
+
+
+def tentative(entry: dict) -> dict[int, str]:
+    return {t["Track"]: t["Tentative"] for t in entry["tracks"] if t.get("Tentative")}
+
+
+def m29_provisional(lane: Lane, entries: dict) -> None:
+    """M29 on the real stock daemon: tagless files Lidarr accepted are previewed TENTATIVELY, never as a verified change."""
+    full = json.loads((state_dir(lane) / "report.json").read_text())
+    check(full.get("schema") == 2, f"the report schema is versioned (schema={full.get('schema')})")
+    by_folder = {d["folder"]: d for d in full["downloads"]}
+    tagless, remix, conflict = by_folder[TAGLESS], by_folder[REMIX], by_folder[CONFLICT]
+    for name, entry in ((TAGLESS, tagless), (REMIX, remix), (CONFLICT, conflict)):
+        note(f"M29 {name}: state={entry['state']} identification={entry.get('identification')} reason={entry.get('reason')}")
+        for t in entry["tracks"]:
+            note(f"M29   track {t['Track']}: verified={t['Action']}/{t['Reason']} identity={t.get('Identity')} tentative={t.get('Tentative')} "
+                 f"uncertainty={t.get('Uncertainty')} evidence={t.get('Evidence')}")
+        check(entry["state"] != "WouldImport", f"{name}: never a would-be library change")
+        check(all(t["Action"] not in ("Upgrade", "Add", "Keep") for t in entry["tracks"] if t.get("Candidate")),
+              f"{name}: no verified planner action for unverified files")
+
+    check(tagless["identification"]["category"] == "Identified", f"tagless: Lidarr accepted the monitored edition ({tagless['identification']})")
+    check(all(t["Reason"] == "UNVERIFIED_IDENTITY" for t in tagless["tracks"]), "tagless: the verified planner still says UNVERIFIED_IDENTITY")
+    check(all(t.get("Identity") == "Provisional" for t in tagless["tracks"]), "tagless: every track is Provisional (Lidarr accepted it and its tags agree)")
+    check(tentative(tagless) == {1: "Upgrade", 2: "Keep", 3: "Add"},
+          f"tagless FLAC: tentative Upgrade over MP3-192, Keep the equal FLAC, Add the missing track ({tentative(tagless)})")
+    check(tagless["provisional"]["fingerprint"].startswith("provisional-") and tagless["provisional"]["fingerprint"] != tagless["planId"],
+          "the provisional fingerprint is separate from the verified plan ID")
+    check(not tentative(remix) and all(t.get("Identity") != "Provisional" for t in remix["tracks"]),
+          "remix titles: no tentative comparison, never provisional")
+    check(any("TITLE_MISMATCH" in (t.get("Uncertainty") or []) or "HOST_MATCH_REJECTED" in (t.get("Uncertainty") or []) for t in remix["tracks"])
+          or remix["identification"]["category"] != "Identified", "remix titles: the uncertainty is named")
+    check(not tentative(conflict) and all(t.get("Identity") != "Provisional" for t in conflict["tracks"]),
+          "a conflicting embedded recording ID: never provisional")
+    counters = full["counters"]
+    check(counters["tentativeAdd"] >= 1 and counters["tentativeUpgrade"] >= 1 and counters["wouldChange"] == 1,
+          f"tentative actions are counted apart; only the verified good download is a would-be change ({counters})")
+    markdown = (state_dir(lane) / "report.md").read_text()
+    check("Tentative = NOT verified" in markdown and "| Verified action | Tentative (unverified) | Identity |" in markdown,
+          "the readable report separates verified, tentative and identity")
+    redacted = json.loads((state_dir(lane) / "diagnostics-redacted.json").read_text())
+    check(redacted.get("schema") == 2 and any(t.get("identity") == "Provisional" for d in redacted["downloads"] for t in d["tracks"]),
+          "the shareable diagnostics keep identity tiers")
 
 
 def lane_lifecycle(lane: Lane, packages: Path) -> None:

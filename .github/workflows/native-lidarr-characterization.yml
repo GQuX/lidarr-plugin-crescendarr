@@ -10,6 +10,9 @@ on:
     paths:
       - 'tests/LidarrNative/**'
       - 'src/Crescendarr.Lidarr.Preflight/**'
+      - 'src/Crescendarr.Core/Preview/IdentificationDiagnosis.cs'
+      - 'src/Crescendarr.Core/Policies/IHostQualityPolicy.cs'
+      - 'src/Crescendarr.Lidarr.Plugin/StockQualityPolicy.cs'
       - '.github/workflows/native-lidarr-characterization.yml'
   workflow_dispatch:
 
@@ -47,6 +50,12 @@ jobs:
           # Build the SAME real, read-only preflight source that will be ABI-checked
           # against published binaries. This is not a Lidarr upstream modification.
           cp crescendarr/src/Crescendarr.Lidarr.Preflight/CrescendarrEditionPreflight.cs \
+            upstream-lidarr/src/NzbDrone.Core.Test/MediaFiles/
+          # M29: the SAME pure diagnosis parser and quality policy sources the plugins compile, tested against stock's
+          # real rejection texts and QualityModelComparer.
+          cp crescendarr/src/Crescendarr.Core/Preview/IdentificationDiagnosis.cs \
+            crescendarr/src/Crescendarr.Core/Policies/IHostQualityPolicy.cs \
+            crescendarr/src/Crescendarr.Lidarr.Plugin/StockQualityPolicy.cs \
             upstream-lidarr/src/NzbDrone.Core.Test/MediaFiles/
           # Upstream Core.Test relies on a platform assembly loaded via Assembly.Load
           # in AutoMoqer. An isolated test-project-only build does not stage it.
