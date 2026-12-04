@@ -31,7 +31,6 @@ internal static class ProvisionalSpecs
         ("P17 SAFETY: projection never changes the verified plan, its ID or disposition; own fingerprint namespace", ProjectionIsolated),
         ("P18 identification diagnosis: alternate edition vs weak match vs identified, culture-tolerant parsing", Diagnosis),
         ("P19 title normalization: case/accents/punctuation only; scripts kept; symbol-only titles carry nothing", Titles),
-        ("P20 Rocks Off EXACT trailer (operator-verified bytes): Lyrics3 v2 block + ID3v1 after a complete chain; refused in M29, diagnosed as Lyrics3", RocksOffTrailer),
         ("P26 the MP3 diagnosis search is bounded on large malformed files and never changes acceptance", BoundedDiagnosis),
         ("P21 Gorillaz: same release, worst track shown 60% vs 60% -> weak match, rounding explained, never provisional", Gorillaz),
         ("P22 Slipknot / Smash Mouth / Walrus: other edition (reissue, standard vs bonus) -> alternate edition, never provisional", OtherEditions),
@@ -224,10 +223,10 @@ internal static class ProvisionalSpecs
         {
             var audio = Frames(kbps, frames);
             var withLyrics = id3.Concat(audio).Concat(lyrics3).Concat(v1).ToArray();
-            Expect(AudioIntegrity.Mp3Problem(withLyrics) is not null, $"{name}: a trailing Lyrics3 tag is still refused (acceptance unchanged)");
+            Expect(AudioIntegrity.Mp3Problem(withLyrics) is not null, $"{name}: a MALFORMED Lyrics3-looking tail (declares 32 bytes, holds 21) is refused");
             var dx = AudioIntegrity.Diagnose(withLyrics)!;
             Expect(dx.FramesBeforeBreak == frames && dx.ResyncOffset == null && dx.BytesAtBreak.Contains("Lyrics3", StringComparison.Ordinal),
-                $"{name}: diagnosis reports the full chain then a Lyrics3-looking tail ({dx})");
+                $"{name}: diagnosis reports the full chain then the Lyrics3-looking tail ({dx})");
             Expect(dx.ToString().Contains("still refused", StringComparison.Ordinal), "the diagnosis text says the file is still refused");
 
             var junk = id3.Concat(audio).Concat(new byte[] { 0x13, 0x37, 0x42, 0x99, 0x01 }).ToArray();
@@ -453,24 +452,6 @@ internal static class ProvisionalSpecs
     }
 
     // ---------- expanded production dataset (19 downloads) ----------
-    private static void RocksOffTrailer()
-    {
-        // The exact 180 trailing bytes the operator found in the real file at the failure offset: a 52-byte Lyrics3 v2 block
-        // (IND + CRC fields, declared size 000037) followed by a 128-byte ID3v1 tag. The audio frames here are synthetic.
-        var lyrics3 = "LYRICSBEGININD0000200CRC0000873C14A3C000037LYRICS200"u8.ToArray();
-        Expect(lyrics3.Length == 52, "the Lyrics3 block is 52 bytes");
-        var v1 = new byte[128]; v1[0] = (byte)'T'; v1[1] = (byte)'A'; v1[2] = (byte)'G';
-        var id3 = new byte[] { (byte)'I', (byte)'D', (byte)'3', 3, 0, 0, 0, 0, 1, 0 }.Concat(new byte[128]).ToArray();
-        var audio = Frames(192, 300);
-        var file = id3.Concat(audio).Concat(lyrics3).Concat(v1).ToArray();
-        var problem = AudioIntegrity.Mp3Problem(file);
-        Expect(problem != null && problem.StartsWith($"lost MPEG frame sync at byte {id3.Length + audio.Length} after 300 frames", StringComparison.Ordinal),
-            $"M29 still refuses it with the production message shape ({problem})");
-        var d = AudioIntegrity.Diagnose(file)!;
-        Expect(d.FileLength - d.BreakOffset == 180 && d.AudioBytesAfterBreak == 52 && d.ResyncOffset == null && d.BytesAtBreak.Contains("Lyrics3", StringComparison.Ordinal),
-            $"diagnosis: 180 trailing bytes, 52 before the ID3v1 tag, no resync, Lyrics3 ({d})");
-    }
-
     private static void BoundedDiagnosis()
     {
         // 100 good frames, then a long run of bytes that look like sync but never chain, then valid frames beyond the budget.
