@@ -79,6 +79,8 @@ public static class IdentificationDiagnoser
             if (album != null) text.Add(string.Create(CultureInfo.InvariantCulture, $"album match {album:0.#}% (needs {albumNeed:0.#}%)"));
             if (track != null) text.Add(string.Create(CultureInfo.InvariantCulture, $"worst track match {track:0.#}% (needs {trackNeed:0.#}%)"));
             if (noTracks) text.Add("no tracks matched");
+            if ((album != null && album >= albumNeed) || (track != null && track >= trackNeed))
+                text.Add("a score shown equal to its threshold was rounded for display: Lidarr's exact score was just below it");
             if (!parts.IsEmpty) text.Add("differing: " + string.Join(", ", parts));
             return string.Join("; ", text);
         }

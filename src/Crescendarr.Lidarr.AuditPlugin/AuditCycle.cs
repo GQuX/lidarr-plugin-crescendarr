@@ -243,7 +243,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (root == null) return "the artist folder is not inside a configured root folder";
             if (Disk.HasLinkInChain(artistPath, root)) return "the artist folder is reached through a symbolic link";
             var artistState = Disk.Probe(artistPath);
-            if (artistState != Disk.PathState.Directory) return $"the artist folder is not reachable ({artistState}); unmounted, offline or no permission";
+            // M29: wording only; any non-directory artist folder still stops the preview.
+            if (artistState != Disk.PathState.Directory)
+                return LibraryAvailability.ExplainArtistFolder(artistState.ToString(), Disk.Probe(root) == Disk.PathState.Directory, o.ArtistTrackFileCount);
             foreach (var file in o.TrackFiles.Values)
             {
                 var fileState = Disk.Probe(file.Path);

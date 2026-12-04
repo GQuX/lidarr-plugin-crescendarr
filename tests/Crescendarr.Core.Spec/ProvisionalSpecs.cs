@@ -31,6 +31,12 @@ internal static class ProvisionalSpecs
         ("P17 SAFETY: projection never changes the verified plan, its ID or disposition; own fingerprint namespace", ProjectionIsolated),
         ("P18 identification diagnosis: alternate edition vs weak match vs identified, culture-tolerant parsing", Diagnosis),
         ("P19 title normalization: case/accents/punctuation only; scripts kept; symbol-only titles carry nothing", Titles),
+        ("P20 Rocks Off EXACT trailer (operator-verified bytes): Lyrics3 v2 block + ID3v1 after a complete chain; refused in M29, diagnosed as Lyrics3", RocksOffTrailer),
+        ("P21 Gorillaz: same release, worst track shown 60% vs 60% -> weak match, rounding explained, never provisional", Gorillaz),
+        ("P22 Slipknot / Smash Mouth / Walrus: other edition (reissue, standard vs bonus) -> alternate edition, never provisional", OtherEditions),
+        ("P23 aliases and collaborations (Ye vs Kanye West, joint credits) are never interchangeable", Aliases),
+        ("P24 remix singles (Get Lucky remix) never match the original recording", RemixSingle),
+        ("P25 absent artist folder: never-created vs moved vs disconnected share are worded apart (outcome unchanged)", AbsentFolder),
     };
 
     // ---------- builders ----------
@@ -443,5 +449,95 @@ internal static class ProvisionalSpecs
         Expect(ProvisionalIdentity.NormalizeTitle("=") == string.Empty && ProvisionalIdentity.NormalizeTitle("G") == "g", "a symbol-only title normalizes to nothing");
         Expect(ProvisionalIdentity.NormalizeTitle("Talk (Junkie XL remix)") != ProvisionalIdentity.NormalizeTitle("Talk"), "remix suffix keeps titles distinct");
         Expect(ProvisionalIdentity.NormalizeTitle("Rock & Roll") == ProvisionalIdentity.NormalizeTitle("Rock and Roll"), "ampersand = and");
+    }
+
+    // ---------- expanded production dataset (19 downloads) ----------
+    private static void RocksOffTrailer()
+    {
+        // The exact 180 trailing bytes the operator found in the real file at the failure offset: a 52-byte Lyrics3 v2 block
+        // (IND + CRC fields, declared size 000037) followed by a 128-byte ID3v1 tag. The audio frames here are synthetic.
+        var lyrics3 = "LYRICSBEGININD0000200CRC0000873C14A3C000037LYRICS200"u8.ToArray();
+        Expect(lyrics3.Length == 52, "the Lyrics3 block is 52 bytes");
+        var v1 = new byte[128]; v1[0] = (byte)'T'; v1[1] = (byte)'A'; v1[2] = (byte)'G';
+        var id3 = new byte[] { (byte)'I', (byte)'D', (byte)'3', 3, 0, 0, 0, 0, 1, 0 }.Concat(new byte[128]).ToArray();
+        var audio = Frames(192, 300);
+        var file = id3.Concat(audio).Concat(lyrics3).Concat(v1).ToArray();
+        var problem = AudioIntegrity.Mp3Problem(file);
+        Expect(problem != null && problem.StartsWith($"lost MPEG frame sync at byte {id3.Length + audio.Length} after 300 frames", StringComparison.Ordinal),
+            $"M29 still refuses it with the production message shape ({problem})");
+        var d = AudioIntegrity.Diagnose(file)!;
+        Expect(d.FileLength - d.BreakOffset == 180 && d.AudioBytesAfterBreak == 52 && d.ResyncOffset == null && d.BytesAtBreak.Contains("Lyrics3", StringComparison.Ordinal),
+            $"diagnosis: 180 trailing bytes, 52 before the ID3v1 tag, no resync, Lyrics3 ({d})");
+    }
+
+    private static void Gorillaz()
+    {
+        var r = Release("Gorillaz", "Gorillaz", new[] { ("Re-Hash", 217_000), ("5/4", 159_000), ("Tomorrow Comes Today", 192_000) });
+        var reject = new[] { "Worst track match: 60.0 % vs 60 % [track title, track length]", "Album match is not close enough: 78.4 % vs 80 % [tracks, unmatched tracks]" };
+        var d = IdentificationDiagnoser.Diagnose(r.ReleaseId, r.ReleaseId, null, reject);
+        Expect(d.Category == IdentificationCategory.WeakHostMatch && !d.EditionDiffers && d.WorstTrackMatchPercent == 60 && d.WorstTrackRequiredPercent == 60,
+            "same release, rejected on the worst track");
+        Expect(d.Summary.Contains("rounded", StringComparison.Ordinal), "a 60% vs 60% display is explained as rounding below the threshold");
+        foreach (var a in Assess(r, true, File(r, 1, accepted: false, rejections: reject), File(r, 2, accepted: false, rejections: reject)))
+            Has(a, UncertaintyCodes.HostMatchRejected);
+        Expect(!IdentificationDiagnoser.Diagnose(r.ReleaseId, r.ReleaseId, null, new[] { "Album match is not close enough: 72.0 % vs 80 % [artist]" }).Summary.Contains("rounded", StringComparison.Ordinal),
+            "no rounding note when the score is clearly below");
+    }
+
+    private static void OtherEditions()
+    {
+        // Accepted matches to another edition (24-bit reissue, standard vs bonus-track monitored, isolated single vs album).
+        foreach (var (title, why) in new[] { ("All Hope Is Gone", "24-bit reissue"), ("Fush Yu Mang", "standard vs bonus edition"), ("I Am the Walrus", "single vs album edition") })
+        {
+            var d = IdentificationDiagnoser.Diagnose(Other, Monitored, title + " (other edition)", new[] { "Album release not requested" });
+            Expect(d.Category == IdentificationCategory.AlternateEdition && d.EditionDiffers, $"{why}: an alternate edition, not a weak match");
+            var r = Release(title, "Band", new[] { ("Song One", 200_000), ("Song Two", 210_000) });
+            foreach (var a in Assess(r, false, File(r, 1, accepted: false, rejections: new[] { "Album release not requested" })))
+            {
+                Has(a, UncertaintyCodes.EditionDisagreement);
+                Has(a, UncertaintyCodes.HostMatchRejected);
+            }
+        }
+
+        // Even a forced provisional tier cannot cross editions inside the projection (Walrus: MP3-320 vs existing FLAC 24-bit).
+        var walrus = Release("I Am the Walrus", "The Beatles", new[] { ("I Am the Walrus", 275_000) });
+        var (download, album) = Snapshots(walrus, new[] { 1 }, new[] { (1, "H", false) }, quality: "L", edition: Other);
+        var forced = ImmutableArray.Create(new IdentityAssessment("01.flac", walrus.Tracks[0].RecordingId, IdentityTier.Provisional, ImmutableArray<string>.Empty, ImmutableArray<string>.Empty));
+        var c = ProvisionalProjection.Project(download, album, new FakeHostPolicy(), forced, "plan").Comparisons.Single();
+        Expect(c.Action == TentativeAction.None && c.Reason == ReasonCodes.EditionMismatch, "no tentative comparison across editions");
+    }
+
+    private static void Aliases()
+    {
+        var r = Release("Stronger", "Ye", new[] { ("Stronger", 311_000) });
+        var alias = Assess(r, true, File(r, 1, t => t with { ArtistName = "Kanye West" })).Single();
+        Tier(alias, IdentityTier.Unverified, "an artist alias is not resolved by tag text");
+        Has(alias, UncertaintyCodes.ArtistTagMismatch);
+        var joint = Assess(r, true, File(r, 1, t => t with { ArtistName = "Ye & Ty Dolla $ign" })).Single();
+        Has(joint, UncertaintyCodes.CollaborativeCredit);
+        var featured = Assess(r, true, File(r, 1, t => t with { ArtistName = "Ye feat. Dwele" })).Single();
+        Has(featured, UncertaintyCodes.CollaborativeCredit);
+    }
+
+    private static void RemixSingle()
+    {
+        var r = Release("Get Lucky", "Daft Punk", new[] { ("Get Lucky", 248_000) });
+        var remix = Assess(r, true, File(r, 1, t => t with { Title = "Get Lucky (Daft Punk Remix)", DurationMs = 369_000 })).Single();
+        Has(remix, UncertaintyCodes.TitleMismatch);
+        Has(remix, UncertaintyCodes.DurationMismatch);
+        var edit = Assess(r, true, File(r, 1, t => t with { Title = "Get Lucky (Radio Edit)", DurationMs = 248_000 })).Single();
+        Has(edit, UncertaintyCodes.TitleMismatch);
+    }
+
+    private static void AbsentFolder()
+    {
+        var never = LibraryAvailability.ExplainArtistFolder("Absent", true, 0);
+        var moved = LibraryAvailability.ExplainArtistFolder("Absent", true, 12);
+        var offline = LibraryAvailability.ExplainArtistFolder("Absent", false, 0);
+        var denied = LibraryAvailability.ExplainArtistFolder("Error", true, 3);
+        Expect(never.Contains("never created", StringComparison.Ordinal) && never.Contains("Nothing is previewed", StringComparison.Ordinal), never);
+        Expect(moved.Contains("12 file(s)", StringComparison.Ordinal) && moved.Contains("moved", StringComparison.Ordinal), moved);
+        Expect(offline.Contains("disconnected", StringComparison.Ordinal), offline);
+        Expect(denied.Contains("permission", StringComparison.Ordinal), denied);
     }
 }

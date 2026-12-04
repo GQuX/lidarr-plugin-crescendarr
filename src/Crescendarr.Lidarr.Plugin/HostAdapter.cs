@@ -45,6 +45,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public DownloadSnapshot PlannedDownload;
         public AlbumSnapshot PlannedAlbum;
         public IHostQualityPolicy PlannedQuality;
+
+        /// <summary>M29: track files Lidarr records for the whole artist (diagnostic wording only; -1 when not read).</summary>
+        public int ArtistTrackFileCount = -1;
         public string Blocked;
     }
 
@@ -171,6 +174,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             o.Album = _albums.GetAlbum(albums[0]);
             o.Artist = _artists.GetArtist(o.Decisions[0].Item.Artist.Id);
             if (o.Album.ArtistMetadataId != o.Artist.ArtistMetadataId) { o.Blocked = "album and artist identities disagree"; return o; }
+            o.ArtistTrackFileCount = _mediaFiles.GetFilesByArtist(o.Artist.Id).Count;
             var albumReleases = _releases.GetReleasesByAlbum(o.Album.Id);
             o.CandidateRelease = albumReleases.Single(r => r.Id == releases[0]);
             var monitored = albumReleases.Where(r => r.Monitored).ToList();
