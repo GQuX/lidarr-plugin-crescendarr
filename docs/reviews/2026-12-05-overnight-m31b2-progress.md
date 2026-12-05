@@ -9,8 +9,120 @@ This is the single progress document for the overnight run, including its resume
 - **Write-enabled Crescendarr is NO-GO.** The writer build is still rejected (`WRITER_BUILD_REJECTED`).
 - **No new process sites, P/Invoke or shell execution.** There is still exactly one process site (`FpcalcRunner::Launch`), and no scanner exceptions were broadened.
 - **All implementation PRs are drafts.**
+- **The later corrective session (§0) held the same boundaries.** Its decisions, corrections, current heads and CI are in §0; §§1–12 below are the overnight record.
 
-## 1. PRs
+## 0. Corrective session after review (2026-12-05, later): decisions, corrections, current heads
+
+**Your decisions, recorded:**
+1. **Decoder: option C.** Operational fingerprinting stays blocked until an acceptable maintained, pinned decoder or a meaningful runtime sandbox exists. #82 now records this, and qualifies its findings: they establish ordinary decoder behaviour, **not** guarantees against arbitrary code execution or every malformed input.
+2. **Root** is part of the trusted administrative boundary in the supported layouts. This is documented in the design doc §11.2, together with the open-file scan's limits: descriptor passing, UID changes, mount aliases, renamed files and other namespaces. Known open descriptors still block cleanup, and unverifiable non-root ownership fails closed.
+3. **Every `hidepid` configuration is refused**, as implemented.
+4. **The D-state hooks stay off main.** On #87 they are now compiled **only into the spec program** (`CRESCENDARR_TEST_HOOKS`, defined solely by the spec project). The M25 scan fails if a hook name appears in the plugin DLL. The production runner source changes only by `#if` blocks, which the plugin build compiles out.
+5. **All acoustic verdicts stay experimental** until real-audio calibration.
+
+**Heads now** (all drafts; nothing merged; CI in §0.4):
+
+| PR | Head | Change this session |
+|---|---|---|
+| #81 | `3b3a2de` | A–D corrections (§0.1); unambiguous crefs |
+| #82 | `a0335b0` | decision C, qualification, and the new options report `m31b2-decoder-options.md` |
+| #83 | `edfad56` | cross-milestone corrections (§0.2); native-lane and container-lane fixes (§0.4) |
+| #84 | this commit | this section |
+| #85 | `f3795a5` | unchanged: no overlap with #81 or #83; 51/51 still green |
+| #86 | `0707f50` | #83 merged, and the store is bound to its fingerprint folder (§0.3) |
+| #87 | `8fcdfa0` | #86 merged, compile-time-only hooks, harness on the new store lifecycle |
+
+### 0.1 #81 corrective review
+- **A. Storage lost across a restart:**
+  - **The fault:** `Open` created the folder and lock, so a new instance on a vanished or empty AppData silently started an empty store.
+  - **The fix:** `Initialize` (first time only: creates only the leaf folder, the lock and a store-id marker; never the AppData chain) is now separate from `Open(folder, expectedStoreId)` (reopen only; creates nothing). A missing, empty or substituted store is refused, including by an **independent new process**.
+  - **Persistent storage only:** **tmpfs and overlay are refused** for the store, and the store folder must be on its parent's mount.
+  - **Deployment contract:** design §10.4a. The store id is recorded in Lidarr's database on the same volume. Re-initializing after a loss is an operator action, and restoring a backup is safe only after a reboot.
+- **B. Offline recovery:**
+  - each identity is probed **only in its own boot, PID namespace and visibility context**, never as a raw PID across namespaces;
+  - **any** non-Gone assessment, finalized or interrupted, needs a written attestation;
+  - the confirmation phrase is always required;
+  - "offline" is an explicit operator attestation (`--lidarr-stopped`), plus a best-effort refusal when a Lidarr process is visible;
+  - attestations are documented as **operator statements, not proof**.
+- **C. Read-only inspection:** `OpenReadOnly` never creates, locks or removes anything. It reads while another process holds the lock, and the folder listing is unchanged afterwards.
+- **D. Lock and mount guarantees:**
+  - the mount instance (including the **mount ID**) and the marker are re-checked before every operation and every mutation;
+  - the guarantees are scoped to concurrent Crescendarr operation and ordinary storage failure. Deliberate administrative tampering is detected best-effort only.
+- **Evidence:**
+  - Linux specs (non-root, ext4 volume): all store and recovery specs pass, including **5 new ones** (lifecycle, storage replaced, read-only, recovery contexts, refusals extended);
+  - the only failures on #81 alone are the 3 known non-reaping-PID-1 runner specs, which #83 fixes;
+  - **mutation-tested:** removing the expected-id check, read-only mode, or the namespace check makes the lifecycle, read-only and recovery-context specs fail respectively.
+
+### 0.2 #83 cross-milestone review
+- **Recovery must not forget staged files.**
+  - **The defect:** `RecoverOffline` deleted the record, which is the only ledger of retained staged files.
+  - **The fix:** a record with attempts is now rewritten as **`Recovered`**, keeping every attempt and the attestation. An invalid record listing attempts is never cleared.
+  - `Recovered` clears the process latch only. A retained file is deleted only where ownership is **verifiable**: a different boot, or the same boot **and** PID namespace without `hidepid`, **and** no holder in the open-file scan. Otherwise the file stays recorded and counted, and the slot stays taken until a reboot.
+- **Per-handle checks:** every library chunk is read through a handle whose **own** length and modification time must match Lidarr's record before and after the read, not only the path before and after the whole copy.
+- **Partial read then exception:** previously **not counted** at all; it now counts in full.
+- **Cleanup bounds:** `Release` now also refuses a staging folder off the trusted local mount. The quota fails closed if the folder holds anything other than regular files.
+- **Runner bound to the stager:** the public `FpcalcRunner` constructor takes the `AudioStager`; the explicit-root constructor is internal. The staging mount is re-checked before every launch.
+- **A regression from the overnight zombie fix, caught by the container lane:**
+  - a thread group being torn down reports **0 threads** while `Z` or `X`;
+  - `ParseStat` treated that as malformed, so a cleanly exited fpcalc became Unresolved (a race);
+  - it is now "exited", while a running process claiming 0 threads stays malformed. Spec added.
+- **Evidence:** **78/78** Linux specs pass with a non-reaping PID 1 (local container, real pinned fpcalc).
+
+### 0.3 #86 and #87
+- **#86:**
+  - the orchestrator refuses a store that is read-only or belongs to another fingerprint folder;
+  - its spec now initializes the store in an existing state folder;
+  - **83/83** Linux specs pass;
+  - **#85:** no regression, nothing to change.
+- **#87:**
+  - the harness initializes the store once and reopens it in "restarted" processes;
+  - the D-state workflow was re-dispatched on the new head (§0.4).
+
+### 0.4 CI at the current heads
+| PR | Head | Checks | Key runs |
+|---|---|---|---|
+| #81 | `3b3a2de` | **56/56** | M25 47563694988 (after re-running the failed jobs of the current head once servarr recovered) |
+| #82 | `a0335b0` | **22/22** | |
+| #83 | `edfad56` | **58/58** | isolation 47567208185 (host lane and clean container lane), native 47567208248, M25 47567208191 |
+| #85 | `f3795a5` | **51/51** | unchanged |
+| #86 | `0707f50` | **60/60** | isolation 47567211372, native 47567211277, M25 47567211285 |
+| #87 | `8fcdfa0` | **36/36** | native 47567216105, M25 47567215931 (`TEST_HOOKS_ABSENT_FROM_PLUGIN`), **D-state 47567215962 `DSTATE_EXPERIMENT_OK`**: open path Unresolved in 12.0 s, a restart refused, then cleared; mid-read `MIDREAD_PROVEN`, TimedOut in 8.06 s with fpcalc gone while frozen. Same result on 47557631181 at `18fa3c5` |
+
+**Scanner guarantees at every head (M25):** `AUDIT_SCAN_OK`; the single `PROCESS_SITE …FpcalcRunner::Launch`; `FPCALC_CALLERS 0`; `FPCALC_REACHABLE_FROM 0`; `WRITER_BUILD_REJECTED 36`; a reproducible DLL.
+
+**CI incidents during this session, and how each was classified:**
+
+| Failure | Where | Class | Evidence and action |
+|---|---|---|---|
+| native-characterization **CS0246** (`AudioStager` not found) | #83, #86, #87 | **Code: my regression** | The runner's new stager constructor widened its source closure, but the native lane copies sources into Lidarr's Core.Test. **Fixed at #83:** the lane now copies the closure, and `Disk.cs` got explicit usings. Propagated forward |
+| native **CS0419** ambiguous `cref` | #83, #86, #87 | **Code: my regression** | Overloaded `Initialize`/`Open`/`OpenReadOnly`. **Fixed at #81** with exact crefs, then propagated |
+| native **IDE0005** unnecessary using | #83, #86, #87 | **Code: my regression** | Lidarr enforces IDE0005. I reproduced it locally: the old set gave CI's exact 3 errors and the fix gives none. **Fixed at #83**, then propagated |
+| runner-specs container lane: 11 store specs "not on a trusted persistent filesystem (overlay)" | #83, #86, #87 | **Test environment, by design** | The clean container's `/tmp` is overlay, which the store now correctly refuses. The lane now puts TMPDIR on a bind mount of the runner's ext4 disk, like a `/config` volume. **No assertion was weakened** |
+| M20 / M24 / M25 / M27 **health** assertions | #81, #83, #86 | **Infrastructure** | Every failing log shows `HttpException [521:521]` from `lidarr.servarr.com` (Cloudflare: origin down). Stock Lidarr's own `CheckHealth` command failed, so the health checks that read it failed. At the same time, the same lanes passed on other heads carrying identical or superset code, and the endpoint timed out from outside too. It answered HTTP 200 later, and re-running only the current head's failed jobs passed |
+| `cifs-unmounted`: `curl: (56) Connection reset` downloading the pinned Lidarr tarball | #86 (superseded head) | **Infrastructure** | It failed before any code ran |
+| `cifs-server-loss`: `IMPORT_OUTCOME` not seen in time | #81 `3b3a2de` | **Flake** | The import happened (`NATIVE_IMPORT … Imported`). The lane passed at `596c729`, which differs only in doc comments, and passed on every superset head at the same time. The re-run of the current head passed |
+
+**Re-runs:** only failed jobs of **current** heads, once servarr recovered. Runs of superseded commits were cancelled (29 in total).
+
+### 0.5 Decoder research (new report on #82)
+- **Lidarr has moved:** `develop` switched to fpcalc **1.6.2** (`Openur.ChromaprintStatic` 1.6.2.14, FFmpeg 9.x, Lavc 63.24) together with **.NET 10** on 2026-11-17. **No released Lidarr ships it yet** (v3.2.1.5196 predates the switch).
+- **Upstream chromaprint is maintained again:** 1.6.0 (2025-08), 1.6.1 (2026-07) and 1.6.2 (2026-10), the last with FFmpeg 8.0.
+- **Neither new binary embeds its FFmpeg configuration,** so #82's static configuration gate must move to verifying the build script, plus the dynamic trace.
+- **Earliest realistic unblock under C:** a Lidarr *release* that ships a maintained fpcalc, re-traced and re-calibrated. It is still not a sandbox.
+- **Recommended spikes:**
+  - a managed-decoder spike (it removes the native memory-safety class);
+  - operator-level LSIO sidecar isolation as documented hardening.
+- **Prerequisite for any future Lidarr release:** the plugin needs a **.NET 10** compatibility check.
+
+### 0.6 Remaining blockers
+- **Decoder (C):** blocked until a maintained pinned decoder or a sandbox exists.
+- **Real-audio calibration:** required before any verdict surfaces.
+- **Production topology:** NAS and kernel not verified (the D-state evidence comes from loopback Samba on one kernel).
+- **Real Lidarr restart:** still simulated by new processes.
+- **Wiring:** the plugin must record the store id in its configuration and call `Initialize` only when none is recorded (§10.4a).
+- **.NET 10:** compatibility for the next Lidarr release.
+
+## 1. PRs (overnight heads; superseded by §0)
 
 | PR | Content | Base | Final head | CI at final head |
 |---|---|---|---|---|
@@ -224,7 +336,7 @@ All fixed.
 - **Root is trusted** not to hold staged files (decision 2).
 - **Runner staging root (requirement for the wiring milestone).** `FpcalcRunner.CheckStaged` stats its staging root on the calling thread. Production must construct the runner with the stager's validated folder (`AudioStager.Folder`). The experiment deliberately violates this to create D state. **This must be enforced when the real provider is wired.**
 
-## 10. Decisions needing your approval
+## 10. Decisions needing your approval (all decided on 2026-12-05; see §0)
 1. **Decoder risk** (#82): a/b/c. Provisional: **(c), blocked**.
 2. **Root processes and staged files:** trust root, or never clean up on such hosts.
 3. **Supported procfs:** no `hidepid` only; all other hosts fail closed.
@@ -258,8 +370,8 @@ All fixed.
 - **Simulated:** the restart, the SMB server (loopback) and the corpus (synthetic).
 - **Unverified:** the production topology, real-library accuracy and decoder memory safety.
 
-## 12. Next-session plan
-1. Decide §10, items 1 and 4. Review #81, then #83 (it carries most of tonight's safety fixes).
+## 12. Next-session plan (updated after the corrective session)
+1. Review #81, then #83 (both carry this session's corrections, §0.1 and §0.2).
 2. After #83 merges: update #86 and #87, and re-dispatch the D-state workflow on the merged head.
 3. Wiring milestone, only if the decoder decision allows it:
    - a real provider behind a manual command, off by default;
