@@ -375,11 +375,37 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
     public enum Liveness { Gone, Alive, Unverifiable }
 
+    /// <summary>
+    /// One staged file. Writing: the run's own (caller) thread may hold a write handle. Ready: written and closed.
+    /// Fingerprinting: fpcalc may hold it (the record's Launching/Running state covers that process). The library worker
+    /// thread never holds a staged file (it only reads the library), so a stuck share never pins a staged file.
+    /// </summary>
+    public sealed class StagingAttempt
+    {
+        public static readonly string[] States = { "Writing", "Ready", "Fingerprinting" };
+        private static readonly Regex Name = new Regex("^[0-9a-f]{32}\\.(flac|mp3|ogg|wav|m4a)$", RegexOptions.CultureInvariant);
+
+        public string Id { get; set; } = string.Empty;
+        public string FileName { get; set; } = string.Empty;
+        public string State { get; set; } = "Writing";
+        public long Bytes { get; set; }
+        public string? Reason { get; set; }
+
+        public bool Valid => Id.Length == 32 && Name.IsMatch(FileName ?? string.Empty) && FileName!.StartsWith(Id, StringComparison.Ordinal) &&
+                             States.Contains(State, StringComparer.Ordinal) && Bytes >= 0;
+    }
+
     /// <summary>The persisted slot (schema 2). Every identity a later instance needs to decide is recorded before it matters.</summary>
     public sealed class SlotRecord
     {
-        public const int CurrentSchema = 3;
-        public static readonly string[] States = { "Launching", "Running", "Unresolved" };
+        public const int CurrentSchema = 4;
+
+        /// <summary>
+        /// Staging: a manual run holds the slot, no fpcalc exists. Launching: an fpcalc may be created (persisted BEFORE
+        /// creation). Running: fpcalc identified. Unresolved: finalized with everything that may survive.
+        /// </summary>
+        public static readonly string[] States = { "Staging", "Launching", "Running", "Unresolved" };
+        public const int MaxAttempts = 64;
 
         public int Schema { get; set; } = CurrentSchema;
         public string State { get; set; } = "Launching";
@@ -396,6 +422,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public ProcessId? Fpcalc { get; set; }
 
         public List<ProcessId> Descendants { get; set; } = new List<ProcessId>();
+
+        /// <summary>The staging ledger (M31b-2b.2): every staged file of this run, recorded BEFORE the file is created.</summary>
+        public List<StagingAttempt> Attempts { get; set; } = new List<StagingAttempt>();
         public bool UnknownDescendant { get; set; }
         public string ExecutablePath { get; set; } = string.Empty;
         public string ExecutableSha256 { get; set; } = string.Empty;
@@ -453,6 +482,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (record.State == "Running" && record.Fpcalc == null) return "a Running record without an fpcalc identity";
             if (record.Fpcalc != null && !record.Fpcalc.Valid) return "incomplete fpcalc identity";
             if (record.Descendants == null || record.Descendants.Any(d => d == null || !d.Valid)) return "missing or incomplete descendant identity";
+            if (record.Attempts == null || record.Attempts.Count > SlotRecord.MaxAttempts || record.Attempts.Any(a => a == null || !a.Valid) ||
+                record.Attempts.Select(a => a.Id).Distinct(StringComparer.Ordinal).Count() != record.Attempts.Count)
+                return "missing, invalid or duplicated staging attempts";
             return null;
         }
 
@@ -484,6 +516,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (visibility.Presence != ProcPresence.Present) return (Liveness.Unverifiable, "procfs visibility cannot be established: " + visibility.Why);
             var trusted = !visibility.Value.Restricted;
             var owner = Probe(r.Owner!, view, trusted);
+            if (r.State == "Staging" && r.Fpcalc == null)
+            {
+                // No fpcalc exists in this phase (EndLaunch is persisted only after confirmed termination and EOF). The
+                // owner's worker never holds staged files, so the owner gone means nothing holds them.
+                return owner.Liveness == Liveness.Gone
+                    ? (Liveness.Gone, $"a staging-only run whose owner is gone ({owner.Why})")
+                    : (owner.Liveness, $"a staging run is in progress or cannot be checked (owner: {owner.Why})");
+            }
+
             if (r.Fpcalc == null)
             {
                 return owner.Liveness == Liveness.Alive
@@ -619,10 +660,17 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly object _gate = new object();
         private bool _active;
 
-        public FingerprintSlot(ISlotStore store, IProcView view)
+        private readonly Func<SlotRecord, IReadOnlyList<StagingAttempt>>? _releaseRetained;
+
+        /// <param name="releaseRetained">
+        /// Called before a proven-finished record with retained staging files is cleared; returns the attempts it could NOT
+        /// release. Null: such a record is never cleared (fail closed).
+        /// </param>
+        public FingerprintSlot(ISlotStore store, IProcView view, Func<SlotRecord, IReadOnlyList<StagingAttempt>>? releaseRetained = null)
         {
             _store = store;
             _view = view;
+            _releaseRetained = releaseRetained;
         }
 
         public static string Serialize(SlotRecord record) => JsonSerializer.Serialize(record, Json);
@@ -633,7 +681,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             catch (JsonException) { return null; }
         }
 
-        public SlotDecision TryBegin(ValidatedExecutable executable)
+        /// <summary>A whole manual run (staging + sequential fpcalc launches) holds the slot in state Staging.</summary>
+        public SlotDecision TryBeginRun(ValidatedExecutable executable) => Begin(executable, "Staging");
+
+        public SlotDecision TryBegin(ValidatedExecutable executable) => Begin(executable, "Launching");
+
+        private SlotDecision Begin(ValidatedExecutable executable, string initialState)
         {
             lock (_gate)
             {
@@ -655,13 +708,18 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     var record = Deserialize(current.Text!);
                     var (liveness, why) = ProcessIdentity.Assess(record, _view);
                     if (liveness != Liveness.Gone) return new SlotDecision(null, $"an earlier fingerprint reservation is not proven finished: {why}");
+                    if (record!.Attempts.Count > 0)
+                    {
+                        var kept = _releaseRetained?.Invoke(record) ?? record.Attempts;
+                        if (kept.Count > 0) return new SlotDecision(null, $"{kept.Count} retained staging file(s) of the earlier run cannot be released yet");
+                    }
                     var cleared = SafeDelete(current.Version!);
                     if (cleared != StoreOutcome.Ok) return new SlotDecision(null, $"the proven-finished record could not be cleared ({cleared}); another instance may be acting");
                 }
 
                 var reservation = new SlotRecord
                 {
-                    State = "Launching", BootId = boot.Value, PidNamespace = ns.Value, Uid = visibility.Value.Uid, Owner = owner.Value, ExecutablePath = executable.Path,
+                    State = initialState, BootId = boot.Value, PidNamespace = ns.Value, Uid = visibility.Value.Uid, Owner = owner.Value, ExecutablePath = executable.Path,
                     ExecutableSha256 = executable.Sha256, Reservation = Guid.NewGuid().ToString("N"), SinceUtc = DateTime.UtcNow,
                 };
                 var created = SafeWrite(() => _store.TryCreate(Serialize(reservation)));
@@ -689,11 +747,81 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return replaced == StoreOutcome.Ok ? (PublishStatus.Published, "published") : (PublishStatus.Failed, $"the fpcalc identity could not be persisted ({replaced})");
         }
 
-        /// <summary>Everything is confirmed finished: free the slot (compare-and-swap on our own version).</summary>
+        /// <summary>Record a staged file BEFORE it is created (false: do not create it).</summary>
+        public bool AddAttempt(Reservation reservation, StagingAttempt attempt)
+        {
+            lock (_gate)
+            {
+                if (!attempt.Valid || reservation.Record.Attempts.Count >= SlotRecord.MaxAttempts) return false;
+                reservation.Record.Attempts.Add(attempt);
+                if (SafeReplace(reservation, reservation.Record) == StoreOutcome.Ok) return true;
+                reservation.Record.Attempts.Remove(attempt);
+                return false;
+            }
+        }
+
+        public bool UpdateAttempt(Reservation reservation, string id, string state, long bytes, string? reason = null)
+        {
+            lock (_gate)
+            {
+                var attempt = reservation.Record.Attempts.FirstOrDefault(a => a.Id == id);
+                if (attempt == null || !StagingAttempt.States.Contains(state, StringComparer.Ordinal)) return false;
+                attempt.State = state;
+                attempt.Bytes = bytes;
+                attempt.Reason = reason;
+                return SafeReplace(reservation, reservation.Record) == StoreOutcome.Ok;
+            }
+        }
+
+        /// <summary>Forget a staged file AFTER it was deleted.</summary>
+        public bool RemoveAttempt(Reservation reservation, string id)
+        {
+            lock (_gate)
+            {
+                var attempt = reservation.Record.Attempts.FirstOrDefault(a => a.Id == id);
+                if (attempt == null) return false;
+                reservation.Record.Attempts.Remove(attempt);
+                if (SafeReplace(reservation, reservation.Record) == StoreOutcome.Ok) return true;
+                reservation.Record.Attempts.Add(attempt);
+                return false;
+            }
+        }
+
+        /// <summary>Run mode: Staging -> Launching, persisted BEFORE a process can be created.</summary>
+        public bool BeginLaunch(Reservation reservation)
+        {
+            lock (_gate)
+            {
+                if (reservation.Record.State != "Staging") return false;
+                reservation.Record.State = "Launching";
+                if (SafeReplace(reservation, reservation.Record) == StoreOutcome.Ok) return true;
+                reservation.Record.State = "Staging";
+                return false;
+            }
+        }
+
+        /// <summary>Run mode: fpcalc (and every descendant) confirmed terminated and its pipes at EOF: back to Staging.</summary>
+        public bool EndLaunch(Reservation reservation)
+        {
+            lock (_gate)
+            {
+                if (reservation.Record.State is not ("Launching" or "Running")) return false;
+                var (state, fpcalc, descendants) = (reservation.Record.State, reservation.Record.Fpcalc, reservation.Record.Descendants);
+                reservation.Record.State = "Staging";
+                reservation.Record.Fpcalc = null;
+                reservation.Record.Descendants = new List<ProcessId>();
+                if (SafeReplace(reservation, reservation.Record) == StoreOutcome.Ok) return true;
+                (reservation.Record.State, reservation.Record.Fpcalc, reservation.Record.Descendants) = (state, fpcalc, descendants);
+                return false;
+            }
+        }
+
+        /// <summary>Everything is confirmed finished AND no staged file remains: free the slot (compare-and-swap).</summary>
         public bool Release(Reservation reservation)
         {
             lock (_gate)
             {
+                if (reservation.Record.Attempts.Count > 0) return false;
                 var deleted = SafeDelete(reservation.Version);
                 _active = false;
                 return deleted == StoreOutcome.Ok;

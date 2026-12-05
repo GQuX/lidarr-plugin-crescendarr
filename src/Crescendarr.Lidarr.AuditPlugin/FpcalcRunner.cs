@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -91,7 +92,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public FpcalcResult Version(ValidatedExecutable executable)
         {
-            var result = Launch(executable, new[] { "-version" });
+            var result = Launch(executable, new[] { "-version" }, null);
             if (result.Status != FpcalcStatus.Completed) return result;
             var text = result.Detail.Trim();
             return text.StartsWith(FpcalcPins.ExpectedVersion, StringComparison.Ordinal)
@@ -99,14 +100,24 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 : result with { Status = FpcalcStatus.MalformedOutput, Detail = "unexpected version output: " + Truncate(text, 120) };
         }
 
-        /// <summary>Fingerprint one STAGED local file (generated name, directly inside the staging root, no symlink, bounded size).</summary>
-        public FpcalcResult Fingerprint(ValidatedExecutable executable, string stagedFile, int lengthSeconds)
+        private static readonly string[] ForcedFormats = { "flac", "mp3", "wav", "ogg", "mov" };
+
+        /// <summary>
+        /// Fingerprint one STAGED local file (generated name, directly inside the staging root, no symlink, bounded size).
+        /// <paramref name="run"/>: the manual run's reservation (Staging -> Launching -> Running -> Staging); null = a
+        /// reservation of its own. <paramref name="forcedFormat"/>: the demuxer chosen from the identified container
+        /// (decoder isolation mitigation 1); anything else is refused.
+        /// </summary>
+        public FpcalcResult Fingerprint(ValidatedExecutable executable, string stagedFile, int lengthSeconds, Reservation? run = null, string? forcedFormat = null)
         {
             var refusal = CheckStaged(stagedFile);
             if (refusal != null) return new FpcalcResult(FpcalcStatus.Refused, refusal);
             if (lengthSeconds < 0 || lengthSeconds > 3600) return new FpcalcResult(FpcalcStatus.Refused, "analysis length out of range");
-            var args = new[] { "-raw", "-json", "-algorithm", "2", "-length", lengthSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture), "-ignore-errors", Path.GetFullPath(stagedFile) };
-            var result = Launch(executable, args);
+            if (forcedFormat != null && !ForcedFormats.Contains(forcedFormat, StringComparer.Ordinal)) return new FpcalcResult(FpcalcStatus.Refused, "unsupported forced format");
+            var args = new List<string> { "-raw", "-json", "-algorithm", "2", "-length", lengthSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture), "-ignore-errors" };
+            if (forcedFormat != null) args.AddRange(new[] { "-format", forcedFormat });
+            args.Add(Path.GetFullPath(stagedFile));
+            var result = Launch(executable, args, run);
             return result.Status == FpcalcStatus.Completed ? Parse(result) : result;
         }
 
@@ -169,14 +180,24 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// SIGKILL of the whole tree, CONFIRMED termination of every tracked descendant, and a preserved reservation whenever
         /// anything after process creation is uncertain.
         /// </summary>
-        private FpcalcResult Launch(ValidatedExecutable executable, IReadOnlyList<string> arguments)
+        private FpcalcResult Launch(ValidatedExecutable executable, IReadOnlyList<string> arguments, Reservation? run)
         {
             var clock = Stopwatch.StartNew();
             var runEnd = _limits.Timeout;
             var cleanupEnd = _limits.Timeout + _limits.CleanupAllowance;
-            var decision = _slot.TryBegin(executable);
-            if (!decision.MayLaunch) return new FpcalcResult(FpcalcStatus.SlotBusy, decision.Reason);
-            var reservation = decision.Reservation!;
+            Reservation reservation;
+            if (run != null)
+            {
+                // The run already holds the slot: persist Launching BEFORE any process can exist.
+                if (!_slot.BeginLaunch(run)) return new FpcalcResult(FpcalcStatus.SlotBusy, "the run's reservation could not enter the launch state");
+                reservation = run;
+            }
+            else
+            {
+                var decision = _slot.TryBegin(executable);
+                if (!decision.MayLaunch) return new FpcalcResult(FpcalcStatus.SlotBusy, decision.Reason);
+                reservation = decision.Reservation!;
+            }
 
             // Before any process exists: failures release the reservation (nothing can survive).
             ProcessStartInfo start;
@@ -308,7 +329,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 }
 
                 var exitCode = process.ExitCode;
-                var released = _slot.Release(reservation);
+                var released = run != null ? _slot.EndLaunch(reservation) : _slot.Release(reservation);
                 var note = released ? string.Empty : " (the slot could not be released and stays reserved)";
                 var errText = Encoding.UTF8.GetString(errBytes);
                 if (outOver || errOver)
@@ -345,7 +366,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             FpcalcResult NotStarted(FpcalcStatus status, string detail)
             {
-                var released = _slot.Release(reservation);
+                var released = run != null ? _slot.EndLaunch(reservation) : _slot.Release(reservation);
                 return new FpcalcResult(status, released ? detail : detail + " (the reservation could not be released and stays in place)", Elapsed: clock.Elapsed);
             }
 

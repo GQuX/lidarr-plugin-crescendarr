@@ -10,6 +10,8 @@ on:
       - 'src/Crescendarr.Lidarr.AuditPlugin/Fpcalc*.cs'
       - 'src/Crescendarr.Lidarr.AuditPlugin/FileSlotStore.cs'
       - 'src/Crescendarr.Lidarr.AuditPlugin/SlotRecovery.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/AudioStager.cs'
+      - 'src/Crescendarr.Core/Recordings/AudioStaging.cs'
       - 'tools/fingerprint-recovery/**'
       - 'tests/Crescendarr.Plugin.Disk.Spec/**'
       - 'tools/audit-scan/**'
