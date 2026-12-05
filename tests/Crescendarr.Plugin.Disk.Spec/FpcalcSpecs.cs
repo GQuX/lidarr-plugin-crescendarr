@@ -27,6 +27,7 @@ internal static class FpcalcSpecs
         ("M31b-2a descendants: a descendant-inspection failure fails closed", DescendantInspectionFailure),
         ("M31b-2a bounds: one shared cleanup deadline for many unresolved descendants; no drain tasks accumulate", SharedDeadline),
         ("M31b-2a runner: only generated files directly inside the staging folder are accepted", StagedInputs),
+        ("M31b-2a runner: a process that exits (and is reaped) before it can be identified is judged by its pipes, not blocked forever", FastExit),
         ("M31b-2a slot: an fpcalc that does not exit after SIGKILL blocks every later launch until proven gone", UnresolvedBlocks),
         ("M31b-2a slot: restart recovery against real live owner and fpcalc processes", RestartRecovery),
         ("M31b-2a real fpcalc (pinned official build): version and a 948-item fingerprint", RealFpcalc),
@@ -218,7 +219,8 @@ internal static class FpcalcSpecs
             $"bytes substituted after validation: refused before launch ({swapped.Status}: {swapped.Detail})");
         Check(box.SlotText == null, "a refused launch releases the reservation (nothing was started)");
         File.WriteAllBytes(box.Fpcalc, original);
-        Check(runner.Fingerprint(validated, box.Staged(), 120).Status == FpcalcStatus.Completed && runner.Launches == 1, "restored bytes run again");
+        var restored = runner.Fingerprint(validated, box.Staged(), 120);
+        Check(restored.Status == FpcalcStatus.Completed && runner.Launches == 1, $"restored bytes run again ({restored.Status}: {restored.Detail}; launches {runner.Launches})");
 
         string Why() => box.Locator().Locate().Unavailable ?? "(validated)";
         File.SetUnixFileMode(box.Fpcalc, Sandbox.Rx | UnixFileMode.GroupWrite);
@@ -682,6 +684,21 @@ internal static class FpcalcSpecs
         Check(clock.Elapsed < Fast.Timeout + Fast.CleanupAllowance + TimeSpan.FromSeconds(1),
             $"one shared cleanup deadline, not a grace period per descendant ({clock.ElapsedMilliseconds} ms for 6)");
         Check(FpcalcRunner.ActiveDrains == 0, "no drain tasks accumulate");
+    }
+
+    private static void FastExit()
+    {
+        if (!Linux("fast exit")) return;
+        using var box = new Sandbox();
+        box.Fake("echo 'fpcalc version 1.5.1'");
+        var runner = box.Runner();
+        for (var i = 0; i < 50; i++)
+        {
+            var result = runner.Version(box.Validated());
+            Check(result.Status == FpcalcStatus.Completed && box.SlotText == null, $"run {i}: an instantly exiting process completes and frees the slot ({result.Status}: {result.Detail})");
+        }
+
+        Check(runner.Launches == 50 && FpcalcRunner.ActiveDrains == 0, "fifty launches, nothing left behind");
     }
 
     private static void StagedInputs()

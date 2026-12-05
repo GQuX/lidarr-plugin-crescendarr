@@ -515,6 +515,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public string Version { get; internal set; }
     }
 
+    public enum PublishStatus { Published, ExitedBeforeIdentified, Failed }
+
     public sealed record SlotDecision(Reservation? Reservation, string Reason)
     {
         public bool MayLaunch => Reservation != null;
@@ -584,21 +586,21 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
         }
 
-        /// <summary>Publish fpcalc's identity. False = it could not be identified or persisted (the caller must not release).</summary>
-        public bool Publish(Reservation reservation, int pid, out string why)
+        /// <summary>
+        /// Publish fpcalc's identity. <see cref="PublishStatus.ExitedBeforeIdentified"/>: the process was CONFIRMED absent
+        /// (already exited and reaped) before it could be identified; the record stays a launch owned by this live process,
+        /// and the caller decides containment from its output pipes. <see cref="PublishStatus.Failed"/>: the identity could
+        /// not be read or persisted; the caller must keep the reservation.
+        /// </summary>
+        public (PublishStatus Status, string Why) Publish(Reservation reservation, int pid)
         {
             var id = ProcessIdentity.Capture(_view, pid);
+            if (id.Presence == ProcPresence.Absent) return (PublishStatus.ExitedBeforeIdentified, $"fpcalc pid {pid} exited before it could be identified ({id.Why})");
+            if (id.Presence != ProcPresence.Present) return (PublishStatus.Failed, $"fpcalc pid {pid} could not be identified: {id.Why}");
             reservation.Record.State = "Running";
-            reservation.Record.Fpcalc = id.Presence == ProcPresence.Present ? id.Value : null;
-            if (id.Presence != ProcPresence.Present)
-            {
-                why = $"fpcalc pid {pid} could not be identified: {id.Why}";
-                return false;
-            }
-
+            reservation.Record.Fpcalc = id.Value;
             var replaced = SafeReplace(reservation, reservation.Record);
-            why = replaced == StoreOutcome.Ok ? "published" : $"the fpcalc identity could not be persisted ({replaced})";
-            return replaced == StoreOutcome.Ok;
+            return replaced == StoreOutcome.Ok ? (PublishStatus.Published, "published") : (PublishStatus.Failed, $"the fpcalc identity could not be persisted ({replaced})");
         }
 
         /// <summary>Everything is confirmed finished: free the slot (compare-and-swap on our own version).</summary>

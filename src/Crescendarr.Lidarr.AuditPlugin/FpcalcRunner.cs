@@ -231,7 +231,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             try
             {
                 pid = process.Id;
-                if (!_slot.Publish(reservation, pid, out var publishWhy))
+                var (publishStatus, publishWhy) = _slot.Publish(reservation, pid);
+                // ExitedBeforeIdentified: confirmed absent already. Containment is then judged like any escaped descendant:
+                // its output pipes must reach EOF within the shared deadline, or the run fails closed below.
+                if (publishStatus == PublishStatus.Failed)
                 {
                     // Kill what we started, but keep the reservation: the record cannot prove what happened.
                     TryKillTree();
