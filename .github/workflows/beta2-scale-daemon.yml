@@ -5,6 +5,11 @@ name: Beta 2 scale on a running stock Lidarr (dispatch only)
 # (tools/experiments/run_scale_daemon.py). Measures real database time, Lidarr memory, API and stock-command latency, and
 # availability coverage and tag-cache effectiveness over successive runs. Synthetic data only; nothing is published.
 on:
+  # Runs on a PR only when the scale harness itself changes (dispatch needs the workflow on the default branch first).
+  pull_request:
+    paths:
+      - 'tools/experiments/run_scale_daemon.py'
+      - '.github/workflows/beta2-scale-daemon.yml'
   workflow_dispatch:
     inputs:
       runs:
@@ -56,5 +61,5 @@ jobs:
         shell: bash
         run: |
           python3 tools/experiments/run_scale_daemon.py "${{ steps.runtime.outputs.bin }}" "${RUNNER_TEMP}/audit/Lidarr.Plugin.Crescendarr.dll" \
-            "${RUNNER_TEMP}/seeder/Lidarr.Plugin.CrescendarrFixtureSeeder.dll" "${{ matrix.tracks }}" "${{ inputs.runs }}" | tee "${RUNNER_TEMP}/scale.txt"
+            "${RUNNER_TEMP}/seeder/Lidarr.Plugin.CrescendarrFixtureSeeder.dll" "${{ matrix.tracks }}" "${{ inputs.runs || '3' }}" | tee "${RUNNER_TEMP}/scale.txt"
           grep -E '^SCALE_' "${RUNNER_TEMP}/scale.txt" || true
