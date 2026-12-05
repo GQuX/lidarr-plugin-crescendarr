@@ -98,6 +98,11 @@ Different recording IDs are never merged, whatever the score.
   - **What is cached:** unreadable files are cached as unreadable; a vanished file is evicted.
   - **Invalidation:** a policy version (`embedded-tags-v1`) invalidates everything when the rules change.
   - **Crashes:** the file is written only at the end of a run, so a crash mid-run keeps the previous cache.
+- **Size and modification-time race safeguards (M31b-1.1):**
+  - **Before reading:** the file's size must equal **Lidarr's recorded size** (the size the inventory and M31a's probe used). If it differs, the tags are not read, the cache is not used, the entry is evicted, and the copy's availability is downgraded from `Available` to `SizeMismatch`.
+  - **Cache hits** also require the cached size to equal Lidarr's record, not just the current stat.
+  - **After reading:** the file is re-stat'ed. If it vanished (`Missing`), changed size (`SizeMismatch`) or changed modification time at the same size (`Unavailable`, i.e. not confirmed), the reading is discarded and not cached.
+  - **Effect:** the status is `Changed`, which maps to `InspectionFailed`, sending the recording to **review**. The copy claims no space of any kind. Counted as `copiesChangedDuringInspection`.
 
 ## 5. Tests and acceptance
 

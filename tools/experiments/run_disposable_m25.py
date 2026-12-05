@@ -534,6 +534,26 @@ def lane_recordings(lane: Lane, share=None) -> None:
             check(touched["audio"]["reads"] == 1 and touched["audio"]["cacheHits"] == 9, f"a changed modification time re-reads exactly that file ({touched['audio']})")
         finally:
             os.utime(ep_copy, (st.st_atime, st.st_mtime))
+
+        # M31b-1.1: the disposable synthetic EP copy grows behind Lidarr's back (Lidarr's record keeps the old size). The copy
+        # must lose 'Available', give no tag evidence, claim no space, and its recording must not be decided on it.
+        original = ep_copy.read_bytes()
+        with ep_copy.open("ab") as grow:
+            grow.write(bytes(4096))
+        try:
+            grown, _, _ = run_inventory(lane, host)
+            copies = [c for g in grown["recordings"] for c in g["Copies"]]
+            mismatched = [c for c in copies if c["Availability"] == "SizeMismatch"]
+            check(len(mismatched) == 1 and mismatched[0]["IdentityState"] in ("NotInspected", "InspectionFailed"),
+                  f"a copy grown behind Lidarr's back is SizeMismatch and carries no tag evidence ({[(c['Availability'], c['IdentityState']) for c in mismatched]})")
+            check(grown["audio"]["candidates"] == 9 and grown["space"]["ActionEligibleCopies"] == 0 and grown["counters"]["actionEligible"] == 0,
+                  f"it is no longer an inspection candidate and nothing becomes eligible ({grown['audio']})")
+            check(grown["space"]["TagVerifiedCandidateCopies"] < 2, f"the grown copy no longer counts as tag-verified potential savings ({grown['space']})")
+        finally:
+            ep_copy.write_bytes(original)
+            os.utime(ep_copy, (st.st_atime, st.st_mtime))
+        restored, _, _ = run_inventory(lane, host)
+        check(restored["audio"]["candidates"] == 10 and restored["space"]["TagVerifiedCandidateCopies"] == 2, "restoring the file restores the previous result")
         base.compare(host, "after-audio-inspection", settings=False)
 
         if share is None:

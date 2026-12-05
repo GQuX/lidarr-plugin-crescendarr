@@ -15,8 +15,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 {
     public sealed record InspectionCandidate(int TrackFileId, string Path, long ExpectedSize);
 
+    /// <summary>
+    /// <paramref name="AvailabilityChanges"/> (M31b-1.1): copies whose storage state no longer matches the M31a probe. The run
+    /// applies them before rebuilding the inventory, so a file changed between M31a and M31b keeps no stale 'Available'.
+    /// </summary>
     public sealed record InspectionReport(
-        Dictionary<int, TagReading> Readings, int Candidates, int Reads, int CacheHits, int Failures, bool BudgetExhausted, bool WorkerStuck, List<string> Notes);
+        Dictionary<int, TagReading> Readings, int Candidates, int Reads, int CacheHits, int Failures, bool BudgetExhausted, bool WorkerStuck, List<string> Notes,
+        Dictionary<int, Availability> AvailabilityChanges = null, int Changed = 0);
 
     public sealed class AudioEvidenceInspector
     {
@@ -82,7 +87,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var readings = new Dictionary<int, TagReading>();
             var notes = new List<string>();
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            int reads = 0, hits = 0, failures = 0;
+            int reads = 0, hits = 0, failures = 0, changed = 0;
+            var availabilityChanges = new Dictionary<int, Availability>();
             var exhausted = false;
             var readBudgetHit = false;
             foreach (var candidate in candidates)
@@ -150,6 +156,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 }
 
                 readings[candidate.TrackFileId] = outcome.Reading;
+                if (outcome.Availability is Availability observed) availabilityChanges[candidate.TrackFileId] = observed;
+                if (outcome.Reading.Status == InspectionStatus.Changed)
+                {
+                    changed++;
+                    failures++;
+                    if (outcome.Evict) cache.Entries.Remove(Key(candidate.TrackFileId));
+                    continue;
+                }
+
                 if (outcome.Reading.FromCache) hits++;
                 else reads++;
                 if (outcome.Reading.Status != InspectionStatus.Read) failures++;
@@ -158,24 +173,39 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             if (readBudgetHit) notes.Add($"read budget ({readBudget} files per run) reached: some candidates keep their previous evidence or stay not inspected");
-            return new InspectionReport(readings, candidates.Count, reads, hits, failures, exhausted, _worker.Stuck, notes);
+            if (changed > 0) notes.Add($"{changed} file(s) changed since Lidarr's record or during inspection: no evidence kept, sent to review");
+            return new InspectionReport(readings, candidates.Count, reads, hits, failures, exhausted, _worker.Stuck, notes, availabilityChanges, changed);
         }
 
-        private sealed record JobOutcome(TagReading Reading, CacheEntry NewEntry, bool Evict, bool Skipped);
+        private sealed record JobOutcome(TagReading Reading, CacheEntry NewEntry, bool Evict, bool Skipped, Availability? Availability = null);
+
+        private static JobOutcome ChangedOutcome(string detail, Availability availability) =>
+            new JobOutcome(new TagReading(InspectionStatus.Changed, null, null, null, null, 0, false, detail), null, true, false, availability);
 
         /// <summary>Runs ON the worker thread: stat, then cache hit or (budget permitting) a tag read.</summary>
         private JobOutcome Job(InspectionCandidate candidate, CacheEntry cached, bool allowRead)
         {
             var info = new FileInfo(candidate.Path);
-            if (!info.Exists)
-                return new JobOutcome(new TagReading(InspectionStatus.Unreadable, null, null, null, null, 0, false, "file not found at inspection time"), null, true, false);
+            if (!info.Exists) return ChangedOutcome("file no longer present at inspection time", Availability.Missing);
             var size = info.Length;
             var modified = info.LastWriteTimeUtc.Ticks;
-            if (cached != null && cached.Path == candidate.Path && cached.Size == size && cached.ModifiedTicks == modified)
+
+            // M31b-1.1: the inventory was built on Lidarr's recorded size (and M31a's probe confirmed it). A different size now
+            // means the file changed in between: no tag read, no cache answer, and its availability is downgraded.
+            if (size != candidate.ExpectedSize)
+                return ChangedOutcome($"size {size} bytes differs from Lidarr's record of {candidate.ExpectedSize} bytes", Availability.SizeMismatch);
+            if (cached != null && cached.Path == candidate.Path && cached.Size == size && cached.Size == candidate.ExpectedSize && cached.ModifiedTicks == modified)
                 return new JobOutcome(FromEntry(cached), null, false, false);
             if (!allowRead) return new JobOutcome(null, null, false, true);
 
             var reading = _readTags(candidate.Path);
+
+            // Re-stat: a file replaced or rewritten while it was being read gives evidence about neither version.
+            var after = new FileInfo(candidate.Path);
+            if (!after.Exists) return ChangedOutcome("file disappeared while it was being read", Availability.Missing);
+            if (after.Length != size || after.LastWriteTimeUtc.Ticks != modified)
+                return ChangedOutcome("size or modification time changed while the file was being read",
+                    after.Length != candidate.ExpectedSize ? Availability.SizeMismatch : Availability.Unavailable);
             var entry = new CacheEntry
             {
                 Path = candidate.Path, Size = size, ModifiedTicks = modified, Status = reading.Status.ToString(), RecordingId = reading.RecordingId,

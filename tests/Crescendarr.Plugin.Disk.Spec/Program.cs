@@ -32,6 +32,8 @@ internal static class Program
             ("M31b inspector: a frozen read stops inspection within its deadline, latches the worker, never retries", InspectFrozen),
             ("M31b inspector: corrupt files are cached as unreadable; a vanished file is evicted; reader exceptions are contained", InspectCorruptAndMissing),
             ("M31b inspector: an interrupted run keeps prior cache entries; a policy change invalidates everything", InspectInterruptedAndPolicy),
+            ("M31b-1.1: a size differing from Lidarr's record is never read or answered from the cache; availability is downgraded", InspectSizeDiffersFromRecord),
+            ("M31b-1.1: a file changed, grown, retouched or deleted WHILE being read keeps no evidence and is not cached", InspectChangedDuringRead),
             ("M31b inspector (review fix): the run's total deadline bounds every wait; a budget cut is not 'storage unavailable' and queues nothing", InspectTotalDeadline),
         };
         var failed = 0;
@@ -318,7 +320,8 @@ internal static class Program
         var cache = new AudioEvidenceInspector.CacheFile();
         inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
         File.SetLastWriteTimeUtc(files[0].Path, DateTime.UtcNow.AddMinutes(5));       // retagged elsewhere
-        File.WriteAllBytes(files[1].Path, new byte[999]);                               // replaced
+        File.WriteAllBytes(files[1].Path, new byte[999]);                               // replaced, and Lidarr rescanned it (record now 999)
+        files[1] = files[1] with { ExpectedSize = 999 };
         var again = inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
         Check(again.Reads == 2 && again.CacheHits == 1 && reads == 5, $"exactly the two changed files are re-read (reads={again.Reads}, hits={again.CacheHits})");
     }
@@ -378,7 +381,8 @@ internal static class Program
         Check(second.Readings[1].FromCache, "the corrupt file is not re-read every run");
         File.Delete(files[1].Path);
         var third = inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
-        Check(third.Readings[2].Status == Crescendarr.Core.Recordings.InspectionStatus.Unreadable && !cache.Entries.ContainsKey("2"), "a vanished file is reported and evicted");
+        Check(third.Readings[2].Status == Crescendarr.Core.Recordings.InspectionStatus.Changed && !cache.Entries.ContainsKey("2") &&
+              third.AvailabilityChanges[2] == Crescendarr.Core.Recordings.Availability.Missing, "a vanished file is reported as changed (now Missing) and evicted");
     }
 
     private static void InspectInterruptedAndPolicy()
@@ -435,5 +439,55 @@ internal static class Program
         }
 
         Check(calls >= 2 && worker.ThreadsCreated == 1, "once the call returns, the same single worker resumes");
+    }
+
+    private static void InspectSizeDiffersFromRecord()
+    {
+        var (files, _) = AudioFiles(3);
+        var reads = 0;
+        var inspector = new AudioEvidenceInspector(new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available), _ => { Interlocked.Increment(ref reads); return GoodTags; });
+        var cache = new AudioEvidenceInspector.CacheFile();
+        inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
+        Check(reads == 3 && cache.Entries.Count == 3, "baseline: three files read and cached");
+
+        // 1. The file grew after M31a probed it (Lidarr's record, and so the candidate, still says the old size).
+        using (var grow = new FileStream(files[0].Path, FileMode.Append)) grow.Write(new byte[64]);
+        // 2. Lidarr's record changed but the file on disk did not (the cache entry matches the disk, not the record).
+        var lying = files.Select((c, i) => i == 1 ? c with { ExpectedSize = c.ExpectedSize + 7 } : c).ToList();
+        var report = inspector.Inspect(lying, cache, 100, TimeSpan.FromSeconds(30));
+        var changed = Crescendarr.Core.Recordings.InspectionStatus.Changed;
+        Check(report.Readings[1].Status == changed && report.Readings[1].Detail!.Contains("differs from Lidarr's record", StringComparison.Ordinal),
+            "grown after the probe: Changed, with the reason");
+        Check(report.Readings[2].Status == changed && !report.Readings[2].FromCache, "record differs from disk: the cache is NOT used to answer");
+        Check(reads == 3, $"neither changed file was opened for tags (reads={reads})");
+        Check(report.AvailabilityChanges[1] == Crescendarr.Core.Recordings.Availability.SizeMismatch &&
+              report.AvailabilityChanges[2] == Crescendarr.Core.Recordings.Availability.SizeMismatch && !report.AvailabilityChanges.ContainsKey(3),
+            "both are downgraded from Available to SizeMismatch; the unchanged file is not");
+        Check(!cache.Entries.ContainsKey("1") && !cache.Entries.ContainsKey("2") && cache.Entries.ContainsKey("3") && report.Readings[3].FromCache,
+            "stale cache entries are evicted; the unchanged file is still a cache hit");
+        Check(report.Changed == 2 && report.Failures == 2 && report.Notes.Any(n => n.Contains("changed since Lidarr's record", StringComparison.Ordinal)), "counted and noted");
+    }
+
+    private static void InspectChangedDuringRead()
+    {
+        var (files, _) = AudioFiles(4);
+        var inspector = new AudioEvidenceInspector(new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available), path =>
+        {
+            // The reader itself simulates a concurrent writer acting during the tag read.
+            if (path.EndsWith("01.flac", StringComparison.Ordinal)) using (var s = new FileStream(path, FileMode.Append)) s.Write(new byte[10]);
+            if (path.EndsWith("02.flac", StringComparison.Ordinal)) File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(3));
+            if (path.EndsWith("03.flac", StringComparison.Ordinal)) File.Delete(path);
+            return GoodTags;
+        });
+        var cache = new AudioEvidenceInspector.CacheFile();
+        var report = inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
+        var changed = Crescendarr.Core.Recordings.InspectionStatus.Changed;
+        Check(new[] { 1, 2, 3 }.All(i => report.Readings[i].Status == changed && report.Readings[i].RecordingId == null),
+            "grown, retouched or deleted during the read: Changed, and the tags read are discarded");
+        Check(report.AvailabilityChanges[1] == Crescendarr.Core.Recordings.Availability.SizeMismatch, "grown during the read: SizeMismatch");
+        Check(report.AvailabilityChanges[2] == Crescendarr.Core.Recordings.Availability.Unavailable, "same size, new modification time: Unavailable (not confirmed)");
+        Check(report.AvailabilityChanges[3] == Crescendarr.Core.Recordings.Availability.Missing, "deleted during the read: Missing");
+        Check(report.Readings[4].Status == Crescendarr.Core.Recordings.InspectionStatus.Read && report.AvailabilityChanges.Count == 3, "the untouched file reads normally");
+        Check(cache.Entries.Keys.SequenceEqual(new[] { "4" }), "nothing read from a changing file is cached");
     }
 }

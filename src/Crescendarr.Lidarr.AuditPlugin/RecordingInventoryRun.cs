@@ -121,6 +121,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 var cache = AudioEvidenceInspector.LoadCache(cachePath);
                 inspection = new AudioEvidenceInspector(BoundedProbe.Shared, StockTagReader.Read).Inspect(candidates, cache, settings.AudioInspectionBudget, AudioEvidenceInspector.Total);
                 Disk.WriteDurable(cachePath, AudioEvidenceInspector.Serialize(cache), replace: true);
+                // M31b-1.1: a file found changed during inspection keeps no stale 'Available' from the M31a probe.
+                foreach (var (id, observed) in inspection.AvailabilityChanges ?? new Dictionary<int, Availability>()) availability[id] = observed;
                 var identities = Identities(input, result, inspection.Readings);
                 result = RecordingInventory.Build(input with { FileAvailability = availability, FileIdentity = identities }, ranking);
             }
@@ -129,7 +131,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (wanted.Count != requests.Count) notes.Add($"{wanted.Count - requests.Count} cop(ies) lie outside every configured root folder: treated as unknown");
             WriteReports(state, input, result, paths, notes, probe, dbSeconds, clock.Elapsed.TotalSeconds, message.Reason, settings, inspection);
             AuditLog.Emit(_logger, "AUDIT_RECORDINGS_SUMMARY " + string.Join(" ", result.Counters.Select(c => c.Key + "=" + c.Value)) +
-                $" probed={probe.Performed} workerStuck={probe.WorkerStuck} audio={(inspection == null ? "off" : $"candidates:{inspection.Candidates},reads:{inspection.Reads},cacheHits:{inspection.CacheHits},failures:{inspection.Failures}")} theoreticalBytes={result.Space.TheoreticalBytes} tagVerifiedCandidateBytes={result.Space.TagVerifiedCandidateBytes} seconds={clock.Elapsed.TotalSeconds:0.0}");
+                $" probed={probe.Performed} workerStuck={probe.WorkerStuck} audio={(inspection == null ? "off" : $"candidates:{inspection.Candidates},reads:{inspection.Reads},cacheHits:{inspection.CacheHits},failures:{inspection.Failures},changed:{inspection.Changed}")} theoreticalBytes={result.Space.TheoreticalBytes} tagVerifiedCandidateBytes={result.Space.TagVerifiedCandidateBytes} seconds={clock.Elapsed.TotalSeconds:0.0}");
         }
 
         private (InventoryInput, Dictionary<string, QualityProfile>, Dictionary<string, QualityModel>, Dictionary<int, string>) ReadCatalog()
@@ -234,7 +236,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     : new
                     {
                         mode = "EmbeddedTags", policy = AudioEvidenceInspector.CachePolicy, candidates = inspection.Candidates, reads = inspection.Reads,
-                        cacheHits = inspection.CacheHits, failures = inspection.Failures, budget = settings.AudioInspectionBudget, budgetExhausted = inspection.BudgetExhausted,
+                        cacheHits = inspection.CacheHits, failures = inspection.Failures, changed = inspection.Changed,
+                        availabilityChanges = inspection.AvailabilityChanges?.ToDictionary(k => k.Key.ToString(System.Globalization.CultureInfo.InvariantCulture), k => k.Value.ToString()), budget = settings.AudioInspectionBudget, budgetExhausted = inspection.BudgetExhausted,
                         workerStuck = inspection.WorkerStuck, notes = inspection.Notes,
                     },
                 releases = result.Releases,
