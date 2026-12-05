@@ -11,6 +11,8 @@ on:
       - 'src/Crescendarr.Lidarr.AuditPlugin/FileSlotStore.cs'
       - 'src/Crescendarr.Lidarr.AuditPlugin/SlotRecovery.cs'
       - 'src/Crescendarr.Lidarr.AuditPlugin/AudioStager.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/FingerprintScanOrchestrator.cs'
+      - 'src/Crescendarr.Core/Recordings/FingerprintScan.cs'
       - 'src/Crescendarr.Core/Recordings/AudioStaging.cs'
       - 'tools/fingerprint-recovery/**'
       - 'tests/Crescendarr.Plugin.Disk.Spec/**'
