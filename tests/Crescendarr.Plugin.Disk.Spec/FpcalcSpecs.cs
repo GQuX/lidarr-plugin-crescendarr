@@ -935,6 +935,11 @@ internal static class FpcalcSpecs
     private static void Zombies()
     {
         if (!Linux("zombies")) return;
+        // Baseline BEFORE the zombie exists: a host may already be unverifiable for another reason (systemd's sd-pam).
+        var baselineProbe = Path.Combine(Path.GetTempPath(), "crescendarr-zombie-base-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllBytes(baselineProbe, new byte[1]);
+        var baseline = AudioStager.OpenHolders(baselineProbe);
+        File.Delete(baselineProbe);
         // The exec'd 'sleep 5' never waits for its finished child 'sleep 0', which therefore stays a zombie for 5 s.
         using var parent = Process.Start(new ProcessStartInfo("/bin/sh") { ArgumentList = { "-c", "/bin/sleep 0 & exec /bin/sleep 5" }, UseShellExecute = false })!;
         int zombie = -1;
@@ -956,7 +961,8 @@ internal static class FpcalcSpecs
         File.WriteAllBytes(probe, new byte[1]);
         try
         {
-            Check(AudioStager.OpenHolders(probe) >= 0, "a zombie's unreadable descriptor table does not make the open-file scan unverifiable");
+            if (baseline >= 0) Check(AudioStager.OpenHolders(probe) >= 0, "a zombie's unreadable descriptor table does not make the open-file scan unverifiable");
+            else Console.WriteLine("  (this host's scan is already unverifiable without the zombie; the zombie part of the scan check runs in the containerized lane)");
         }
         finally
         {
