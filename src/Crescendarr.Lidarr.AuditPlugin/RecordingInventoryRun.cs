@@ -245,7 +245,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 neighbours = result.Neighbours,
                 recordings = result.Groups.Where(g => g.Appearances.Select(a => a.AlbumId).Distinct().Count() > 1 || g.Copies.Length > 1),
             };
-            Disk.WriteDurable(Path.Combine(folder, "inventory.json"), JsonSerializer.Serialize(report, Json), replace: true);
+            // UTF-8 bytes directly: no intermediate UTF-16 string of the whole report (hundreds of MB at 250,000 tracks).
+            Disk.WriteDurable(Path.Combine(folder, "inventory.json"), JsonSerializer.SerializeToUtf8Bytes(report, Json), replace: true);
             Disk.WriteDurable(Path.Combine(folder, "inventory.md"), Markdown(result, albumTitles, inspection == null ? notes : notes.Concat(inspection.Notes).ToList(), inspection != null), replace: true);
             Disk.WriteDurable(Path.Combine(folder, "inventory-redacted.json"), JsonSerializer.Serialize(new
             {
