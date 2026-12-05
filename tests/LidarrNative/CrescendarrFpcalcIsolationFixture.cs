@@ -33,25 +33,35 @@ namespace NzbDrone.Core.Test.MediaFiles
         [Test]
         public void the_lidarr_test_host_has_no_pinned_fpcalc_so_production_validation_refuses()
         {
-            var located = new FpcalcLocator(Path.Combine(_root, "install"), FpcalcPins.Allowed).Locate();
+            var located = new FpcalcLocator(Path.Combine(_root, "install"), FpcalcPins.Official).Locate();
             Assert.That(located.Executable, Is.Null);
             Assert.That(located.Unavailable, Does.Contain("not found"));
+            Assert.That(FpcalcLocator.ForLidarrInstall().Locate().Executable, Is.Null);
         }
 
         [Test]
-        public void a_persisted_record_of_this_very_process_is_alive_and_a_reused_pid_is_not()
+        public void this_process_is_present_a_missing_pid_is_absent_and_records_fail_closed()
         {
             var view = LinuxProcView.Instance;
-            var self = int.Parse(new FileInfo("/proc/self").LinkTarget!, System.Globalization.CultureInfo.InvariantCulture);
-            var record = new ProcessRecord
+            var self = view.SelfPid();
+            Assert.That(self.Presence, Is.EqualTo(ProcPresence.Present));
+            var stat = view.Stat(self.Value);
+            Assert.That(stat.Presence, Is.EqualTo(ProcPresence.Present));
+            Assert.That(view.Stat(int.MaxValue - 7).Presence, Is.EqualTo(ProcPresence.Absent));
+
+            var record = new SlotRecord
             {
-                State = "Running", Pid = self, StartTicks = view.StartTicks(self)!.Value, BootId = view.BootId(), PidNamespace = view.PidNamespace(), Exe = view.Exe(self)!,
+                State = "Unresolved", BootId = view.BootId().Value, PidNamespace = view.PidNamespace().Value,
+                Owner = new ProcessId { Pid = self.Value, StartTicks = stat.Value.StartTicks },
+                Fpcalc = new ProcessId { Pid = self.Value, StartTicks = stat.Value.StartTicks },
+                ExecutablePath = "/opt/lidarr/fpcalc", ExecutableSha256 = new string('a', 64), Reservation = "native",
             };
             Assert.That(ProcessIdentity.Assess(record, view).Liveness, Is.EqualTo(Liveness.Alive));
-            record.StartTicks++;
+            record.Fpcalc.StartTicks++;
             Assert.That(ProcessIdentity.Assess(record, view).Liveness, Is.EqualTo(Liveness.Gone));
-            record.StartTicks--;
             record.PidNamespace = "pid:[1]";
+            Assert.That(ProcessIdentity.Assess(record, view).Liveness, Is.EqualTo(Liveness.Unverifiable));
+            record.PidNamespace = "unknown";
             Assert.That(ProcessIdentity.Assess(record, view).Liveness, Is.EqualTo(Liveness.Unverifiable));
         }
 
@@ -61,11 +71,10 @@ namespace NzbDrone.Core.Test.MediaFiles
             var fake = Path.Combine(_root, "install", "fpcalc");
             File.WriteAllText(fake, "#!/bin/sh\n/usr/bin/env > \"$PWD/env.txt\"\nprintf '{\"duration\":1,\"fingerprint\":[7]}'\n");
             File.SetUnixFileMode(fake, (UnixFileMode)Convert.ToInt32("755", 8));
-            var pins = new Dictionary<string, string> { [Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(fake))).ToLowerInvariant()] = "native test fake" };
-            string slot = null;
+            var pins = new Dictionary<string, FpcalcPin> { [Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(fake))).ToLowerInvariant()] = new FpcalcPin("native test fake", false) };
+            var store = new InMemorySlotStore();
             var locator = new FpcalcLocator(Path.Combine(_root, "install"), pins);
-            var runner = new FpcalcRunner(locator, Path.Combine(_root, "staging"), new FingerprintSlot(() => slot, t => slot = t, LinuxProcView.Instance),
-                LinuxProcView.Instance, FpcalcLimits.Default);
+            var runner = new FpcalcRunner(locator, Path.Combine(_root, "staging"), new FingerprintSlot(store, LinuxProcView.Instance), LinuxProcView.Instance, FpcalcLimits.Default);
             var staged = Path.Combine(_root, "staging", Guid.NewGuid().ToString("N") + ".flac");
             File.WriteAllBytes(staged, new byte[16]);
 
@@ -76,8 +85,8 @@ namespace NzbDrone.Core.Test.MediaFiles
             var env = File.ReadAllLines(Path.Combine(_root, "staging", "env.txt"));
             Assert.That(env, Does.Contain("LC_ALL=C"));
             Assert.That(env, Has.None.StartsWith("PATH=").And.None.StartsWith("HOME="));
-            Assert.That(slot, Is.Null);
-            Assert.That(new FpcalcLocator(Path.Combine(_root, "install"), FpcalcPins.Allowed).Locate().Unavailable, Does.Contain("not a pinned official build"));
+            Assert.That(store.Read().Status, Is.EqualTo(StoreReadStatus.Empty));
+            Assert.That(new FpcalcLocator(Path.Combine(_root, "install"), FpcalcPins.Official).Locate().Unavailable, Does.Contain("not a pinned official build"));
         }
     }
 }

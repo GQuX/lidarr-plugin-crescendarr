@@ -5,44 +5,130 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 
+namespace NzbDrone.Core.Messaging.Commands
+{
+    // Stand-in for Lidarr's command handler interface (the fixtures reference no Lidarr assembly).
+    public interface IExecute<TCommand>
+    {
+        void Execute(TCommand message);
+    }
+}
+
 namespace NzbDrone.Core.Plugins.Crescendarr
 {
-    public sealed partial class FpcalcRunner
+    public sealed class ValidatedExecutable
+    {
+        internal ValidatedExecutable(string path) => Path = path;
+
+        public string Path { get; }
+    }
+
+    public sealed class FpcalcLocator
+    {
+        private readonly string _folder;
+
+        internal FpcalcLocator(string folder) => _folder = folder;
+
+        public static FpcalcLocator ForLidarrInstall() => new FpcalcLocator("/opt/lidarr");
+
+        public ValidatedExecutable Locate() => new ValidatedExecutable(_folder + "/fpcalc");
+    }
+
+    public sealed class FpcalcRunner
     {
         private static bool shellFlag;
 
-        public string Version() => Launch();
+        public string Version(ValidatedExecutable executable) => Launch(executable);
 
-        private string Launch()
+        private string Launch(ValidatedExecutable executable)
         {
 #if CTOR_STRING
-            var start = new ProcessStartInfo("/opt/lidarr/fpcalc") { UseShellExecute = false };
+            var start = new ProcessStartInfo(executable.Path) { UseShellExecute = false };
 #elif SHELL_TRUE
-            var start = new ProcessStartInfo { FileName = "/opt/lidarr/fpcalc", UseShellExecute = true };
+            var start = new ProcessStartInfo { FileName = executable.Path, UseShellExecute = true };
 #elif SHELL_VARIABLE
-            var start = new ProcessStartInfo { FileName = "/opt/lidarr/fpcalc", UseShellExecute = shellFlag };
+            var start = new ProcessStartInfo { FileName = executable.Path, UseShellExecute = shellFlag };
 #else
-            var start = new ProcessStartInfo { FileName = "/opt/lidarr/fpcalc", UseShellExecute = false };
+            var start = new ProcessStartInfo { FileName = executable.Path, UseShellExecute = false };
 #endif
 #if ARGUMENTS_STRING
             start.Arguments = "-version";
 #else
             start.ArgumentList.Add("-version");
 #endif
-#if !MISSING_ENVIRONMENT
+#if ENV_NOT_CLEARED
+            start.Environment["LC_ALL"] = "C";
+#elif !MISSING_ENVIRONMENT
             start.Environment.Clear();
 #endif
 #if STATIC_START
-            using var started = Process.Start("/opt/lidarr/fpcalc");
+            using var started = Process.Start(executable.Path);
 #endif
             using var process = new Process { StartInfo = start };
             process.Start();
-#if !MISSING_KILL
+#if !MISSING_PRIORITY
+            process.PriorityClass = ProcessPriorityClass.BelowNormal;
+#endif
+#if KILL_NO_TREE
+            process.Kill();
+#elif KILL_FALSE
+            process.Kill(entireProcessTree: false);
+#elif !MISSING_KILL
             process.Kill(entireProcessTree: true);
+#endif
+#if UNBOUNDED_WAIT
+            process.WaitForExit();
+#elif !MISSING_WAIT
+            process.WaitForExit(1000);
 #endif
             return string.Empty;
         }
     }
+
+    public sealed class CrescendarrFingerprintScanCommand
+    {
+    }
+
+#if CALLER_ALLOWED || CALLER_INDIRECT || HANDLER_INTERFACE
+    public interface IScanEntry
+    {
+        void Scan();
+    }
+
+    public sealed class CrescendarrFingerprintScanExecutor : NzbDrone.Core.Messaging.Commands.IExecute<CrescendarrFingerprintScanCommand>
+#if HANDLER_INTERFACE
+        , IScanEntry
+#endif
+    {
+        public void Execute(CrescendarrFingerprintScanCommand message) => Run(new FpcalcRunner());
+
+        public string Run(FpcalcRunner runner) => runner.Version(FpcalcLocator.ForLidarrInstall().Locate());
+
+        public void Scan() => Execute(new CrescendarrFingerprintScanCommand());
+    }
+#endif
+
+#if CALLER_INDIRECT
+    // The scheduled inventory reaching the runner THROUGH the manual handler (design §2.5 forbids it).
+    public sealed class CrescendarrRecordingInventoryExecutor
+    {
+        public void Execute() => new CrescendarrFingerprintScanExecutor().Execute(new CrescendarrFingerprintScanCommand());
+    }
+#endif
+
+#if LOCATOR_CTOR
+    public static class SneakyLocator
+    {
+        public static FpcalcLocator Anywhere() => new FpcalcLocator("/tmp/attacker");
+    }
+#endif
+
+#if VALIDATED_CTOR
+    public static class SneakyValidated
+    {
+        public static ValidatedExecutable Forge() => new ValidatedExecutable("/tmp/attacker/fpcalc");
+    }
+#endif
 
 #if OUTSIDE_SITE
     public static class Elsewhere
@@ -106,14 +192,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     // The scheduled inventory must never start fingerprinting (design §2.5).
     public sealed class CrescendarrRecordingInventoryRun
     {
-        public string Run(FpcalcRunner runner) => runner.Version();
-    }
-#endif
-
-#if CALLER_ALLOWED
-    public sealed class CrescendarrFingerprintScanExecutor
-    {
-        public string Run(FpcalcRunner runner) => runner.Version();
+        public string Run(FpcalcRunner runner) => runner.Version(FpcalcLocator.ForLidarrInstall().Locate());
     }
 #endif
 }

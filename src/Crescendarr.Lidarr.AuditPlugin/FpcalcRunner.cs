@@ -9,9 +9,14 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
-// M31b-2a: the ONE place the audit DLL may start a process (design §2.2-§2.4, §4). Every System.Diagnostics.Process
+// M31b-2a: the ONE place the audit DLL may start a process (design §2.2-§2.4, §4, §9). Every System.Diagnostics.Process
 // call lives inside FpcalcRunner.Launch (and its local functions); the audit scan fails the build otherwise, and also
-// fails if anything but the future manual-scan handler calls FpcalcRunner. In this increment NOTHING calls it.
+// fails if anything but the future manual-scan handler can reach FpcalcRunner. In this increment NOTHING calls it.
+//
+// What is and is not bounded here (design §9): waits, kill confirmation and output draining share ONE monotonic
+// deadline (timeout + cleanup allowance). Process.Start (fork/exec), the pre-launch hash of fpcalc, /proc reads and the
+// slot store are not interruptible by managed code; the integration (M31b-2b) must call the runner on a dedicated
+// worker with a caller-side deadline, with fpcalc and the staging folder on local storage.
 namespace NzbDrone.Core.Plugins.Crescendarr
 {
     public enum FpcalcStatus
@@ -33,16 +38,23 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     public sealed record FpcalcResult(FpcalcStatus Status, string Detail, int ExitCode = -1, uint[]? Fingerprint = null, double? ReportedDuration = null,
         string? Version = null, TimeSpan Elapsed = default);
 
-    public sealed record FpcalcLimits(TimeSpan Timeout, TimeSpan KillGrace, TimeSpan DrainGrace, int MaxStdout, int MaxStderr)
+    /// <summary>
+    /// Timeout: the process's own run time. CleanupAllowance: ONE shared budget for killing, confirming termination of
+    /// fpcalc and every descendant, and draining output; never a fresh grace period per process.
+    /// </summary>
+    public sealed record FpcalcLimits(TimeSpan Timeout, TimeSpan CleanupAllowance, int MaxStdout, int MaxStderr)
     {
-        /// <summary>Design §2.2/§2.3: 30 s per process, 5 s kill grace, 512 KiB stdout, 16 KiB stderr.</summary>
-        public static readonly FpcalcLimits Default = new FpcalcLimits(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(2), 512 * 1024, 16 * 1024);
+        /// <summary>Design §2.2/§2.3: 30 s per process, 5 s cleanup in total, 512 KiB stdout, 16 KiB stderr.</summary>
+        public static readonly FpcalcLimits Default = new FpcalcLimits(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(5), 512 * 1024, 16 * 1024);
     }
 
     public sealed class FpcalcRunner
     {
         public const long MaximumStagedSize = 256L * 1024 * 1024;
+        public const int MaximumTrackedDescendants = 64;
+        public const double MaximumDurationSeconds = 24 * 3600;
         private static readonly Regex StagedName = new Regex("^[0-9a-f]{32}\\.(flac|mp3|ogg|opus|wav|aiff|m4a)$", RegexOptions.CultureInvariant);
+        private static int activeDrains;
         private readonly FpcalcLocator _locator;
         private readonly string _stagingRoot;
         private readonly FingerprintSlot _slot;
@@ -62,9 +74,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// <summary>Processes actually started by this runner (tests assert "no launch" with it).</summary>
         public int Launches => Volatile.Read(ref _launches);
 
+        /// <summary>Output-draining tasks still running in this process (must return to 0: nothing accumulates).</summary>
+        public static int ActiveDrains => Volatile.Read(ref activeDrains);
+
         /// <summary>
-        /// Test seam ONLY for simulating a process that does not exit after SIGKILL (a kernel D-state stall cannot be made
-        /// in user space). Null in production. Returns whether the process exited within the given time.
+        /// Test seam ONLY: simulates a process that does not exit after SIGKILL (a kernel D-state stall cannot be made in
+        /// user space). Null in production. Returns whether the process exited within the given time.
         /// </summary>
         internal Func<Process, TimeSpan, bool>? ExitConfirmationForTests { get; set; }
 
@@ -104,13 +119,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 if (file.Length <= 0 || file.Length > MaximumStagedSize) return "the input is empty or larger than 256 MiB";
                 return null;
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
                 return "the input could not be checked: " + error.GetType().Name;
             }
         }
 
-        private static FpcalcResult Parse(FpcalcResult raw)
+        internal static FpcalcResult Parse(FpcalcResult raw)
         {
             try
             {
@@ -120,6 +135,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     !rootElement.TryGetProperty("duration", out var duration) || duration.ValueKind != JsonValueKind.Number ||
                     !rootElement.TryGetProperty("fingerprint", out var items) || items.ValueKind != JsonValueKind.Array)
                     return raw with { Status = FpcalcStatus.MalformedOutput, Detail = "JSON without a numeric duration and a fingerprint array" };
+                if (!duration.TryGetDouble(out var seconds) || !double.IsFinite(seconds) || seconds <= 0 || seconds > MaximumDurationSeconds)
+                    return raw with { Status = FpcalcStatus.MalformedOutput, Detail = "duration is not a finite positive number of seconds" };
+                if (items.GetArrayLength() == 0) return raw with { Status = FpcalcStatus.MalformedOutput, Detail = "empty fingerprint" };
                 var values = new List<uint>(items.GetArrayLength());
                 foreach (var item in items.EnumerateArray())
                 {
@@ -129,7 +147,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     else return raw with { Status = FpcalcStatus.MalformedOutput, Detail = "a fingerprint item is out of range" };
                 }
 
-                return raw with { Fingerprint = values.ToArray(), ReportedDuration = duration.GetDouble(), Detail = $"{values.Count} items" };
+                return raw with { Fingerprint = values.ToArray(), ReportedDuration = seconds, Detail = $"{values.Count} items" };
             }
             catch (JsonException)
             {
@@ -141,124 +159,179 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         /// <summary>
         /// THE process site. Exact validated executable, ArgumentList only, no shell, a cleared CHILD environment (Lidarr's
-        /// own environment is untouched), stdin closed, bounded stdout/stderr, a hard timeout, SIGKILL of the whole tree,
-        /// descendant tracking, and conservative handling of anything that does not end.
+        /// own environment is untouched), stdin closed, below-normal priority, bounded stdout/stderr, one monotonic deadline,
+        /// SIGKILL of the whole tree, CONFIRMED termination of every tracked descendant, and a preserved reservation whenever
+        /// anything after process creation is uncertain.
         /// </summary>
         private FpcalcResult Launch(ValidatedExecutable executable, IReadOnlyList<string> arguments)
         {
             var clock = Stopwatch.StartNew();
-            var decision = _slot.TryBegin(executable.Path);
+            var runEnd = _limits.Timeout;
+            var cleanupEnd = _limits.Timeout + _limits.CleanupAllowance;
+            var decision = _slot.TryBegin(executable);
             if (!decision.MayLaunch) return new FpcalcResult(FpcalcStatus.SlotBusy, decision.Reason);
-            var substitution = _locator.Recheck(executable);
-            if (substitution != null)
-            {
-                _slot.Finished();
-                return new FpcalcResult(FpcalcStatus.Refused, substitution);
-            }
+            var reservation = decision.Reservation!;
 
-            var start = new ProcessStartInfo
+            // Before any process exists: failures release the reservation (nothing can survive).
+            ProcessStartInfo start;
+            try
             {
-                FileName = executable.Path,
-                UseShellExecute = false,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-                WorkingDirectory = _stagingRoot,
-            };
-            foreach (var argument in arguments) start.ArgumentList.Add(argument);
-            start.Environment.Clear();
-            start.Environment["LC_ALL"] = "C";
+                var substitution = _locator.Recheck(executable);
+                if (substitution != null) return NotStarted(FpcalcStatus.Refused, substitution);
+                start = new ProcessStartInfo
+                {
+                    FileName = executable.Path,
+                    UseShellExecute = false,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    WorkingDirectory = _stagingRoot,
+                };
+                foreach (var argument in arguments) start.ArgumentList.Add(argument);
+                start.Environment.Clear();
+                start.Environment["LC_ALL"] = "C";
+            }
+            catch (Exception error)
+            {
+                return NotStarted(FpcalcStatus.LaunchFailed, "launch preparation failed: " + error.GetType().Name);
+            }
 
             var process = new Process { StartInfo = start };
             try
             {
                 if (!process.Start())
                 {
-                    _slot.Finished();
-                    return new FpcalcResult(FpcalcStatus.LaunchFailed, "the process did not start");
+                    process.Dispose();
+                    return NotStarted(FpcalcStatus.LaunchFailed, "the process did not start");
                 }
             }
-            catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+            catch (System.ComponentModel.Win32Exception error)
             {
-                _slot.Finished();
-                return new FpcalcResult(FpcalcStatus.LaunchFailed, "the process could not be started: " + error.GetType().Name);
+                // .NET reports exec failure this way; the forked child has already exited without running anything.
+                process.Dispose();
+                return NotStarted(FpcalcStatus.LaunchFailed, "the process could not be started: " + error.Message);
+            }
+            catch (Exception error)
+            {
+                // A process may or may not exist, and it was never identified: keep the reservation (fail closed).
+                process.Dispose();
+                _slot.MarkUnresolved(reservation, "launch outcome unknown: " + error.GetType().Name, Array.Empty<ProcessId>(), unknownDescendant: false);
+                return new FpcalcResult(FpcalcStatus.Unresolved, "launch outcome unknown (" + error.GetType().Name + "); the reservation is preserved");
             }
 
             Interlocked.Increment(ref _launches);
-            var pid = process.Id;
-            _slot.Running(pid);
-            try { process.StandardInput.Close(); }
-            catch (IOException) { /* it exited already */ }
-
-            // Not disposed: drain tasks of an unresolved or held-open process may still signal it after we return.
-            var overflow = new ManualResetEventSlim(false);
-            var stdout = Drain(process.StandardOutput.BaseStream, _limits.MaxStdout);
-            var stderr = Drain(process.StandardError.BaseStream, _limits.MaxStderr);
-
-            // Wait in short slices: notice exit, overflow or timeout promptly, and record descendants while they exist.
             var descendants = new Dictionary<int, long>();
-            var timedOut = false;
-            while (true)
+            var discoveryFailures = new List<string>();
+            using var cancelDrains = new CancellationTokenSource();
+            var overflow = new ManualResetEventSlim(false);
+            Task<(byte[] Data, bool Overflow)>? stdout = null;
+            Task<(byte[] Data, bool Overflow)>? stderr = null;
+            var pid = -1;
+            try
             {
-                Track(pid);
-                if (process.WaitForExit(50)) break;
-                if (overflow.IsSet) break;
-                if (clock.Elapsed >= _limits.Timeout)
+                pid = process.Id;
+                if (!_slot.Publish(reservation, pid, out var publishWhy))
                 {
-                    timedOut = true;
-                    break;
+                    // Kill what we started, but keep the reservation: the record cannot prove what happened.
+                    TryKillTree();
+                    _slot.MarkUnresolved(reservation, publishWhy, Array.Empty<ProcessId>(), unknownDescendant: false);
+                    return Done(FpcalcStatus.Unresolved, publishWhy + "; the reservation is preserved");
                 }
-            }
 
-            var killedByUs = false;
-            if (!SafeHasExited())
+                try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
+                catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException)
+                {
+                    // Exited already, or not permitted: priority is best effort and never blocks safety handling.
+                }
+
+                try { process.StandardInput.Close(); }
+                catch (Exception error) when (error is IOException or ObjectDisposedException) { }
+
+                stdout = Drain(process.StandardOutput.BaseStream, _limits.MaxStdout);
+                stderr = Drain(process.StandardError.BaseStream, _limits.MaxStderr);
+
+                var timedOut = false;
+                while (true)
+                {
+                    Track(pid, 0);
+                    if (process.WaitForExit(50)) break;
+                    if (overflow.IsSet) break;
+                    if (clock.Elapsed >= runEnd)
+                    {
+                        timedOut = true;
+                        break;
+                    }
+                }
+
+                foreach (var known in new List<int>(descendants.Keys)) Track(known, 1);   // late grandchildren
+                var killedByUs = !SafeHasExited() && TryKillTree();
+                var exited = ConfirmExit();
+                var (survivors, outlived) = KillAndConfirmDescendants();
+
+                if (!exited || survivors.Count > 0 || discoveryFailures.Count > 0)
+                {
+                    var reason = !exited ? $"fpcalc (pid {pid}, state {StateOf(pid)}) did not exit after SIGKILL"
+                        : survivors.Count > 0 ? $"{survivors.Count} descendant(s) not confirmed terminated: {string.Join(", ", survivors)}"
+                        : "descendant discovery failed: " + string.Join("; ", discoveryFailures);
+                    _slot.MarkUnresolved(reservation, reason, survivors, unknownDescendant: discoveryFailures.Count > 0);
+                    return Done(FpcalcStatus.Unresolved, reason + "; no further fpcalc will start until everything is proven gone");
+                }
+
+                var remaining = cleanupEnd - clock.Elapsed;
+                var drained = remaining > TimeSpan.Zero && Task.WaitAll(new Task[] { stdout, stderr }, remaining);
+                if (!drained)
+                {
+                    _slot.MarkUnresolved(reservation, "an unidentified process held fpcalc's output open after it and every tracked descendant ended",
+                        Array.Empty<ProcessId>(), unknownDescendant: true);
+                    return Done(FpcalcStatus.OutputHeldOpen, "fpcalc's output stayed open after it exited (an escaped descendant); fail closed");
+                }
+
+                var exitCode = process.ExitCode;
+                var released = _slot.Release(reservation);
+                var (outBytes, outOver) = stdout.Result;
+                var (errBytes, errOver) = stderr.Result;
+                var note = released ? string.Empty : " (the slot could not be released and stays reserved)";
+                var errText = Encoding.UTF8.GetString(errBytes);
+                if (outOver || errOver)
+                    return Done(FpcalcStatus.OutputTooLarge, $"output exceeded {(outOver ? _limits.MaxStdout : _limits.MaxStderr)} bytes on {(outOver ? "stdout" : "stderr")}; killed{note}", exitCode);
+                if (timedOut) return Done(FpcalcStatus.TimedOut, $"killed after {_limits.Timeout.TotalSeconds:0} s{note}", exitCode);
+                if (outlived > 0) return Done(FpcalcStatus.UnexpectedDescendant, $"{outlived} descendant process(es) outlived fpcalc and were killed and confirmed gone (fpcalc never forks){note}", exitCode);
+                if (killedByUs) return Done(FpcalcStatus.TimedOut, "killed" + note, exitCode);
+                if (exitCode >= 128) return Done(FpcalcStatus.Crashed, $"terminated by signal {exitCode - 128}: {Truncate(errText, 200)}{note}", exitCode);
+                if (exitCode != 0) return Done(FpcalcStatus.NonZeroExit, $"exit code {exitCode}: {Truncate(errText, 200)}{note}", exitCode);
+                return Done(FpcalcStatus.Completed, Encoding.UTF8.GetString(outBytes), exitCode);
+            }
+            catch (Exception error)
             {
+                // Anything unexpected after creation: kill what we can and preserve the reservation.
+                TryKillTree();
+                _slot.MarkUnresolved(reservation, "unexpected failure after launch: " + error.GetType().Name, Survivors(), unknownDescendant: true);
+                return Done(FpcalcStatus.Unresolved, "unexpected failure after launch (" + error.GetType().Name + "); the reservation is preserved");
+            }
+            finally
+            {
+                // Never leave drains behind: cancel them (cancellation completes pending pipe reads), then release handles.
+                cancelDrains.Cancel();
                 try
                 {
-                    process.Kill(entireProcessTree: true);
-                    killedByUs = true;
+                    var pending = new List<Task>();
+                    if (stdout != null) pending.Add(stdout);
+                    if (stderr != null) pending.Add(stderr);
+                    Task.WaitAll(pending.ToArray(), TimeSpan.FromSeconds(1));
                 }
-                catch (InvalidOperationException)
-                {
-                    // Exited between the check and the kill.
-                }
+                catch (AggregateException) { }
+
+                process.Dispose();
             }
 
-            var strays = KillTrackedDescendants();
-            var exited = ExitConfirmationForTests != null ? ExitConfirmationForTests(process, _limits.KillGrace) : process.WaitForExit((int)_limits.KillGrace.TotalMilliseconds);
-            if (!exited)
+            FpcalcResult NotStarted(FpcalcStatus status, string detail)
             {
-                var state = _view.State(pid) ?? "?";
-                _slot.Unresolved($"fpcalc (pid {pid}, state {state}) did not exit {_limits.KillGrace.TotalSeconds:0} s after SIGKILL");
-                return new FpcalcResult(FpcalcStatus.Unresolved, $"pid {pid} did not exit after SIGKILL (state {state}); no further fpcalc will start until it is proven gone",
-                    Elapsed: clock.Elapsed);
+                var released = _slot.Release(reservation);
+                return new FpcalcResult(status, released ? detail : detail + " (the reservation could not be released and stays in place)", Elapsed: clock.Elapsed);
             }
 
-            if (!Task.WaitAll(new Task[] { stdout, stderr }, _limits.DrainGrace))
-            {
-                // Something we could not identify still holds fpcalc's output pipe. Close our ends and fail closed.
-                try { process.StandardOutput.Close(); } catch (IOException) { }
-                try { process.StandardError.Close(); } catch (IOException) { }
-                _slot.Unresolved("an unidentified descendant held fpcalc's output open after it exited", unknownDescendant: true);
-                return new FpcalcResult(FpcalcStatus.OutputHeldOpen, "fpcalc's output stayed open after it exited (an escaped descendant)", Elapsed: clock.Elapsed);
-            }
-
-            var exitCode = process.ExitCode;
-            process.Dispose();
-            _slot.Finished();
-            var (outBytes, outOver) = stdout.Result;
-            var (errBytes, errOver) = stderr.Result;
-            var errText = Encoding.UTF8.GetString(errBytes);
-            var elapsed = clock.Elapsed;
-            if (outOver || errOver)
-                return new FpcalcResult(FpcalcStatus.OutputTooLarge, $"output exceeded {(outOver ? _limits.MaxStdout : _limits.MaxStderr)} bytes on {(outOver ? "stdout" : "stderr")}; killed", exitCode, Elapsed: elapsed);
-            if (timedOut) return new FpcalcResult(FpcalcStatus.TimedOut, $"killed after {_limits.Timeout.TotalSeconds:0} s", exitCode, Elapsed: elapsed);
-            if (strays > 0) return new FpcalcResult(FpcalcStatus.UnexpectedDescendant, $"{strays} unexpected descendant process(es) were killed (fpcalc never forks)", exitCode, Elapsed: elapsed);
-            if (killedByUs) return new FpcalcResult(FpcalcStatus.TimedOut, "killed", exitCode, Elapsed: elapsed);
-            if (exitCode >= 128) return new FpcalcResult(FpcalcStatus.Crashed, $"terminated by signal {exitCode - 128}: {Truncate(errText, 200)}", exitCode, Elapsed: elapsed);
-            if (exitCode != 0) return new FpcalcResult(FpcalcStatus.NonZeroExit, $"exit code {exitCode}: {Truncate(errText, 200)}", exitCode, Elapsed: elapsed);
-            return new FpcalcResult(FpcalcStatus.Completed, Encoding.UTF8.GetString(outBytes), exitCode, Elapsed: elapsed);
+            FpcalcResult Done(FpcalcStatus status, string detail, int exitCode = -1) => new FpcalcResult(status, detail, exitCode, Elapsed: clock.Elapsed);
 
             bool SafeHasExited()
             {
@@ -266,43 +339,109 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 catch (InvalidOperationException) { return true; }
             }
 
-            void Track(int parent)
+            bool TryKillTree()
             {
-                foreach (var child in _view.Children(parent))
+                try
                 {
-                    if (descendants.ContainsKey(child)) continue;
-                    var ticks = _view.StartTicks(child);
-                    if (ticks == null) continue;
-                    descendants[child] = ticks.Value;
-                    Track(child);
+                    process.Kill(entireProcessTree: true);
+                    return true;
+                }
+                catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
+                {
+                    return false;
                 }
             }
 
-            // Any recorded descendant still alive with the SAME start time is ours: kill it (fpcalc itself never forks).
-            int KillTrackedDescendants()
+            bool ConfirmExit()
             {
-                var killed = 0;
+                var remaining = cleanupEnd - clock.Elapsed;
+                if (remaining < TimeSpan.Zero) remaining = TimeSpan.Zero;
+                try
+                {
+                    return ExitConfirmationForTests != null ? ExitConfirmationForTests(process, remaining) : process.WaitForExit((int)remaining.TotalMilliseconds);
+                }
+                catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    return false;
+                }
+            }
+
+            string StateOf(int target)
+            {
+                var stat = _view.Stat(target);
+                return stat.Presence == ProcPresence.Present ? stat.Value.State.ToString() : stat.Presence.ToString();
+            }
+
+            void Track(int parent, int depth)
+            {
+                if (depth > 16) { discoveryFailures.Add("descendant tree deeper than 16 levels"); return; }
+                var children = _view.Children(parent);
+                if (children.Presence == ProcPresence.Absent) return;
+                if (children.Presence == ProcPresence.Unverifiable)
+                {
+                    discoveryFailures.Add($"children of pid {parent}: {children.Why}");
+                    return;
+                }
+
+                foreach (var child in children.Value)
+                {
+                    if (!descendants.ContainsKey(child))
+                    {
+                        if (descendants.Count >= MaximumTrackedDescendants) { discoveryFailures.Add("too many descendants"); return; }
+                        var id = ProcessIdentity.Capture(_view, child);
+                        if (id.Presence == ProcPresence.Unverifiable) { discoveryFailures.Add($"descendant {child}: {id.Why}"); continue; }
+                        if (id.Presence == ProcPresence.Absent) continue;
+                        descendants[child] = id.Value.StartTicks;
+                    }
+
+                    Track(child, depth + 1);
+                }
+            }
+
+            List<ProcessId> Survivors()
+            {
+                var list = new List<ProcessId>();
                 foreach (var (child, ticks) in descendants)
                 {
-                    if (_view.StartTicks(child) != ticks) continue;
+                    var (liveness, _) = ProcessIdentity.Probe(new ProcessId { Pid = child, StartTicks = ticks }, _view);
+                    if (liveness != Liveness.Gone) list.Add(new ProcessId { Pid = child, StartTicks = ticks });
+                }
+
+                return list;
+            }
+
+            // Kill each tracked descendant that is still the SAME process, then confirm termination through /proc within the
+            // shared cleanup deadline. A kill request is never counted as termination.
+            (List<ProcessId> Survivors, int Outlived) KillAndConfirmDescendants()
+            {
+                var outlived = 0;
+                foreach (var (child, ticks) in descendants)
+                {
+                    var stat = _view.Stat(child);
+                    if (stat.Presence != ProcPresence.Present || stat.Value.StartTicks != ticks) continue;
+                    outlived++;
                     try
                     {
                         using var stray = Process.GetProcessById(child);
                         stray.Kill(entireProcessTree: true);
-                        stray.WaitForExit((int)_limits.KillGrace.TotalMilliseconds);
-                        killed++;
                     }
-                    catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+                    catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
                     {
-                        // Already gone.
+                        // Gone already, or not killable: confirmation below decides.
                     }
                 }
 
-                return killed;
+                while (true)
+                {
+                    var survivors = Survivors();
+                    if (survivors.Count == 0 || clock.Elapsed >= cleanupEnd) return (survivors, outlived);
+                    Thread.Sleep(20);
+                }
             }
 
             async Task<(byte[] Data, bool Overflow)> Drain(Stream stream, int cap)
             {
+                Interlocked.Increment(ref activeDrains);
                 var kept = new MemoryStream();
                 var buffer = new byte[16 * 1024];
                 var over = false;
@@ -310,7 +449,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 {
                     while (true)
                     {
-                        var read = await stream.ReadAsync(buffer.AsMemory()).ConfigureAwait(false);
+                        var read = await stream.ReadAsync(buffer.AsMemory(), cancelDrains.Token).ConfigureAwait(false);
                         if (read == 0) break;
                         if (kept.Length + read > cap)
                         {
@@ -322,9 +461,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         kept.Write(buffer, 0, read);
                     }
                 }
-                catch (Exception error) when (error is IOException or ObjectDisposedException)
+                catch (Exception error) when (error is IOException or ObjectDisposedException or OperationCanceledException)
                 {
-                    // Our end was closed after the process ended.
+                    // Cancelled during cleanup, or our end was closed.
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref activeDrains);
                 }
 
                 return (kept.ToArray(), over);

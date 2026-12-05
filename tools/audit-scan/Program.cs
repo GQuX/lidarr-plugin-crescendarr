@@ -7,8 +7,15 @@
 //   4. a barrier-protected site does not call AuditBarrier.RequireStatePath;
 //   5. (M31b-2a, deny by default) any method other than the ONE allowed process site (FpcalcRunner::Launch) touches
 //      System.Diagnostics.Process/ProcessStartInfo; the site uses a static Process.Start, the Arguments string, a
-//      ProcessStartInfo(string...) constructor or UseShellExecute other than a constant false, or omits ArgumentList,
-//      a child Environment reset or Kill; anything but the manual fingerprint-scan handler calls FpcalcRunner;
+//      ProcessStartInfo(string...) constructor, UseShellExecute other than a constant false, an unbounded WaitForExit()
+//      or a Kill that is not Kill(true); or it omits ArgumentList, an Environment reset (get_Environment immediately
+//      followed by Clear), a bounded WaitForExit(timeout), Kill(true) or the below-normal PriorityClass; anything but
+//      the manual fingerprint-scan handler can reach FpcalcRunner, directly or through other methods (call graph); the
+//      handler implements anything but Lidarr's IExecute<T>; FpcalcLocator or ValidatedExecutable are constructed
+//      outside their single factory;
+//   These are STRUCTURAL checks of the compiled IL (direct call edges, delegate creation, constants). They are not a
+//   sandbox and prove nothing about runtime behaviour: virtual/interface dispatch, reflection beyond the denied APIs and
+//   the host's own code are outside what a metadata scan can see (design §9).
 //   6. the assembly declares P/Invoke (DllImport/LibraryImport), uses calli or NativeLibrary/function pointers, or
 //      reaches process or code loading through reflection (Type.GetType, Activator, Assembly.Load, Invoke, process
 //      type names or shell paths in string literals).
@@ -78,9 +85,18 @@ internal static class Program
 
     private static readonly (string Type, string Member)[] RequiredInProcessSite =
     {
-        ("System.Diagnostics.ProcessStartInfo", "get_ArgumentList"), ("System.Diagnostics.ProcessStartInfo", "get_Environment"),
-        ("System.Diagnostics.ProcessStartInfo", "set_UseShellExecute"), ("System.Diagnostics.Process", "Kill"),
+        ("System.Diagnostics.ProcessStartInfo", "get_ArgumentList"), ("System.Diagnostics.ProcessStartInfo", "set_UseShellExecute"),
+        ("System.Diagnostics.Process", "set_PriorityClass"),
     };
+
+    // Constructors that only their factory may call in the shipped DLL (tests compile the sources separately).
+    private static readonly (string Type, string AllowedCaller)[] FactoryOnlyConstructors =
+    {
+        ("NzbDrone.Core.Plugins.Crescendarr.FpcalcLocator", "NzbDrone.Core.Plugins.Crescendarr.FpcalcLocator::ForLidarrInstall"),
+        ("NzbDrone.Core.Plugins.Crescendarr.ValidatedExecutable", "NzbDrone.Core.Plugins.Crescendarr.FpcalcLocator::Locate"),
+    };
+
+    private const string HandlerInterface = "NzbDrone.Core.Messaging.Commands.IExecute`1";
 
     private static readonly (string Type, string Member)[] ForbiddenAnywhere =
     {
@@ -201,8 +217,10 @@ internal static class Program
         }
 
         var siteCalls = new List<Instruction>();
+        var siteBodies = new List<List<Instruction>>();
         var siteSeen = false;
         var fpcalcCallers = new SortedSet<string>(StringComparer.Ordinal);
+        var graph = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var typeHandle in md.TypeDefinitions)
         {
             var type = md.GetTypeDefinition(typeHandle);
@@ -214,8 +232,19 @@ internal static class Program
                 var caller = typeName + "::" + LogicalMethodName(md.GetString(method.Name));
                 var isSite = caller == ProcessSite;
                 siteSeen |= isSite;
-                foreach (var ins in Instructions(md, pe.GetMethodBody(method.RelativeVirtualAddress)))
+                var body = Instructions(md, pe.GetMethodBody(method.RelativeVirtualAddress)).ToList();
+                if (isSite) siteBodies.Add(body);
+                if (!graph.TryGetValue(caller, out var edges)) graph[caller] = edges = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var ins in body)
                 {
+                    if (ins.Callee != null) edges.Add(Logical(ins.Callee));
+                    if (ins.Callee != null && ins.Callee.EndsWith("::.ctor", StringComparison.Ordinal))
+                    {
+                        var ctorType = ins.Callee[..^"::.ctor".Length];
+                        foreach (var (guarded, allowed) in FactoryOnlyConstructors.Where(f => f.Type == ctorType))
+                            if (caller != allowed) violations.Add($"{caller} constructs {guarded} outside its factory {allowed}");
+                    }
+
                     if (ins.Op == OpCodes.Calli) violations.Add($"{caller} uses calli (function-pointer call)");
                     if (ins.Callee == null) continue;
                     var split = ins.Callee.Split("::");
@@ -249,12 +278,25 @@ internal static class Program
                 violations.Add($"{ProcessSite} sets UseShellExecute to something other than a constant false");
             if (split[0] == "System.Diagnostics.ProcessStartInfo" && split[1] is "set_Verb" or "set_UserName" or "set_Password" or "set_Domain")
                 violations.Add($"{ProcessSite} sets ProcessStartInfo.{split[1][4..]}");
+            if (split[0] == "System.Diagnostics.Process" && split[1] == "WaitForExit" && ins.Parameters == 0)
+                violations.Add($"{ProcessSite} calls the unbounded WaitForExit()");
+            if (split[0] == "System.Diagnostics.Process" && split[1] == "WaitForExitAsync")
+                violations.Add($"{ProcessSite} calls WaitForExitAsync (use a bounded WaitForExit(timeout))");
+            if (split[0] == "System.Diagnostics.Process" && split[1] == "Kill" && (ins.Parameters != 1 || ins.PreviousInt != 1))
+                violations.Add($"{ProcessSite} calls Kill without entireProcessTree: true");
         }
 
         if (siteCalls.Count > 0)
         {
             foreach (var (type, member) in RequiredInProcessSite)
                 if (!siteCalls.Any(c => c.Callee == type + "::" + member)) violations.Add($"{ProcessSite} never calls {type}::{member} (required)");
+            var cleared = siteBodies.Any(b => b.Zip(b.Skip(1)).Any(p => p.First.Callee == "System.Diagnostics.ProcessStartInfo::get_Environment" &&
+                p.Second.Callee is "System.Collections.Generic.ICollection`1::Clear" or "System.Collections.Generic.IDictionary`2::Clear"));
+            if (!cleared) violations.Add($"{ProcessSite} never clears the child environment (get_Environment immediately followed by Clear)");
+            if (!siteCalls.Any(c => c.Callee == "System.Diagnostics.Process::WaitForExit" && c.Parameters == 1))
+                violations.Add($"{ProcessSite} never waits for termination with a bound (WaitForExit(timeout) required)");
+            if (!siteCalls.Any(c => c.Callee == "System.Diagnostics.Process::Kill" && c.Parameters == 1 && c.PreviousInt == 1))
+                violations.Add($"{ProcessSite} never kills the whole process tree (Kill(true) required)");
             Console.WriteLine($"PROCESS_SITE {ProcessSite} (the only allowed process site: fpcalc)");
         }
         else
@@ -262,7 +304,56 @@ internal static class Program
             Console.WriteLine(siteSeen ? $"PROCESS_SITE {ProcessSite} present but starts nothing" : "PROCESS_SITE none");
         }
 
+        // Transitive reachability: every method that can reach FpcalcRunner through direct call edges must belong to the
+        // runner or the manual handler. A scheduled path through the handler is a violation too.
+        var reaching = new HashSet<string>(StringComparer.Ordinal);
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var (caller, callees) in graph)
+            {
+                if (reaching.Contains(caller)) continue;
+                if (callees.Any(c => c.StartsWith(FpcalcRunnerType + "::", StringComparison.Ordinal) || reaching.Contains(c)))
+                    changed |= reaching.Add(caller);
+            }
+        }
+        while (changed);
+        foreach (var method in reaching)
+        {
+            var owner = method[..method.IndexOf("::", StringComparison.Ordinal)];
+            if (owner != FpcalcRunnerType && !AllowedFpcalcCallers.Contains(owner) && !fpcalcCallers.Contains(method))
+                violations.Add($"{method} can reach FpcalcRunner indirectly: only the manual fingerprint-scan handler may start fpcalc");
+        }
+
+        // The handler must be entered only by Lidarr's command dispatch, never through an interface our code can call.
+        foreach (var typeHandle in md.TypeDefinitions)
+        {
+            var type = md.GetTypeDefinition(typeHandle);
+            if (!AllowedFpcalcCallers.Contains(OuterTypeName(md, typeHandle))) continue;
+            foreach (var impl in type.GetInterfaceImplementations())
+            {
+                var iface = md.GetInterfaceImplementation(impl).Interface;
+                var name = iface.Kind switch
+                {
+                    HandleKind.TypeReference => TypeRefName(md, (TypeReferenceHandle)iface),
+                    HandleKind.TypeDefinition => OuterTypeName(md, (TypeDefinitionHandle)iface),
+                    HandleKind.TypeSpecification => SpecName(md, (TypeSpecificationHandle)iface),
+                    _ => "?",
+                };
+                if (name != HandlerInterface) violations.Add($"the manual fingerprint-scan handler implements {name} (only {HandlerInterface})");
+            }
+        }
+
         Console.WriteLine($"FPCALC_CALLERS {fpcalcCallers.Count}{(fpcalcCallers.Count == 0 ? string.Empty : ": " + string.Join(", ", fpcalcCallers))}");
+        Console.WriteLine($"FPCALC_REACHABLE_FROM {reaching.Count(m => !m.StartsWith(FpcalcRunnerType + "::", StringComparison.Ordinal))}");
+    }
+
+    // "Type::<Launch>b__3_0" and "Type::<Launch>g__Local|3_1" are parts of Type::Launch.
+    private static string Logical(string callee)
+    {
+        var at = callee.IndexOf("::", StringComparison.Ordinal);
+        return at < 0 ? callee : callee[..(at + 2)] + LogicalMethodName(callee[(at + 2)..]);
     }
 
     private static IEnumerable<Instruction> Instructions(MetadataReader md, MethodBodyBlock body)

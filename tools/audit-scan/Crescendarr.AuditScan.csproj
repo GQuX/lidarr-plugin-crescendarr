@@ -7,4 +7,9 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);CA1031;CA1303;CA1307;CA1310;CA1822;CA1861;CA2201;CA1305</NoWarn>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- The intentionally violating fixtures are a separate project, never part of the scanner. -->
+    <Compile Remove="fixtures/**" />
+    <None Remove="fixtures/**" />
+  </ItemGroup>
 </Project>
