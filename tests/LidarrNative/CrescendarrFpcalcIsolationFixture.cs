@@ -73,7 +73,7 @@ namespace NzbDrone.Core.Test.MediaFiles
         public void the_runner_launches_only_a_pinned_executable_with_a_cleared_environment()
         {
             var fake = Path.Combine(_root, "install", "fpcalc");
-            File.WriteAllText(fake, "#!/bin/sh\n/usr/bin/env > \"$PWD/env.txt\"\nprintf '{\"duration\":1,\"fingerprint\":[7]}'\n");
+            File.WriteAllText(fake, "#!/bin/sh\n/usr/bin/env > \"" + Path.Combine(_root, "staging", "env.txt") + "\"\nprintf '{\"duration\":1,\"fingerprint\":[7]}'\n");
             File.SetUnixFileMode(fake, (UnixFileMode)Convert.ToInt32("755", 8));
             var pins = new Dictionary<string, FpcalcPin> { [Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(fake))).ToLowerInvariant()] = new FpcalcPin("native test fake", false) };
             var store = new InMemorySlotStore();
