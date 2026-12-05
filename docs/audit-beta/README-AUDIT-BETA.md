@@ -104,6 +104,8 @@ The inventory groups your files by MusicBrainz recording. It lists:
 - **editions fully contained in another,** such as standard vs deluxe;
 - **same-title recordings** worth a catalog review.
 
+**Optional audio evidence (M31b, off by default):** set *Audio inspection* to *Embedded tags* and the inventory reads the tags of duplicate candidates only. It reads one file at a time, within a per-run budget, and caches the results, so an unchanged file is never opened again. Each copy is then marked as agreeing with the catalog, incomplete (no MusicBrainz ID, not assumed wrong), contradicting, ambiguous, or not inspectable. Contradictions and doubts send that recording to review. Nothing is ever changed.
+
 These are **catalog-level findings, not verified audio.** File contents are not read, nothing is ever changed, and every item is marked *NotEligible*. Space figures are kept apart: *theoretical*, *blocked while monitored*, *verified actionable* (0 until audio is verified) and *undecided*. If your NAS is unreachable or frozen, the affected recordings are *undecided*, never "missing" or "redundant".
 
 ### Unreleased M29: Verified vs Tentative (report schema 2, not in the published beta)
