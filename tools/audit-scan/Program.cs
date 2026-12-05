@@ -78,6 +78,10 @@ internal static class Program
         ("NzbDrone.Core.Plugins.Crescendarr.FileSlotStore", "WriteRecord"),
         ("NzbDrone.Core.Plugins.Crescendarr.FileSlotStore", "DeleteRecord"),
         ("NzbDrone.Core.Plugins.Crescendarr.FileSlotStore", "RemoveAbandonedPartials"),
+        // M31b-2b.2: audio staging (folder, new staged file, delete one staged file by exact path).
+        ("NzbDrone.Core.Plugins.Crescendarr.AudioStager", "EnsureStagingFolder"),
+        ("NzbDrone.Core.Plugins.Crescendarr.AudioStager", "CreateStagedFile"),
+        ("NzbDrone.Core.Plugins.Crescendarr.AudioStager", "DeleteStagedFile"),
     };
 
     // M31b-2a: process execution is denied everywhere except this one site (its closures and local functions included).

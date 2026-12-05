@@ -107,9 +107,27 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (inspection.RequiresHostAttestation && (hostAttestation == null || hostAttestation.Trim().Length < MinimumAttestationLength))
                 return (false, "ownership cannot be verified from here (" + inspection.AssessmentWhy + "): a written host attestation that every potentially relevant process has ended is required (or reboot the host)");
 
+            // M31b-2b.2: the record is also the ONLY durable ledger of retained staging files. Clearing the process latch must
+            // not forget them, and does not authorize deleting them: the record is rewritten as Recovered with every
+            // attempt kept, and a later run deletes each file only where its ownership can be verified.
+            var record = FingerprintSlot.Deserialize(store.Read().Text ?? string.Empty);
+            if (record != null && record.Attempts != null && record.Attempts.Count > 0)
+            {
+                if (inspection.InvalidReason != null)
+                    return (false, "the record is invalid but lists staging files; clearing it would lose their only ledger (repair it, or reboot and inspect again)");
+                record.State = "Recovered";
+                record.Reason = $"offline recovery at {DateTime.UtcNow:O} of reservation {token}" + (inspection.RequiresHostAttestation ? "; host attestation: " + Truncate(hostAttestation!.Trim(), 300) : "");
+                var kept = store.TryReplace(version, FingerprintSlot.Serialize(record));
+                return kept.Outcome == StoreOutcome.Ok
+                    ? (true, $"cleared the process latch of reservation {version}; {record.Attempts.Count} retained staging file(s) stay recorded (new version {kept.Version}) and are deleted only once their ownership is verified")
+                    : (false, $"the reservation could not be updated ({kept.Outcome}); it changed or the store failed");
+            }
+
             var deleted = store.TryDelete(version);
             return deleted == StoreOutcome.Ok ? (true, "cleared reservation " + version) : (false, $"the reservation could not be cleared ({deleted}); it changed or the store failed");
         }
+
+        private static string Truncate(string text, int max) => text.Length <= max ? text : text[..max];
 
         private static string Phrase(string? token, string version, IReadOnlyList<RecoveryIdentity> identities) =>
             $"terminated:{token ?? "unreadable"}:{version}:" + string.Join(",", identities.Select(i => $"{i.Role}={i.Pid}@{i.StartTicks}"));

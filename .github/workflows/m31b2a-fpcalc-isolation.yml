@@ -10,6 +10,8 @@ on:
       - 'src/Crescendarr.Lidarr.AuditPlugin/Fpcalc*.cs'
       - 'src/Crescendarr.Lidarr.AuditPlugin/FileSlotStore.cs'
       - 'src/Crescendarr.Lidarr.AuditPlugin/SlotRecovery.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/AudioStager.cs'
+      - 'src/Crescendarr.Core/Recordings/AudioStaging.cs'
       - 'tools/fingerprint-recovery/**'
       - 'tests/Crescendarr.Plugin.Disk.Spec/**'
       - 'tools/audit-scan/**'
@@ -69,7 +71,26 @@ jobs:
           dotnet build tools/fingerprint-recovery/Crescendarr.FingerprintRecovery.csproj -c Release --nologo -v q
           dotnet run --project tests/Crescendarr.Plugin.Disk.Spec/Crescendarr.Plugin.Disk.Spec.csproj --configuration Release | tee "${RUNNER_TEMP}/specs.txt"
           if grep -q 'Linux CI only\|real fpcalc case runs in' "${RUNNER_TEMP}/specs.txt"; then echo "a Linux or real-fpcalc case was skipped" >&2; exit 1; fi
+          grep -q ZOMBIE_LEADER_REAL_OK "${RUNNER_TEMP}/specs.txt" || { echo "the real zombie-leader case did not run" >&2; exit 1; }
           grep -E '^(PASS|FAIL) M31b-2|DISK SPECS' "${RUNNER_TEMP}/specs.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Storage specs in a clean disposable container (no session helpers), non-root, with the real fpcalc
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The persistent slot store refuses the container's overlay root and tmpfs (#81), as a real deployment would; the
+          # specs' temporary folders therefore live on a bind mount of the runner's own ext4 disk, like a /config volume.
+          scratch="${RUNNER_TEMP}/container-scratch"
+          mkdir -p "$scratch" && chmod 1777 "$scratch"
+          docker run --rm -v "$PWD:/repo:ro" -v "${CRESCENDARR_REAL_FPCALC_DIR}:/lidarr:ro" -v "$scratch:/scratch" mcr.microsoft.com/dotnet/sdk:8.0 bash -c '
+            set -e
+            useradd -m t >/dev/null
+            mkdir -p /opt/lidarr && cp /lidarr/fpcalc /opt/lidarr/ && chmod 755 /opt/lidarr /opt/lidarr/fpcalc
+            mkdir /home/t/src && cd /repo && tar --exclude=./.git --exclude="*/bin" --exclude="*/obj" -cf - . | tar -xf - -C /home/t/src && chown -R t /home/t/src
+            # exec: su becomes PID 1 and never reaps orphans, so killed descendants deterministically stay zombies.
+            exec su t -c "cd /home/t/src && TMPDIR=/scratch CRESCENDARR_REAL_FPCALC_DIR=/opt/lidarr dotnet run --project tests/Crescendarr.Plugin.Disk.Spec/Crescendarr.Plugin.Disk.Spec.csproj -c Release"' | tee "${RUNNER_TEMP}/container-specs.txt"
+          if grep -q 'CLEANUP_UNVERIFIABLE\|skipped here\|Linux CI only\|real fpcalc case runs in' "${RUNNER_TEMP}/container-specs.txt"; then echo "a spec was skipped in the clean container" >&2; exit 1; fi
+          grep -q 'DISK SPECS PASSED' "${RUNNER_TEMP}/container-specs.txt"
+          grep -E '^(PASS|FAIL) M31b-2b|DISK SPECS' "${RUNNER_TEMP}/container-specs.txt" | sed 's/^/container: /' >> "$GITHUB_STEP_SUMMARY"
       - name: No fake or real fpcalc process survives the specs
         shell: bash
         run: |

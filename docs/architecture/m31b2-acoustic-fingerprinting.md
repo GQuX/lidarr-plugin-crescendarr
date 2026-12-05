@@ -626,3 +626,123 @@ The plugin cannot manage volumes. These guarantees therefore depend on the deplo
   - its SHA-256 is **`085a1adf…`**, the pinned and calibrated x64 build;
   - the folders `/`, `/app`, `/app/lidarr` and `/app/lidarr/bin` are root-owned with mode 755;
   - the file is owned by UID 1001 with mode 755. Only a container started with `PUID=1001` could modify it in place, and the pre-launch hash recheck covers that.
+
+## 11. M31b-2b.2: bounded staging and its ledger (implemented, inactive)
+
+### 11.1 Decisions made while implementing
+
+1. **The reservation record is the staging ledger.**
+   - Staging attempts live in the same schema-4 `SlotRecord` as the process identities.
+   - Every transition is one compare-and-swap of one file under one lock, so reservation and ledger can never disagree after a crash.
+   - This replaces the separate `staging-ledger.json` of §3.3. Two atomic files would not be an atomic pair.
+2. **The storage worker never touches a staged file.**
+   - The bounded worker only reads the library, one chunk per job, with `File.OpenRead` (read-only).
+   - The **caller thread** writes each chunk into the local staged file.
+   - A frozen or late SMB read can therefore only ever hold its own *source* handle, never a staged file.
+   - This is stronger than recording the worker as a staged-file owner (§3.3): an abandoned attempt's file is closed by its writer and can be removed at once.
+3. **Run reservations.** A manual run reserves the slot in a new state, **`Staging`** (no fpcalc). Each fingerprint launch goes `Staging → Launching` (persisted before process creation) `→ Running → Staging`. The return to `Staging` is persisted only after confirmed termination and EOF on both pipes. `Release` refuses while any staged file is still recorded.
+4. **Assessment of a `Staging` record:** if its owner is gone, the record is gone. No fpcalc can exist in that state, and the owner's worker never held a staged file.
+5. **Finished earlier runs:** a proven-finished record with retained attempts is cleared only after `AudioStager.ReleaseRetained` has deleted every listed file:
+   - by its exact recorded name, never by pattern;
+   - only if nothing holds it open.
+
+   A corrupt or unsupported record is never assessed as gone, so nothing is ever deleted from it.
+
+### 11.2 Behaviour (`Crescendarr.Core.Recordings.AudioStaging`, pure; `AudioStager`, I/O)
+
+**Identification:**
+- containers are identified by content (`fLaC`, an ID3v2 tag then FLAC or an MPEG layer III frame sync, `RIFF…WAVE`, `OggS`, `ftyp`); anything else is refused;
+- the FLAC metadata walk finds the audio after artwork of any size. Header growth is bounded at 32 MiB, and the picture's bytes are not needed, only its length field;
+- ID3v2 skipping handles the footer and refuses malformed syncsafe sizes.
+
+**Prefix sizing:**
+- audio start plus `(size − start) × min(1, 135 s / duration) × 1.05`;
+- one doubling retry at most;
+- the whole file for MP4/M4A and for whole-file mode;
+- **256 MiB per file**: larger files are refused, never truncated.
+
+**MP4 self-containment:** after whole-file staging, every `dref` entry must have the self-contained flag; otherwise the file is refused and the staged copy discarded.
+
+**Forced demuxer:** each container maps to `-format` `flac`, `mp3`, `wav`, `ogg` or `mov`, which the runner passes and validates.
+
+**Budget:**
+- the default is 512 MiB of read bytes per run, with a configurable maximum of 2 GiB (an out-of-range value is refused);
+- each chunk is admitted **before** allocation and read;
+- a timed-out chunk counts in full as abandoned, and discarded attempts keep their bytes;
+- **a read that returned some bytes and then threw also counts in full** (corrective review: before, it was not counted at all), as does a chunk refused by the per-handle check below.
+
+**Retained quota:** 512 MiB, counting **every** file in the staging folder, including unknown ones and files retained after recovery, which are never deleted by pattern. A new attempt is admitted only if existing plus planned bytes fit. Anything in the folder that is not a regular file (a subfolder or symlink, which could hide bytes) makes the folder unmeasurable, so staging is refused.
+
+**Before and after:** before staging, the size and modification time must equal Lidarr's record; after staging they are checked again; a changed file, a missing file or an early EOF discards the attempt. **Per opened handle** (corrective review): every chunk is read through a newly opened handle, and that handle's own length (`RandomAccess.GetLength`) and modification time (`File.GetLastWriteTimeUtc(SafeFileHandle)`) must equal Lidarr's record before and after the read. A file replaced or rewritten between chunks is therefore caught even when the path looks the same before and after the whole copy. Remaining limit: a rewrite that restores both the size and the modification time to the recorded values between two checks of one handle is not detectable without content hashing.
+
+**Ledger order:**
+- `AddAttempt(Writing)` is persisted **before** the file is created; if it fails, no file exists;
+- `Ready` is set after the copy;
+- `Fingerprinting` is set by the orchestrator before a launch;
+- an attempt is removed only **after** its file was deleted.
+
+**Files:** the staging folder `<AppData>/crescendarr-audit/fingerprint/staging` is mode **0700**, files are **0600**, and names are random 128-bit `<hex>.<ext>`. Mutations happen only in three barrier sites: `EnsureStagingFolder`, `CreateStagedFile` and `DeleteStagedFile`.
+
+**Cleanup** deletes a file only if all of these hold:
+- it is a regular file, not a symlink, with no link on its path;
+- no process of **our UID** has it open (a `/proc/*/fd` scan); an unreadable same-UID descriptor table means *keep*;
+- for the earlier-run path, the record was proven finished.
+
+**Who is not checked:** other non-root users cannot open a 0600 file in a 0700 folder. **Root processes are outside the check.** Decision (2026-12-05): in the supported deployment layouts (LSIO container, a dedicated Lidarr service user), **root is part of the trusted administrative boundary**. Their descriptor tables are unreadable to us, so they are not scanned. Known open descriptors of our user always prevent cleanup, and a same-user process whose descriptors cannot be read fails closed.
+
+**Limits of the open-file scan** (it is evidence, not universal proof that no process holds a file):
+- **Descriptor passing:** a descriptor sent over a Unix socket (`SCM_RIGHTS`) is in flight in no process's table until received. Only our own processes and fpcalc open staged files, and none passes descriptors, so this needs a cooperating same-user process.
+- **UID changes:** the scan matches each task's **filesystem** UID. A task that opened a staged file and then changed its UIDs keeps the descriptor but is skipped unless it still acts as our user. Root-owned tasks fall under the root assumption; an unprivileged task cannot change to another non-root UID.
+- **Mount aliases:** `/proc/<pid>/fd` links name the path in the **holder's** mount namespace. A bind mount of the staging folder elsewhere, or a process in another mount namespace, shows a different path and is not matched. The supported layouts have neither; the staging folder must be on its parent's mount (Â§11.2), but the plugin cannot see other namespaces' views.
+- **Renamed files:** a staged file renamed while held shows the new name in the holder's link, and cleanup deletes only by the recorded name. A renamed file is no longer at the recorded path, so it looks "already gone" and its ledger entry is forgotten while the renamed file stays (still counted by the quota). Nothing in Crescendarr renames staged files.
+- **Other PID namespaces and `hidepid`:** processes outside our PID namespace are invisible, and `hidepid` is refused outright. Deletion of retained files therefore needs ownership to be **verifiable** (below).
+
+**Recovery and retained files** (corrective review): the reservation record is the **only durable ledger** of retained staged files, so clearing the process latch must not discard it.
+- Offline recovery of a record with staging attempts **rewrites it as `Recovered`** (every attempt kept, the attestation recorded) instead of deleting it. An invalid record that lists attempts is never cleared.
+- `Recovered` clears the process latch only. It **does not authorize deleting** a staged file.
+- A later run deletes a retained file only where its ownership is **verifiable**: a different boot, or the same boot **and** PID namespace on a procfs without `hidepid`, **and** the open-file scan shows no holder. Otherwise the files stay recorded and counted, and the slot stays taken until a reboot.
+- Cleanup and release never access a staging folder that is not on the fingerprint folder's trusted local mount. `Release` now checks this too, not only the earlier-run path.
+- The real runner can only be built from the `AudioStager` (`FpcalcRunner(locator, stager, ...)`), so it reads only from the stager's validated folder. It re-checks that mount before every launch. The explicit-root constructor is internal, for tests.
+
+### 11.3 Tests (Linux, synthetic files, disposable folders; "SMB" simulated through the stager's read and stat seams on the real bounded worker)
+- **End to end:** a WAV named `.flac` is staged as WAV by content, exactly the computed prefix, byte-identical, 0600 in 0700, and recorded `Ready`. The **real pinned fpcalc fingerprints the staged prefix in run mode with `-format wav`: 948 items**. The record returns to `Staging`, the release deletes the file, and the run releases the slot.
+- **Formats:**
+  - 3 MiB of FLAC artwork is walked;
+  - a claimed 40 MiB ID3 tag is refused;
+  - an MP4 over 256 MiB is refused after reading only its header;
+  - a playlist named `.mp3` is refused;
+  - no file or ledger entry is left by any refusal;
+  - a second retry is refused.
+- **MP4 references:** a self-contained MP4 is staged whole; an external reference is refused, discarded and counted.
+- **Never returns:** a read frozen after 2 MiB ends the attempt within its 0.5 s deadline. The worker latches stuck, the abandoned chunk counts in full, and the staged file is removed at once. While stuck, no read is issued and no thread is added. The late completion then frees the same worker for the next run.
+- **Changes:** an mtime changing during staging, a size differing beforehand, a missing file and an early EOF are each discarded with nothing left behind.
+- **Budget:** a 3 MiB budget stops staging. No read goes beyond it, and every byte read is counted and discarded.
+- **Quota:** an unknown sparse file near the quota blocks admission and is never deleted.
+- **Ledger:** a failed ledger write creates no file.
+- **Cleanup:**
+  - a handle open in this process, or **in another process** (`sh` holding fd 3), blocks deletion;
+  - a staged name replaced by a symlink is neither followed nor deleted;
+  - of two concurrent releases, exactly one succeeds.
+- **Recovery:**
+  - an **earlier owner still alive** (blocked), or **unverifiable**, keeps everything;
+  - once the earlier owner is confirmed gone, its file is released and a new run starts;
+  - an entry whose file was never created is released as absent;
+  - a corrupt or unsupported ledger releases nothing;
+  - a verified reboot releases retained files.
+- **Recovery keeps the ledger:**
+  - a finalized run recorded in another PID namespace becomes `Recovered` with its attempt and attestation, and no file is deleted;
+  - the cleared latch does not release a file whose holders cannot be seen; it is kept, recorded and counted, and the slot stays taken;
+  - after a verified reboot it is released;
+  - in this namespace a recovered file still held open is kept, then released once unheld;
+  - an invalid record listing attempts is never cleared.
+- **Handles and accounting:**
+  - an opened handle whose modification time or size differs is refused, even when the path stat agrees;
+  - a read that returns some bytes and then throws counts in full;
+  - a release on a non-local mount deletes nothing and keeps the attempt;
+  - a subfolder in staging makes the quota fail closed.
+- **Fix found by these tests:** a discard ran while our own write handle was still open, and the open-file check correctly refused to delete. The handle is now closed first.
+
+### 11.4 Not yet covered here (Phase 7 and the orchestration increment)
+- Staging from a **real kernel CIFS** mount, frozen with SIGSTOP. Simulated here with the seams; the disposable CIFS lane needs an extension.
+- A `/proc/*/fd` scan of **root** processes (impossible unprivileged; trusted by assumption).
+- Whole-file mode for inconclusive pairs, and orchestration of retries after an insufficient-prefix result (the orchestrator).

@@ -33,6 +33,8 @@ internal static class FpcalcSpecs
         ("M31b-2a runner: a process that exits (and is reaped) before it can be identified is judged by its pipes, not blocked forever", FastExit),
         ("M31b-2a slot: an fpcalc that does not exit after SIGKILL blocks every later launch until proven gone", UnresolvedBlocks),
         ("M31b-2a slot: restart recovery against real live owner and fpcalc processes", RestartRecovery),
+        ("M31b-2b.2 zombies: an exited but unreaped process is terminated, and holds no files", Zombies),
+        ("M31b-2b.2 zombie leader: a Z leader whose other threads run is ALIVE and its files are found per task", ZombieLeader),
         ("M31b-2a real fpcalc (pinned official build): version and a 948-item fingerprint", RealFpcalc),
     };
 
@@ -89,6 +91,8 @@ internal static class FpcalcSpecs
 
         public void Fake(string body, string shebang = "#!/bin/sh")
         {
+            // The runner starts fpcalc in "/" (never the staging folder), so fakes get the staging path written in.
+            body = body.Replace("$PWD", Staging, StringComparison.Ordinal);
             File.WriteAllText(Fpcalc, shebang + "\n" + body + "\n");
             File.SetUnixFileMode(Fpcalc, Rx);
             Pins[Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Fpcalc))).ToLowerInvariant()] = new FpcalcPin("test fake", false);
@@ -508,18 +512,28 @@ internal static class FpcalcSpecs
         var clock = Stopwatch.StartNew();
         while (clock.Elapsed < TimeSpan.FromSeconds(3))
         {
-            if (LinuxProcView.Instance.Stat(pid).Presence == ProcPresence.Absent) return true;
+            if (Terminated(pid)) return true;
             Thread.Sleep(20);
         }
 
         return false;
     }
 
+    /// <summary>
+    /// Exited: absent, or a zombie/dead task (the same rule as ProcessIdentity.Probe). Containers without a reaping init
+    /// leave killed orphans as zombies; a zombie has exited and its files are closed. A live process (any other state) is NOT.
+    /// </summary>
+    private static bool Terminated(int pid)
+    {
+        var stat = LinuxProcView.Instance.Stat(pid);
+        return stat.Presence == ProcPresence.Absent || (stat.Presence == ProcPresence.Present && stat.Value.State is 'Z' or 'X');
+    }
+
     private static void ArgumentsEnvironmentPriority()
     {
         if (!Linux("arguments")) return;
         using var box = new Sandbox();
-        box.Fake("for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$PWD/args.txt\"\n/usr/bin/env > \"$PWD/env.txt\"\n/bin/sleep 0.3\n/bin/cat /proc/$$/stat > \"$PWD/stat.txt\"\n" + GoodJson);
+        box.Fake("for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$PWD/args.txt\"\n/usr/bin/env > \"$PWD/env.txt\"\n/bin/sleep 0.3\n/bin/cat /proc/$$/stat > \"$PWD/stat.txt\"\n/bin/readlink /proc/$$/cwd > \"$PWD/cwd.txt\"\n" + GoodJson);
         Environment.SetEnvironmentVariable("CRESCENDARR_SPEC_MARKER", "lidarr-secret");
         try
         {
@@ -534,6 +548,7 @@ internal static class FpcalcSpecs
             var stat = File.ReadAllText(Path.Combine(box.Staging, "stat.txt"));
             var nice = stat[(stat.LastIndexOf(')') + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries)[16];
             Check(nice == "10", "the child runs at below-normal priority (nice 10), got " + nice);
+            Check(File.ReadAllText(Path.Combine(box.Staging, "cwd.txt")).Trim() == "/", "the child starts in \"/\", never the staging folder (vfork + chdir hazard)");
         }
         finally
         {
@@ -616,14 +631,14 @@ internal static class FpcalcSpecs
         var result = box.Runner().Fingerprint(box.Validated(), box.Staged(), 120);
         Check(result.Status == FpcalcStatus.UnexpectedDescendant && result.Detail.Contains("confirmed gone", StringComparison.Ordinal),
             $"a child that outlives fpcalc is reported, never Completed ({result.Status}: {result.Detail})");
-        Check(LinuxProcView.Instance.Stat(ReadPid(Path.Combine(box.Staging, "child.pid"))).Presence == ProcPresence.Absent && box.SlotText == null,
+        Check(Terminated(ReadPid(Path.Combine(box.Staging, "child.pid"))) && box.SlotText == null,
             "it was killed, termination confirmed, slot free");
 
         // A grandchild that appears only AFTER the first discovery pass.
         box.Fake("( /bin/sleep 0.4; /bin/sleep 300 & echo $! > \"$PWD/grandchild.pid\"; wait ) &\n/bin/sleep 1\n" + GoodJson);
         var late = box.Runner().Fingerprint(box.Validated(), box.Staged(), 120);
         Check(late.Status == FpcalcStatus.UnexpectedDescendant, $"late grandchild reported ({late.Status}: {late.Detail})");
-        Check(LinuxProcView.Instance.Stat(ReadPid(Path.Combine(box.Staging, "grandchild.pid"))).Presence == ProcPresence.Absent, "the late grandchild was killed too");
+        Check(Terminated(ReadPid(Path.Combine(box.Staging, "grandchild.pid"))), "the late grandchild was killed too");
 
         // Escaped: a subshell double-forks a sleep that holds stdout and exits at once. Caught and killed, or fail closed.
         box.Fake("( /bin/sleep 300 & echo $! > \"$PWD/escaped.pid\" ) &\nexit 0");
@@ -926,6 +941,99 @@ internal static class FpcalcSpecs
         var interrupted = box.Runner().Version(box.Validated());
         Check(interrupted.Status == FpcalcStatus.SlotBusy && interrupted.Detail.Contains("interrupted run", StringComparison.Ordinal),
             $"an interrupted Running record stays even with owner and fpcalc gone ({interrupted.Status}: {interrupted.Detail})");
+    }
+
+    private static void ZombieLeader()
+    {
+        if (!Linux("zombie leader")) return;
+        // Model: a zombie LEADER whose other threads still run is a live process.
+        var fake = new ScriptedView();
+        fake.Processes[4300] = ProcRead<ProcStat>.Present(new ProcStat('Z', 77, 3));
+        Check(ProcessIdentity.Probe(new ProcessId { Pid = 4300, StartTicks = 77 }, fake).Item1 != Liveness.Gone, "a zombie leader with 3 threads is NOT gone");
+        Check(LinuxProcView.ParseStat("1 (x) Z" + string.Concat(Enumerable.Repeat(" 0", 14)) + " 20 0 3 0 77 0").Value?.Threads == 3, "num_threads is parsed");
+        // A thread group being torn down reports 0 threads while Z or X: exited, never "malformed" (a CI race, 2026-12-05).
+        var reaping = LinuxProcView.ParseStat("1 (x) X" + string.Concat(Enumerable.Repeat(" 0", 14)) + " 20 0 0 0 77 0");
+        Check(reaping.Presence == ProcPresence.Present && reaping.Value.Threads == 0, "0 threads while exiting is parsed");
+        fake.Processes[4301] = reaping;
+        Check(ProcessIdentity.Probe(new ProcessId { Pid = 4301, StartTicks = 77 }, fake).Item1 == Liveness.Gone, "and an exiting process with 0 threads is gone");
+        Check(LinuxProcView.ParseStat("1 (x) S" + string.Concat(Enumerable.Repeat(" 0", 14)) + " 20 0 0 0 77 0").Presence == ProcPresence.Unverifiable, "a RUNNING process claiming 0 threads is malformed");
+
+        // Real: python's main thread calls pthread_exit while a second thread keeps the probe file open.
+        if (!File.Exists("/usr/bin/python3"))
+        {
+            Console.WriteLine("  (python3 unavailable: the real zombie-leader case runs on the CI host lane)");
+            return;
+        }
+
+        var probe = Path.Combine(Path.GetTempPath(), "crescendarr-leader-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllBytes(probe, new byte[1]);
+        var baseline = AudioStager.OpenHolders(probe);
+        const string script = "import ctypes, sys, threading, time\nf = open(sys.argv[1], 'rb')\nthreading.Thread(target=time.sleep, args=(6,)).start()\nctypes.CDLL(None).pthread_exit(None)\n";
+        using var process = Process.Start(new ProcessStartInfo("/usr/bin/python3") { ArgumentList = { "-c", script, probe }, UseShellExecute = false })!;
+        try
+        {
+            ProcRead<ProcStat> stat = default!;
+            var clock = Stopwatch.StartNew();
+            do
+            {
+                Thread.Sleep(20);
+                stat = LinuxProcView.Instance.Stat(process.Id);
+            }
+            while (!(stat.Presence == ProcPresence.Present && stat.Value.State == 'Z' && stat.Value.Threads >= 2) && clock.Elapsed < TimeSpan.FromSeconds(4));
+            Check(stat.Presence == ProcPresence.Present && stat.Value.State == 'Z' && stat.Value.Threads >= 2,
+                $"a real zombie leader with a live thread exists ({stat.Presence} {(stat.Presence == ProcPresence.Present ? stat.Value : null)})");
+            var (liveness, why) = ProcessIdentity.Probe(new ProcessId { Pid = process.Id, StartTicks = stat.Value.StartTicks }, LinuxProcView.Instance);
+            Check(liveness != Liveness.Gone, "the identity probe does NOT call a zombie leader with live threads gone: " + why);
+            var holders = AudioStager.OpenHolders(probe);
+            Check(holders != 0, "the open-file scan never reports a file held by a zombie leader's live thread as free");
+            if (baseline >= 0) Check(holders >= 1, $"on a verifiable host the live thread's descriptor is found ({holders})");
+            Console.WriteLine("ZOMBIE_LEADER_REAL_OK");
+        }
+        finally
+        {
+            try { process.Kill(); } catch (InvalidOperationException) { }
+            process.WaitForExit(5000);
+            File.Delete(probe);
+        }
+    }
+
+    private static void Zombies()
+    {
+        if (!Linux("zombies")) return;
+        // Baseline BEFORE the zombie exists: a host may already be unverifiable for another reason (systemd's sd-pam).
+        var baselineProbe = Path.Combine(Path.GetTempPath(), "crescendarr-zombie-base-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllBytes(baselineProbe, new byte[1]);
+        var baseline = AudioStager.OpenHolders(baselineProbe);
+        File.Delete(baselineProbe);
+        // The exec'd 'sleep 5' never waits for its finished child 'sleep 0', which therefore stays a zombie for 5 s.
+        using var parent = Process.Start(new ProcessStartInfo("/bin/sh") { ArgumentList = { "-c", "/bin/sleep 0 & exec /bin/sleep 5" }, UseShellExecute = false })!;
+        int zombie = -1;
+        var clock = Stopwatch.StartNew();
+        while (zombie < 0 && clock.Elapsed < TimeSpan.FromSeconds(4))
+        {
+            var children = LinuxProcView.Instance.Children(parent.Id);
+            if (children.Presence == ProcPresence.Present)
+                foreach (var c in children.Value)
+                    if (LinuxProcView.Instance.Stat(c) is { Presence: ProcPresence.Present } s && s.Value.State == 'Z') zombie = c;
+            Thread.Sleep(20);
+        }
+
+        Check(zombie > 0, "a real zombie exists for the test");
+        var ticks = LinuxProcView.Instance.Stat(zombie).Value.StartTicks;
+        var (liveness, why) = ProcessIdentity.Probe(new ProcessId { Pid = zombie, StartTicks = ticks }, LinuxProcView.Instance);
+        Check(liveness == Liveness.Gone && why.Contains("zombie", StringComparison.Ordinal), "a zombie with the recorded identity has exited: " + why);
+        var probe = Path.Combine(Path.GetTempPath(), "crescendarr-zombie-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllBytes(probe, new byte[1]);
+        try
+        {
+            if (baseline >= 0) Check(AudioStager.OpenHolders(probe) >= 0, "a zombie's unreadable descriptor table does not make the open-file scan unverifiable");
+            else Console.WriteLine("  (this host's scan is already unverifiable without the zombie; the zombie part of the scan check runs in the containerized lane)");
+        }
+        finally
+        {
+            File.Delete(probe);
+            parent.Kill();
+        }
     }
 
     private static void RealFpcalc()

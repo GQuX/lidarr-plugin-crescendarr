@@ -73,12 +73,15 @@ namespace NzbDrone.Core.Test.MediaFiles
         public void the_runner_launches_only_a_pinned_executable_with_a_cleared_environment()
         {
             var fake = Path.Combine(_root, "install", "fpcalc");
-            File.WriteAllText(fake, "#!/bin/sh\n/usr/bin/env > \"$PWD/env.txt\"\nprintf '{\"duration\":1,\"fingerprint\":[7]}'\n");
+            File.WriteAllText(fake, "#!/bin/sh\n/usr/bin/env > \"" + Path.Combine(_root, "staging", "env.txt") + "\"\nprintf '{\"duration\":1,\"fingerprint\":[7]}'\n");
             File.SetUnixFileMode(fake, (UnixFileMode)Convert.ToInt32("755", 8));
             var pins = new Dictionary<string, FpcalcPin> { [Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(fake))).ToLowerInvariant()] = new FpcalcPin("native test fake", false) };
             var store = new InMemorySlotStore();
             var locator = new FpcalcLocator(Path.Combine(_root, "install"), pins);
-            var runner = new FpcalcRunner(locator, Path.Combine(_root, "staging"), new FingerprintSlot(store, LinuxProcView.Instance), LinuxProcView.Instance, FpcalcLimits.Default);
+            var slot = new FingerprintSlot(store, LinuxProcView.Instance);
+            // The production constructor: the runner reads only from the stager's own validated folder (_root/staging).
+            var stager = new AudioStager(new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available), slot, _root);
+            var runner = new FpcalcRunner(locator, stager, slot, LinuxProcView.Instance, FpcalcLimits.Default);
             var staged = Path.Combine(_root, "staging", Guid.NewGuid().ToString("N") + ".flac");
             File.WriteAllBytes(staged, new byte[16]);
 

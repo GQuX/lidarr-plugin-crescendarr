@@ -2,6 +2,8 @@
 
 ## Unreleased (M31b, not published)
 
+- **M31b-2b.2 (inactive):** bounded, budgeted staging of audio prefixes from the library into a private local folder, identified by content (FLAC, MP3, WAV, Ogg, MP4), with every staged file recorded before it exists and removed only when nothing holds it. Nothing calls it yet.
+
 - **M31b-2b.1 (inactive):** a persistent, crash-safe, cross-process fingerprint reservation store in Crescendarr's local AppData folder (refused on network, temporary, container-layer or unknown storage; first-time setup and reopening are separate, so a lost store is never silently recreated), and an offline two-phase recovery tool bound to the exact reservation, with genuinely read-only inspection and operator attestations wherever ownership cannot be verified. Process absence is now trusted only on a procfs without `hidepid`. Nothing calls it yet.
 
 - **M31b-2a (foundation, inactive):** a strictly isolated runner for Lidarr's own bundled fpcalc (pinned hashes, no shell, cleared environment, bounded output and time, process-tree kill, never a second process while one is unresolved). Nothing calls it yet; no fingerprinting happens in this build.

@@ -16,6 +16,7 @@
     <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/FpcalcRunner.cs" Link="Audit/FpcalcRunner.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/FileSlotStore.cs" Link="Audit/FileSlotStore.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/SlotRecovery.cs" Link="Audit/SlotRecovery.cs" />
+    <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/AudioStager.cs" Link="Audit/AudioStager.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Crescendarr.Core/Crescendarr.Core.csproj" />
