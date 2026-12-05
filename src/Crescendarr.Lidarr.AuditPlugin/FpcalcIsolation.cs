@@ -160,6 +160,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
     public sealed record ProcStat(char State, long StartTicks);
 
+    /// <summary>
+    /// What /proc can show this process. Restricted: /proc is mounted with hidepid (1/2/noaccess/invisible/ptraceable),
+    /// so other users' processes may be invisible or unreadable. Uid: this process's real UID.
+    /// </summary>
+    public sealed record ProcVisibility(bool Restricted, int Uid, string Options);
+
     /// <summary>Read-only view of process identity. Tests substitute stale, foreign or failing views.</summary>
     public interface IProcView
     {
@@ -170,6 +176,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// <summary>Informational only: an executable path proves nothing (exec, rename and deletion change it).</summary>
         ProcRead<string> Exe(int pid);
         ProcRead<IReadOnlyList<int>> Children(int pid);
+        ProcRead<ProcVisibility> Visibility();
     }
 
     public sealed class LinuxProcView : IProcView
@@ -265,6 +272,34 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
         }
 
+        public ProcRead<ProcVisibility> Visibility()
+        {
+            try
+            {
+                string? options = null;
+                foreach (var line in File.ReadLines("/proc/self/mountinfo"))
+                {
+                    var fields = line.Split(' ');
+                    var dash = Array.IndexOf(fields, "-");
+                    if (fields.Length < 5 || dash < 0 || dash + 3 >= fields.Length) continue;
+                    if (fields[4] == "/proc" && fields[dash + 1] == "proc") options = fields[dash + 3];
+                }
+
+                if (options == null) return ProcRead<ProcVisibility>.Unverifiable("no proc filesystem mounted at /proc");
+                var uidLine = File.ReadLines("/proc/self/status").FirstOrDefault(l => l.StartsWith("Uid:", StringComparison.Ordinal));
+                var parts = uidLine?.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts == null || parts.Length < 2 || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var uid))
+                    return ProcRead<ProcVisibility>.Unverifiable("own UID unreadable");
+                var hidepid = options.Split(',').FirstOrDefault(o => o.StartsWith("hidepid=", StringComparison.Ordinal));
+                var restricted = hidepid != null && hidepid is not ("hidepid=0" or "hidepid=off");
+                return ProcRead<ProcVisibility>.Present(new ProcVisibility(restricted, uid, options));
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return ProcRead<ProcVisibility>.Unverifiable("procfs visibility unreadable: " + error.GetType().Name);
+            }
+        }
+
         public ProcRead<IReadOnlyList<int>> Children(int pid)
         {
             var result = new List<int>();
@@ -314,13 +349,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     /// <summary>The persisted slot (schema 2). Every identity a later instance needs to decide is recorded before it matters.</summary>
     public sealed class SlotRecord
     {
-        public const int CurrentSchema = 2;
+        public const int CurrentSchema = 3;
         public static readonly string[] States = { "Launching", "Running", "Unresolved" };
 
         public int Schema { get; set; } = CurrentSchema;
         public string State { get; set; } = "Launching";
         public string BootId { get; set; } = string.Empty;
         public string PidNamespace { get; set; } = string.Empty;
+
+        /// <summary>Real UID of the reserving Lidarr process (fpcalc and its descendants run as the same user).</summary>
+        public int Uid { get; set; } = -1;
 
         /// <summary>The Lidarr process that reserved the slot, recorded BEFORE any process is created.</summary>
         public ProcessId? Owner { get; set; }
@@ -356,12 +394,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
         /// <summary>One identity: CONFIRMED absence or a different start time (verified PID reuse) is gone; anything unreadable is unverifiable.</summary>
-        public static (Liveness Liveness, string Why) Probe(ProcessId id, IProcView view)
+        public static (Liveness Liveness, string Why) Probe(ProcessId id, IProcView view, bool absenceTrusted = true)
         {
             if (!id.Valid) return (Liveness.Unverifiable, $"incomplete identity ({id})");
             var stat = view.Stat(id.Pid);
             return stat.Presence switch
             {
+                ProcPresence.Absent when !absenceTrusted => (Liveness.Unverifiable, $"{id} is not visible, but this procfs may hide it (absence cannot be established)"),
                 ProcPresence.Absent => (Liveness.Gone, $"{id} has exited"),
                 ProcPresence.Unverifiable => (Liveness.Unverifiable, $"{id} cannot be checked: {stat.Why}"),
                 _ when stat.Value.StartTicks != id.StartTicks => (Liveness.Gone, $"PID {id.Pid} now belongs to another process (different start time)"),
@@ -378,6 +417,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (!SlotRecord.States.Contains(record.State, StringComparer.Ordinal)) return $"unsupported state '{record.State}'";
             if (!Uuid.IsMatch(record.BootId ?? string.Empty)) return "missing or malformed boot id";
             if (!Namespace.IsMatch(record.PidNamespace ?? string.Empty)) return "missing or unknown PID namespace identity";
+            if (record.Uid < 0) return "missing owner UID";
             if (record.Owner == null || !record.Owner.Valid) return "missing or incomplete owner (Lidarr) identity";
             if (string.IsNullOrEmpty(record.ExecutablePath) || !Hash.IsMatch(record.ExecutableSha256 ?? string.Empty)) return "missing executable identity";
             if (string.IsNullOrEmpty(record.Reservation)) return "missing reservation token";
@@ -407,7 +447,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return (Liveness.Unverifiable, $"recorded in another PID namespace ({r.PidNamespace}); its processes cannot be checked from here");
             if (r.UnknownDescendant) return (Liveness.Unverifiable, "an unidentified descendant may survive; only a reboot or a confirmed manual recovery clears it");
 
-            var owner = Probe(r.Owner!, view);
+            // Procfs visibility (supported assumptions, design §9): absence is genuine when /proc shows every process
+            // (no hidepid), or when it may hide other users' processes but the recorded processes ran as OUR user.
+            var visibility = view.Visibility();
+            if (visibility.Presence != ProcPresence.Present) return (Liveness.Unverifiable, "procfs visibility cannot be established: " + visibility.Why);
+            var trusted = !visibility.Value.Restricted || visibility.Value.Uid == r.Uid;
+            var owner = Probe(r.Owner!, view, trusted);
             if (r.Fpcalc == null)
             {
                 return owner.Liveness == Liveness.Alive
@@ -415,12 +460,20 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     : (Liveness.Unverifiable, $"a launch was interrupted before fpcalc was identified (owner: {owner.Why}); confirm no fpcalc from it survives, then recover manually");
             }
 
-            if (r.State != "Unresolved" && owner.Liveness != Liveness.Gone)
-                return (owner.Liveness, $"the owning Lidarr process may still be finishing this run: {owner.Why}");
+            // Only a POSITIVELY FINALIZED lifecycle may clear: a successful run deletes its record, and an unresolved one is
+            // written once, atomically, with every identity it knows. A Running record whose owner is gone is an
+            // INTERRUPTED lifecycle (crash, or a failed final write): descendants discovered in memory may never have been
+            // recorded, so it needs a reboot or a confirmed manual recovery.
+            if (r.State != "Unresolved")
+            {
+                return owner.Liveness == Liveness.Alive
+                    ? (Liveness.Alive, $"the owning Lidarr process may still be finishing this run: {owner.Why}")
+                    : (Liveness.Unverifiable, $"an interrupted run (owner: {owner.Why}); descendants may be unrecorded, so only a reboot or a confirmed manual recovery clears it");
+            }
 
             foreach (var id in new[] { r.Fpcalc }.Concat(r.Descendants))
             {
-                var (liveness, why) = Probe(id, view);
+                var (liveness, why) = Probe(id, view, trusted);
                 if (liveness != Liveness.Gone) return (liveness, why);
             }
 
@@ -559,7 +612,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 var owner = ProcessIdentity.Capture(_view, self.Value);
                 var boot = _view.BootId();
                 var ns = _view.PidNamespace();
-                if (owner.Presence != ProcPresence.Present || boot.Presence != ProcPresence.Present || ns.Presence != ProcPresence.Present)
+                var visibility = _view.Visibility();
+                if (owner.Presence != ProcPresence.Present || boot.Presence != ProcPresence.Present || ns.Presence != ProcPresence.Present ||
+                    visibility.Presence != ProcPresence.Present)
                     return new SlotDecision(null, "process identity is not available, so a reservation cannot be made safely");
 
                 var current = SafeRead();
@@ -575,7 +630,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
                 var reservation = new SlotRecord
                 {
-                    State = "Launching", BootId = boot.Value, PidNamespace = ns.Value, Owner = owner.Value, ExecutablePath = executable.Path,
+                    State = "Launching", BootId = boot.Value, PidNamespace = ns.Value, Uid = visibility.Value.Uid, Owner = owner.Value, ExecutablePath = executable.Path,
                     ExecutableSha256 = executable.Sha256, Reservation = Guid.NewGuid().ToString("N"), SinceUtc = DateTime.UtcNow,
                 };
                 var created = SafeWrite(() => _store.TryCreate(Serialize(reservation)));

@@ -35,6 +35,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         LaunchFailed,
     }
 
+    /// <summary>How an output pipe ended. Only Eof proves no process still holds it.</summary>
+    public enum DrainOutcome { Eof, Cancelled, Failed }
+
     public sealed record FpcalcResult(FpcalcStatus Status, string Detail, int ExitCode = -1, uint[]? Fingerprint = null, double? ReportedDuration = null,
         string? Version = null, TimeSpan Elapsed = default);
 
@@ -82,6 +85,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// user space). Null in production. Returns whether the process exited within the given time.
         /// </summary>
         internal Func<Process, TimeSpan, bool>? ExitConfirmationForTests { get; set; }
+
+        /// <summary>Test seam ONLY: wraps fpcalc's output streams (to inject read failures). Null in production.</summary>
+        internal Func<Stream, Stream>? OutputStreamForTests { get; set; }
 
         public FpcalcResult Version(ValidatedExecutable executable)
         {
@@ -225,8 +231,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var discoveryFailures = new List<string>();
             using var cancelDrains = new CancellationTokenSource();
             var overflow = new ManualResetEventSlim(false);
-            Task<(byte[] Data, bool Overflow)>? stdout = null;
-            Task<(byte[] Data, bool Overflow)>? stderr = null;
+            Task<(byte[] Data, bool Overflow, DrainOutcome Outcome, string Why)>? stdout = null;
+            Task<(byte[] Data, bool Overflow, DrainOutcome Outcome, string Why)>? stderr = null;
             var pid = -1;
             try
             {
@@ -251,8 +257,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 try { process.StandardInput.Close(); }
                 catch (Exception error) when (error is IOException or ObjectDisposedException) { }
 
-                stdout = Drain(process.StandardOutput.BaseStream, _limits.MaxStdout);
-                stderr = Drain(process.StandardError.BaseStream, _limits.MaxStderr);
+                stdout = Drain(Wrap(process.StandardOutput.BaseStream), _limits.MaxStdout);
+                stderr = Drain(Wrap(process.StandardError.BaseStream), _limits.MaxStderr);
 
                 var timedOut = false;
                 while (true)
@@ -290,10 +296,19 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     return Done(FpcalcStatus.OutputHeldOpen, "fpcalc's output stayed open after it exited (an escaped descendant); fail closed");
                 }
 
+                // Containment requires GENUINE end-of-file on both pipes. A failed or cancelled read proves nothing about who
+                // may still hold the pipe, and never yields fingerprint evidence: the reservation is preserved.
+                var (outBytes, outOver, outEnd, outWhy) = stdout.Result;
+                var (errBytes, errOver, errEnd, errWhy) = stderr.Result;
+                if (outEnd != DrainOutcome.Eof || errEnd != DrainOutcome.Eof)
+                {
+                    var why = $"output pipes did not reach end-of-file (stdout {outEnd}{outWhy}, stderr {errEnd}{errWhy})";
+                    _slot.MarkUnresolved(reservation, why + ": containment unproven", Array.Empty<ProcessId>(), unknownDescendant: true);
+                    return Done(FpcalcStatus.Unresolved, why + "; containment unproven, the reservation is preserved");
+                }
+
                 var exitCode = process.ExitCode;
                 var released = _slot.Release(reservation);
-                var (outBytes, outOver) = stdout.Result;
-                var (errBytes, errOver) = stderr.Result;
                 var note = released ? string.Empty : " (the slot could not be released and stays reserved)";
                 var errText = Encoding.UTF8.GetString(errBytes);
                 if (outOver || errOver)
@@ -442,7 +457,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 }
             }
 
-            async Task<(byte[] Data, bool Overflow)> Drain(Stream stream, int cap)
+            Stream Wrap(Stream stream) => OutputStreamForTests != null ? OutputStreamForTests(stream) : stream;
+
+            async Task<(byte[] Data, bool Overflow, DrainOutcome Outcome, string Why)> Drain(Stream stream, int cap)
             {
                 Interlocked.Increment(ref activeDrains);
                 var kept = new MemoryStream();
@@ -453,7 +470,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     while (true)
                     {
                         var read = await stream.ReadAsync(buffer.AsMemory(), cancelDrains.Token).ConfigureAwait(false);
-                        if (read == 0) break;
+                        if (read == 0) return (kept.ToArray(), over, DrainOutcome.Eof, string.Empty);
                         if (kept.Length + read > cap)
                         {
                             over = true;
@@ -464,16 +481,18 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         kept.Write(buffer, 0, read);
                     }
                 }
-                catch (Exception error) when (error is IOException or ObjectDisposedException or OperationCanceledException)
+                catch (OperationCanceledException)
                 {
-                    // Cancelled during cleanup, or our end was closed.
+                    return (kept.ToArray(), over, DrainOutcome.Cancelled, string.Empty);
+                }
+                catch (Exception error) when (error is IOException or ObjectDisposedException)
+                {
+                    return (kept.ToArray(), over, DrainOutcome.Failed, ": " + error.GetType().Name);
                 }
                 finally
                 {
                     Interlocked.Decrement(ref activeDrains);
                 }
-
-                return (kept.ToArray(), over);
             }
         }
     }

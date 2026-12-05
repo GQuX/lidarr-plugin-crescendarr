@@ -31,7 +31,7 @@ namespace NzbDrone.Core.Test.MediaFiles
         public void TearDown() => Directory.Delete(_root, recursive: true);
 
         [Test]
-        public void the_lidarr_test_host_has_no_pinned_fpcalc_so_production_validation_refuses()
+        public void production_validation_accepts_only_an_official_pinned_fpcalc_in_lidarrs_test_host()
         {
             var located = new FpcalcLocator(Path.Combine(_root, "install"), FpcalcPins.Official).Locate();
             Assert.That(located.Executable, Is.Null);
@@ -55,7 +55,7 @@ namespace NzbDrone.Core.Test.MediaFiles
 
             var record = new SlotRecord
             {
-                State = "Unresolved", BootId = view.BootId().Value, PidNamespace = view.PidNamespace().Value,
+                State = "Unresolved", BootId = view.BootId().Value, PidNamespace = view.PidNamespace().Value, Uid = view.Visibility().Value.Uid,
                 Owner = new ProcessId { Pid = self.Value, StartTicks = stat.Value.StartTicks },
                 Fpcalc = new ProcessId { Pid = self.Value, StartTicks = stat.Value.StartTicks },
                 ExecutablePath = "/opt/lidarr/fpcalc", ExecutableSha256 = new string('a', 64), Reservation = "native",

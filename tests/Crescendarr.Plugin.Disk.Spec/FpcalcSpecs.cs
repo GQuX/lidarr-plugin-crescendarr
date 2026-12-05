@@ -27,6 +27,9 @@ internal static class FpcalcSpecs
         ("M31b-2a descendants: a descendant-inspection failure fails closed", DescendantInspectionFailure),
         ("M31b-2a bounds: one shared cleanup deadline for many unresolved descendants; no drain tasks accumulate", SharedDeadline),
         ("M31b-2a runner: only generated files directly inside the staging folder are accepted", StagedInputs),
+        ("M31b-2a lifecycle: a crash after descendant discovery, or a failed unresolved write, never lets a later instance clear the run", InterruptedLifecycle),
+        ("M31b-2a drains: only genuine EOF on both pipes is containment; a failed read never yields evidence and keeps the reservation", DrainOutcomes),
+        ("M31b-2a procfs: this host's visibility is readable and recorded with the reservation", ProcfsVisibility),
         ("M31b-2a runner: a process that exits (and is reaped) before it can be identified is judged by its pipes, not blocked forever", FastExit),
         ("M31b-2a slot: an fpcalc that does not exit after SIGKILL blocks every later launch until proven gone", UnresolvedBlocks),
         ("M31b-2a slot: restart recovery against real live owner and fpcalc processes", RestartRecovery),
@@ -133,6 +136,8 @@ internal static class FpcalcSpecs
         public ProcRead<ProcStat> Stat(int pid) => Processes.TryGetValue(pid, out var p) ? p : ProcRead<ProcStat>.Absent("no such pid");
         public ProcRead<string> Exe(int pid) => ProcRead<string>.Present("/somewhere/else/after/exec");
         public ProcRead<IReadOnlyList<int>> Children(int pid) => ProcRead<IReadOnlyList<int>>.Present(Array.Empty<int>());
+        public ProcRead<ProcVisibility> VisibilityAnswer { get; set; } = ProcRead<ProcVisibility>.Present(new ProcVisibility(false, 1000, "rw"));
+        public ProcRead<ProcVisibility> Visibility() => VisibilityAnswer;
         public void Alive(int pid, long ticks) => Processes[pid] = ProcRead<ProcStat>.Present(new ProcStat('S', ticks));
     }
 
@@ -150,6 +155,7 @@ internal static class FpcalcSpecs
         public ProcRead<ProcStat> Stat(int pid)
         {
             if (StatFails != null && StatFails(pid)) return ProcRead<ProcStat>.Unverifiable("simulated permission failure");
+            if (Hidden.Contains(pid)) return ProcRead<ProcStat>.Absent("simulated: process gone");
             var real = LinuxProcView.Instance.Stat(pid);
             lock (_remembered)
             {
@@ -161,6 +167,8 @@ internal static class FpcalcSpecs
         }
 
         public ProcRead<string> Exe(int pid) => LinuxProcView.Instance.Exe(pid);
+        public ProcRead<ProcVisibility> Visibility() => LinuxProcView.Instance.Visibility();
+        public HashSet<int> Hidden { get; } = new();
 
         public ProcRead<IReadOnlyList<int>> Children(int pid) =>
             ChildrenFail.Contains(pid) ? ProcRead<IReadOnlyList<int>>.Unverifiable("simulated unreadable children") : LinuxProcView.Instance.Children(pid);
@@ -171,10 +179,20 @@ internal static class FpcalcSpecs
     {
         private readonly InMemorySlotStore _inner = new();
         public bool FailReplace { get; set; }
+        public int ReplacesBeforeFailing { get; set; } = int.MaxValue;
         public bool FailDelete { get; set; }
+        public List<string> Snapshots { get; } = new();
         public StoreRead Read() => _inner.Read();
         public StoreWrite TryCreate(string text) => _inner.TryCreate(text);
-        public StoreWrite TryReplace(string version, string text) => FailReplace ? new StoreWrite(StoreOutcome.Failed, null) : _inner.TryReplace(version, text);
+
+        public StoreWrite TryReplace(string version, string text)
+        {
+            if (FailReplace || ReplacesBeforeFailing-- <= 0) return new StoreWrite(StoreOutcome.Failed, null);
+            var written = _inner.TryReplace(version, text);
+            if (written.Outcome == StoreOutcome.Ok) Snapshots.Add(text);
+            return written;
+        }
+
         public StoreOutcome TryDelete(string version) => FailDelete ? StoreOutcome.Failed : _inner.TryDelete(version);
     }
 
@@ -182,7 +200,7 @@ internal static class FpcalcSpecs
     {
         var r = new SlotRecord
         {
-            State = "Unresolved", BootId = Boot, PidNamespace = Ns, Owner = new ProcessId { Pid = 100, StartTicks = 50 }, Fpcalc = new ProcessId { Pid = 4242, StartTicks = 1000 },
+            State = "Unresolved", BootId = Boot, PidNamespace = Ns, Uid = 1000, Owner = new ProcessId { Pid = 100, StartTicks = 50 }, Fpcalc = new ProcessId { Pid = 4242, StartTicks = 1000 },
             ExecutablePath = "/opt/lidarr/fpcalc", ExecutableSha256 = Sha, Reservation = "abc", SinceUtc = DateTime.UtcNow,
         };
         change?.Invoke(r);
@@ -305,8 +323,8 @@ internal static class FpcalcSpecs
 
         foreach (var (change, why) in new (Action<SlotRecord>, string)[]
                  {
-                     (r => r.Schema = 1, "old schema"), (r => r.State = "Done", "unsupported state"), (r => r.BootId = "", "missing boot"),
-                     (r => r.PidNamespace = "unknown", "unknown namespace"), (r => r.Owner = null, "missing owner"), (r => r.Owner!.StartTicks = 0, "incomplete owner"),
+                     (r => r.Schema = 2, "old schema"), (r => r.State = "Done", "unsupported state"), (r => r.BootId = "", "missing boot"),
+                     (r => r.PidNamespace = "unknown", "unknown namespace"), (r => r.Uid = -1, "missing UID"), (r => r.Owner = null, "missing owner"), (r => r.Owner!.StartTicks = 0, "incomplete owner"),
                      (r => r.ExecutableSha256 = "x", "bad executable hash"), (r => r.Reservation = "", "missing reservation"),
                      (r => { r.State = "Running"; r.Fpcalc = null; }, "Running without fpcalc"), (r => r.Fpcalc!.StartTicks = 0, "incomplete fpcalc"),
                      (r => r.Descendants.Add(new ProcessId { Pid = 7 }), "incomplete descendant"),
@@ -321,13 +339,27 @@ internal static class FpcalcSpecs
         Check(Of(Record(r => { r.State = "Launching"; r.Fpcalc = null; })) == Liveness.Alive, "launching, owner alive: in progress");
         view.Processes.Remove(100);
         Check(Of(Record(r => { r.State = "Launching"; r.Fpcalc = null; })) == Liveness.Unverifiable, "launching, owner gone, fpcalc never identified: fail closed (manual recovery)");
-        Check(Of(Record(r => { r.State = "Running"; })) == Liveness.Gone, "running, owner and fpcalc gone: gone");
+        Check(Of(Record(r => { r.State = "Running"; })) == Liveness.Unverifiable, "running, owner and fpcalc gone: an INTERRUPTED lifecycle, never cleared automatically");
         view.Alive(100, 50);
         Check(Of(Record(r => { r.State = "Running"; })) == Liveness.Alive, "running, owner still alive: it may still be finishing; not cleared");
         Check(Of(Record(r => r.UnknownDescendant = true)) == Liveness.Unverifiable, "an unidentified descendant: fail closed");
         Check(Of(Record(r => { r.UnknownDescendant = true; r.BootId = "00000000-0000-4000-8000-000000000000"; })) == Liveness.Gone, "... until a verified reboot");
         view.Alive(4300, 5);
         Check(Of(Record(r => r.Descendants.Add(new ProcessId { Pid = 4300, StartTicks = 5 }))) == Liveness.Alive, "a recorded descendant still alive keeps the slot");
+
+        // Procfs visibility: absence is genuine only where /proc can show the recorded processes.
+        view.Processes.Clear();
+        Check(Of(Record()) == Liveness.Gone, "finalized record, unrestricted /proc, everything absent: gone");
+        view.VisibilityAnswer = ProcRead<ProcVisibility>.Present(new ProcVisibility(true, 1000, "rw,hidepid=invisible"));
+        Check(Of(Record()) == Liveness.Gone, "hidepid, but the recorded processes ran as OUR user (always visible to us): gone");
+        view.VisibilityAnswer = ProcRead<ProcVisibility>.Present(new ProcVisibility(true, 1001, "rw,hidepid=2"));
+        Check(Of(Record()) == Liveness.Unverifiable, "hidepid and a different user (e.g. PUID changed): absence cannot be established");
+        view.VisibilityAnswer = ProcRead<ProcVisibility>.Unverifiable("no proc mount");
+        Check(Of(Record()) == Liveness.Unverifiable, "unknown procfs visibility: fail closed");
+        view.VisibilityAnswer = ProcRead<ProcVisibility>.Present(new ProcVisibility(true, 1001, "rw,hidepid=2"));
+        view.Processes[4242] = ProcRead<ProcStat>.Present(new ProcStat('S', 999));
+        Check(Of(Record()) == Liveness.Gone, "verified PID reuse stays valid evidence under hidepid (the PID is visibly someone else)");
+        view.VisibilityAnswer = ProcRead<ProcVisibility>.Present(new ProcVisibility(false, 1000, "rw"));
     }
 
     private static void ConcurrentReservations()
@@ -701,6 +733,108 @@ internal static class FpcalcSpecs
         Check(runner.Launches == 50 && FpcalcRunner.ActiveDrains == 0, "fifty launches, nothing left behind");
     }
 
+    private static void InterruptedLifecycle()
+    {
+        if (!Linux("interrupted lifecycle")) return;
+        using var box = new Sandbox();
+        box.Fake("( exec >/dev/null 2>&1 </dev/null; exec /bin/sleep 300 ) &\necho $! > \"$PWD/child.pid\"\n/bin/sleep 0.4\n" + GoodJson);
+        var view = new StuckView();
+        var flaky = new FlakyStore { ReplacesBeforeFailing = 1 };   // publication succeeds; the final unresolved write fails
+        var runner = box.Runner(box.Slot(view, flaky), view: view);
+        var childPath = Path.Combine(box.Staging, "child.pid");
+        var marker = Task.Run(() => view.Stuck.Add(ReadPidEventually(childPath)));
+        var result = runner.Fingerprint(box.Validated(), box.Staged(), 120);
+        marker.Wait();
+        var child = ReadPid(childPath);
+        try
+        {
+            Check(result.Status == FpcalcStatus.Unresolved, $"a surviving descendant: unresolved ({result.Status}: {result.Detail})");
+            var persisted = FingerprintSlot.Deserialize(flaky.Read().Text!)!;
+            Check(persisted.State == "Running" && persisted.Descendants.Count == 0, "the failed write left a Running record WITHOUT the descendant");
+            var self = LinuxProcView.Instance.SelfPid().Value;
+            view.Hidden.Add(self);   // the owning Lidarr terminates (simulated): fpcalc is gone too
+            var (liveness, why) = ProcessIdentity.Assess(persisted, view);
+            Check(liveness == Liveness.Unverifiable && why.Contains("interrupted run", StringComparison.Ordinal), "owner and fpcalc gone, descendant unrecorded: never cleared: " + why);
+
+            // A crash right after publication persists exactly the publication snapshot.
+            var crashed = FingerprintSlot.Deserialize(flaky.Snapshots.Single())!;
+            Check(crashed.State == "Running" && crashed.Fpcalc != null && ProcessIdentity.Assess(crashed, view).Liveness == Liveness.Unverifiable,
+                "the state a crash after descendant discovery leaves behind is never cleared automatically");
+        }
+        finally
+        {
+            view.Stuck.Clear();
+            KillQuietly(child);
+        }
+    }
+
+    /// <summary>Wraps a pipe stream and fails the second read (an I/O error mid-stream).</summary>
+    private sealed class FailingStream : Stream
+    {
+        private readonly Stream _inner;
+        private readonly Exception _error;
+        private int _reads;
+
+        public FailingStream(Stream inner, Exception error)
+        {
+            _inner = inner;
+            _error = error;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw _error;
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (++_reads > 1) throw _error;
+            return await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static void DrainOutcomes()
+    {
+        if (!Linux("drain outcomes")) return;
+        using var box = new Sandbox();
+        foreach (var error in new Exception[] { new IOException("simulated pipe error"), new ObjectDisposedException("pipe") })
+        {
+            box.Fake(GoodJson + "\n/bin/sleep 0.2");
+            var store = new InMemorySlotStore();
+            var runner = box.Runner(box.Slot(store: store));
+            runner.OutputStreamForTests = s => new FailingStream(s, error);
+            var result = runner.Fingerprint(box.Validated(), box.Staged(), 120);
+            Check(result.Status == FpcalcStatus.Unresolved && result.Fingerprint == null && result.Detail.Contains("did not reach end-of-file", StringComparison.Ordinal),
+                $"{error.GetType().Name} while draining: no evidence, unresolved ({result.Status}: {result.Detail})");
+            var record = FingerprintSlot.Deserialize(store.Read().Text!)!;
+            Check(record.State == "Unresolved" && record.UnknownDescendant, "containment unproven: the reservation is preserved, fail closed");
+            Check(runner.Fingerprint(box.Validated(), box.Staged(), 120).Status == FpcalcStatus.SlotBusy, "and no later launch");
+        }
+
+        box.Fake(GoodJson);
+        var clean = box.Runner().Fingerprint(box.Validated(), box.Staged(), 120);
+        Check(clean.Status == FpcalcStatus.Completed && box.SlotText == null, "genuine EOF on both pipes completes and frees the slot");
+        Check(FpcalcRunner.ActiveDrains == 0, "no drain task left behind");
+    }
+
+    private static void ProcfsVisibility()
+    {
+        if (!Linux("procfs visibility")) return;
+        var visibility = LinuxProcView.Instance.Visibility();
+        Check(visibility.Presence == ProcPresence.Present && visibility.Value.Uid >= 0, "procfs mount options and own UID are readable: " + visibility.Why);
+        Console.WriteLine($"  (this host: /proc options '{visibility.Value.Options}', restricted={visibility.Value.Restricted}, uid={visibility.Value.Uid})");
+        using var box = new Sandbox();
+        box.Fake(GoodJson);
+        var reservation = box.Slot().TryBegin(box.Validated());
+        Check(reservation.MayLaunch && FingerprintSlot.Deserialize(box.SlotText!)!.Uid == visibility.Value.Uid, "the reservation records the owner's UID");
+    }
+
     private static void StagedInputs()
     {
         if (!Linux("staged inputs")) return;
@@ -770,19 +904,26 @@ internal static class FpcalcSpecs
         ProcessId Id(Process p) => new() { Pid = p.Id, StartTicks = view.Stat(p.Id).Value.StartTicks };
         var record = new SlotRecord
         {
-            State = "Running", BootId = view.BootId().Value, PidNamespace = view.PidNamespace().Value, Owner = Id(oldLidarr), Fpcalc = Id(oldFpcalc),
-            ExecutablePath = box.Fpcalc, ExecutableSha256 = Sha, Reservation = "old", SinceUtc = DateTime.UtcNow,
+            State = "Unresolved", BootId = view.BootId().Value, PidNamespace = view.PidNamespace().Value, Uid = view.Visibility().Value.Uid, Owner = Id(oldLidarr),
+            Fpcalc = Id(oldFpcalc), ExecutablePath = box.Fpcalc, ExecutableSha256 = Sha, Reservation = "old", SinceUtc = DateTime.UtcNow,
         };
         box.Store.TryCreate(FingerprintSlot.Serialize(record));
         var afterRestart = box.Runner();
-        Check(afterRestart.Version(box.Validated()).Status == FpcalcStatus.SlotBusy && afterRestart.Launches == 0, "an old Lidarr instance still alive (e.g. stuck in CIFS) blocks the new one");
+        Check(afterRestart.Version(box.Validated()).Status == FpcalcStatus.SlotBusy && afterRestart.Launches == 0, "a finalized record whose fpcalc is still alive blocks after a restart");
         oldLidarr.Kill();
         oldLidarr.WaitForExit();
         Check(box.Runner().Version(box.Validated()).Status == FpcalcStatus.SlotBusy, "the old Lidarr gone is not enough: its fpcalc is still alive");
         oldFpcalc.Kill();
         oldFpcalc.WaitForExit();
         var resumed = box.Runner().Version(box.Validated());
-        Check(resumed.Status == FpcalcStatus.Completed && box.SlotText == null, $"once both are confirmed gone, the record clears ({resumed.Status}: {resumed.Detail})");
+        Check(resumed.Status == FpcalcStatus.Completed && box.SlotText == null, $"a FINALIZED record clears once everything is confirmed gone ({resumed.Status}: {resumed.Detail})");
+
+        // The same identities in a Running (never finalized) record: an interrupted lifecycle, never cleared automatically.
+        record.State = "Running";
+        box.Store.TryCreate(FingerprintSlot.Serialize(record));
+        var interrupted = box.Runner().Version(box.Validated());
+        Check(interrupted.Status == FpcalcStatus.SlotBusy && interrupted.Detail.Contains("interrupted run", StringComparison.Ordinal),
+            $"an interrupted Running record stays even with owner and fpcalc gone ({interrupted.Status}: {interrupted.Detail})");
     }
 
     private static void RealFpcalc()

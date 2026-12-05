@@ -127,6 +127,8 @@
 - Descendants are polled every 50 ms from `/proc/<pid>/task/*/children`, recursively through every known descendant on every pass, so late grandchildren are found. There is one final pass after fpcalc exits.
 - Limits: at most 64 tracked descendants and a depth of 16.
 
+**Output pipes:** each drain ends as `Eof`, `Failed` or `Cancelled`. Containment needs **genuine EOF on both pipes**. A failed or cancelled read never produces fingerprint evidence and preserves the reservation, marked as an unknown descendant.
+
 **When something can't be confirmed, fail closed:**
 
 | Situation | Result |
@@ -136,7 +138,7 @@
 | Children unreadable, or the limits exceeded | `Unresolved`, recorded as an unknown descendant |
 | Output pipes still open after everything identified has ended | `OutputHeldOpen`, recorded as an unknown descendant |
 
-**A process that exits before it can be identified:** `-version` can exit, and be reaped by .NET, before its identity is read. A **confirmed** absence proves it has exited. Whether it left anything behind is then judged from its output pipes, exactly like an escaped descendant. An **unreadable** identity is never treated this way: it fails closed.
+**A process that exits before it can be identified (approved rule):** `-version` can exit, and be reaped by .NET, before its identity is read. A **confirmed** absence proves it has exited. It then counts as contained only if **both** output pipes reach genuine EOF; otherwise it fails closed. An **unreadable** identity is never treated this way: it fails closed.
 
 **Errors:**
 - **Before process creation**, any failure releases the reservation, because nothing can survive.
@@ -151,9 +153,9 @@
 - **Reference store:** `InMemorySlotStore` gives exclusion inside one process only.
 - **Blocking prerequisite for M31b-2b:** a local AppData file store with the same guarantees **across processes**. It needs a new, reviewed, barrier-protected write site. Until it exists, operational fingerprinting must not be enabled.
 
-**Record (schema 2):**
+**Record (schema 3):**
 - `State`: one of `Launching`, `Running` or `Unresolved`;
-- `BootId`, `PidNamespace`;
+- `BootId`, `PidNamespace`, and the owner's real **`Uid`** (fpcalc and its descendants run as the same user);
 - **`Owner`**: the reserving Lidarr process (PID and start time), written **before** a process can be created;
 - `Fpcalc` (PID and start time) once published;
 - `Descendants`, `UnknownDescendant`;
@@ -164,9 +166,23 @@
 
 **`/proc` answers are three-valued:** each is present, **confirmed absent**, or unverifiable. Unverifiable covers permission, I/O, malformed data and a missing `/proc`. An executable path proves nothing, because exec, rename and deletion all change it, so it is never used to declare termination.
 
+**Finalized and interrupted lifecycles:** a run is **positively finalized** in exactly two ways:
+- a successful run **deletes** its record (compare-and-swap);
+- an unsuccessful one writes **one** `Unresolved` record atomically, holding every identity it knows, including surviving descendants.
+
+A `Launching` or `Running` record whose owner is gone is an **interrupted lifecycle**: a crash, or a failed final write. Descendants discovered in memory may never have been recorded, so such a record **never clears automatically**, even if the owner and fpcalc are confirmed gone. This is deliberately conservative recovery rather than a continuously updated descendant journal.
+
 **Automatic clearing happens only on:**
 1. a **verified different boot**; or
-2. the **same boot and PID namespace**, where fpcalc and every recorded descendant are **confirmed absent or verified reused** (same PID, different start time), and, for `Launching` or `Running` records, the owner is gone as well (it may still be updating the record).
+2. a **finalized `Unresolved` record** on the same boot and PID namespace, whose fpcalc and every recorded descendant are **confirmed absent or verified reused** (same PID, different start time).
+
+**Procfs visibility (supported assumptions):**
+- *Confirmed absent* is trusted only when `/proc` can show the recorded processes:
+  - `/proc` is mounted **without `hidepid`** (the LSIO and Docker default, and tarball installs on a default host); or
+  - `hidepid` is set (for example systemd `ProtectProc=invisible`), but the recorded processes ran as **the current user**, whose processes are always visible to it. This holds for LSIO with a constant `PUID` and for a systemd service user.
+- **Otherwise absence cannot be established, so the record stays and fails closed:** a different UID under `hidepid` (for example a changed `PUID`), an unknown mount, or an unreadable UID.
+- Verified PID reuse (the PID visibly belongs to another process) remains valid evidence.
+- **Tested** under a real `hidepid=2` mount, as a non-root user, in a disposable container.
 
 **Everything else blocks:**
 - an unverifiable answer;
@@ -178,7 +194,13 @@
 - `TryCreate` makes exactly one reservation win (tested with 16 concurrent instances over 20 rounds).
 - A second Lidarr instance never clears the first's reservation while that owner lives, nor after it disappears without publishing fpcalc.
 
-**Manual recovery** applies to a record that cannot be cleared automatically. It must be done by an operator who has **confirmed that every recorded process has terminated**: the owner, fpcalc and each descendant, by PID and start time, or that the host has rebooted. **Stopping the current Lidarr is not enough**, because an earlier owner can survive beside it.
+**Manual recovery (approved two-phase procedure, implemented in M31b-2b.1):**
+1. **Read-only inspection.** The report lists every recorded identity (owner, fpcalc, descendants: PID, start time, UID, boot, namespace), the record's state and reason, and its **reservation token and store version**.
+2. **Explicit offline recovery.** With Lidarr stopped, the operator confirms that **every earlier owner and recorded process has terminated**, or that the host has rebooted. The clear is bound to the **exact reservation token and version**, so a record that changed in the meantime is not touched.
+
+There is no "force clear" button, no automatic termination of unrelated processes, and no automatic deletion of retained staged files. A **verified reboot remains the preferred recovery** for unidentifiable processes.
+
+The rules below also apply to manual recovery. It must be done by an operator who has **confirmed that every recorded process has terminated**: the owner, fpcalc and each descendant, by PID and start time, or that the host has rebooted. **Stopping the current Lidarr is not enough**, because an earlier owner can survive beside it.
 - The report lists every recorded identity for that purpose.
 - The command or procedure that clears the record, with that confirmation, belongs to M31b-2b. Crescendarr never clears such a record by itself.
 
@@ -497,3 +519,16 @@ The M31b-2b integration must call the runner on a dedicated worker with a caller
 - **Hash to exec:** between the last hash check and `exec` (microseconds), within a folder the trust model above covers.
 - **Crash before reservation:** a crash between `TryCreate` and process creation leaves a `Launching` record that needs manual recovery. This is deliberate, because we fail closed.
 - **D-state:** a real kernel stall is simulated in ordinary CI. A real stall test belongs only in an isolated, disposable environment (§7.1).
+
+**Review decisions (2026-12-05) for what follows M31b-2a:**
+- **M31b-2b is split** into two separately reviewed increments:
+  - **M31b-2b.1**: the persistent reservation store, cross-process exclusion and recovery;
+  - **M31b-2b.2**: bounded audio staging and SMB safety.
+- **Persistent store (M31b-2b.1), approved in principle together with one narrowly scoped barrier-protected write site:**
+  - **Required properties:** atomic creation, compare-and-swap, durable versioning, crash-safe updates and conservative failure behaviour.
+  - **Locking to investigate:** OS-backed file locking on a lock file with a stable inode, plus in-process synchronization. A lock file merely existing is not sufficient.
+  - **No fallback:** the in-memory store must never be available as a production fallback.
+- **Descendant containment** is accepted with the documented polling limits under the pinned, non-forking executable. There will be no P/Invoke, no new executable sites and no general sandbox.
+- **File metadata:** the owner and link-count limits are accepted for this inactive foundation, keeping the installation trust assumptions and pinned hashes.
+- **Genuine D-state testing** is mandatory before operational approval, and only in a fresh disposable environment.
+- **Open M31b-2b requirement:** investigate whether the pinned fpcalc (with FFmpeg 4.4 inside) can follow external references or attempt network access for malformed or misleadingly named local inputs (for example playlists or reference containers). A local input path alone is not proof of local-only decoder I/O.
