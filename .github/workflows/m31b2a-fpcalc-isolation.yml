@@ -71,6 +71,7 @@ jobs:
           dotnet build tools/fingerprint-recovery/Crescendarr.FingerprintRecovery.csproj -c Release --nologo -v q
           dotnet run --project tests/Crescendarr.Plugin.Disk.Spec/Crescendarr.Plugin.Disk.Spec.csproj --configuration Release | tee "${RUNNER_TEMP}/specs.txt"
           if grep -q 'Linux CI only\|real fpcalc case runs in' "${RUNNER_TEMP}/specs.txt"; then echo "a Linux or real-fpcalc case was skipped" >&2; exit 1; fi
+          grep -q ZOMBIE_LEADER_REAL_OK "${RUNNER_TEMP}/specs.txt" || { echo "the real zombie-leader case did not run" >&2; exit 1; }
           grep -E '^(PASS|FAIL) M31b-2|DISK SPECS' "${RUNNER_TEMP}/specs.txt" >> "$GITHUB_STEP_SUMMARY"
       - name: Storage specs in a clean disposable container (no session helpers), non-root, with the real fpcalc
         shell: bash

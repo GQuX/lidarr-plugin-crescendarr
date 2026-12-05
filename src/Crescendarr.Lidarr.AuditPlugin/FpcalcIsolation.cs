@@ -158,7 +158,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public static ProcRead<T> Unverifiable(string why) => new(ProcPresence.Unverifiable, default!, why);
     }
 
-    public sealed record ProcStat(char State, long StartTicks);
+    /// <param name="State">The task state letter.</param>
+    /// <param name="StartTicks">Start time in clock ticks since boot.</param>
+    /// <param name="Threads">num_threads: a zombie LEADER with other live threads is a running process.</param>
+    public sealed record ProcStat(char State, long StartTicks, int Threads = 1);
 
     /// <summary>
     /// What /proc can show this process. Restricted: /proc is mounted with hidepid (1/2/noaccess/invisible/ptraceable),
@@ -279,8 +282,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var fields = text[(close + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (fields.Length < 20 || fields[0].Length != 1 || !"RSDZTtWXxKPI".Contains(fields[0][0], StringComparison.Ordinal))
                 return ProcRead<ProcStat>.Unverifiable("malformed stat (fields)");
+            if (!int.TryParse(fields[17], NumberStyles.None, CultureInfo.InvariantCulture, out var threads) || threads < 1)
+                return ProcRead<ProcStat>.Unverifiable("malformed stat (thread count)");
             return long.TryParse(fields[19], NumberStyles.None, CultureInfo.InvariantCulture, out var ticks) && ticks > 0
-                ? ProcRead<ProcStat>.Present(new ProcStat(fields[0][0], ticks))
+                ? ProcRead<ProcStat>.Present(new ProcStat(fields[0][0], ticks, threads))
                 : ProcRead<ProcStat>.Unverifiable("malformed stat (start time)");
         }
 
@@ -465,7 +470,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 // A zombie (Z) or dead (X) task has EXITED: the kernel closed its files before it became one, and its PID
                 // cannot be reused until it is reaped, so its identity is stable. (Containers without a reaping init leave
                 // killed orphans as zombies indefinitely; they are terminated, not alive.)
-                _ when stat.Value.State is 'Z' or 'X' => (Liveness.Gone, $"{id} has exited (zombie, not yet reaped)"),
+                // ...but ONLY when no other thread remains: a thread-group leader that called pthread_exit shows Z while
+                // the process keeps running (and holding files) in its other threads.
+                _ when stat.Value.State is 'Z' or 'X' && stat.Value.Threads == 1 => (Liveness.Gone, $"{id} has exited (zombie, not yet reaped)"),
                 // Same PID and start time: the same process, whatever its executable path now says (exec, rename, deletion).
                 _ => (Liveness.Alive, $"{id} is still running (state {stat.Value.State})"),
             };
