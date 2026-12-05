@@ -114,6 +114,35 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return best;
         }
 
+        /// <summary>
+        /// M31b-2b.1: <see cref="MountIdentity"/> plus the kernel's mount ID and device number ("fstype|source|mountpoint|
+        /// mountid|major:minor"), from /proc/self/mountinfo only (never touches the path, so it cannot stall). The mount ID
+        /// changes whenever the mount is replaced (unmounted and mounted again, even from the same source), so an open store
+        /// can tell "the same mount" from "a mount at the same place". Null when unknown.
+        /// </summary>
+        public static string MountInstance(string path)
+        {
+            if (!File.Exists("/proc/self/mountinfo")) return null;
+            var full = Path.GetFullPath(path).TrimEnd('/');
+            string best = null;
+            var bestLength = -1;
+            foreach (var line in File.ReadLines("/proc/self/mountinfo"))
+            {
+                var fields = line.Split(' ');
+                var separator = Array.IndexOf(fields, "-");
+                if (fields.Length < 5 || separator < 0 || separator + 2 >= fields.Length) continue;
+                var mountpoint = Unescape(fields[4]);
+                var prefix = mountpoint == "/" ? "/" : mountpoint.TrimEnd('/') + "/";
+                if (!(full == mountpoint.TrimEnd('/') || full.StartsWith(prefix, StringComparison.Ordinal) || mountpoint == "/")) continue;
+                // ">=": of stacked mounts on one mountpoint the LAST listed is the visible (topmost) one.
+                if (mountpoint.Length < bestLength) continue;
+                bestLength = mountpoint.Length;
+                best = fields[separator + 1] + "|" + Unescape(fields[separator + 2]) + "|" + mountpoint + "|" + fields[0] + "|" + fields[2];
+            }
+
+            return best;
+        }
+
         /// <summary>M23: seconds to wait so a CIFS client's deferred close and attribute cache have settled (0 for other filesystems).</summary>
         public static int CacheSettleSeconds(string path)
         {

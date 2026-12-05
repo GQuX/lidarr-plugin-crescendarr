@@ -34,7 +34,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly BoundedProbe _worker;
         private readonly FingerprintSlot _slot;
         private readonly string _folder;
-        private readonly Func<string, long, int, byte[]> _readChunk;
+        private readonly Func<StagingCandidate, long, int, byte[]?> _readChunk;
         private readonly Func<string, LibraryStat?> _stat;
         private readonly Func<string, string?> _mountIdentity;
 
@@ -51,7 +51,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             _worker = worker;
             _slot = slot;
             _folder = Path.Combine(Path.GetFullPath(fingerprintFolder).TrimEnd('/'), FolderName);
-            _readChunk = readChunkForTests ?? ReadLibraryChunk;
+            _readChunk = readChunkForTests != null ? (c, offset, length) => readChunkForTests(c.LibraryPath, offset, length) : ReadLibraryChunk;
             _stat = statForTests ?? StatLibrary;
         }
 
@@ -125,12 +125,20 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     }
 
                     var offset = written;
-                    var chunk = Worker(() => _readChunk(candidate.LibraryPath, offset, length), perChunk, remaining);
+                    var chunk = Worker(() => _readChunk(candidate, offset, length) ?? SourceChanged, perChunk, remaining);
                     if (chunk.Status != WorkStatus.Completed)
                     {
-                        if (chunk.Status is WorkStatus.TimedOut or WorkStatus.WorkerStuck) budget.Abandon(length);
+                        // Unknown bytes count in full: a timed-out read, and a read that returned some bytes and then threw.
+                        if (chunk.Status != WorkStatus.WorkerBusy) budget.Abandon(length);
                         var unavailable = Unavailable(chunk.Status, "read during staging");
                         failure = (unavailable.Status, unavailable.Detail);
+                        break;
+                    }
+
+                    if (ReferenceEquals(chunk.Value, SourceChanged))
+                    {
+                        budget.Abandon(length);
+                        failure = (StagingStatus.Changed, "the opened library file no longer matches Lidarr's record (size or modification time)");
                         break;
                     }
 
@@ -184,7 +192,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             var entry = run.Record.Attempts.FirstOrDefault(a => a.Id == attemptId);
             if (entry == null) return false;
-            if (!DeleteIfUnheld(_folder, entry.FileName, view)) return false;
+            if (!DeleteIfUnheld(_folder, entry.FileName, view, _mountIdentity)) return false;
             return _slot.RemoveAttempt(run, attemptId);
         }
 
@@ -196,10 +204,24 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public static IReadOnlyList<StagingAttempt> ReleaseRetained(SlotRecord record, string fingerprintFolder, IProcView view)
         {
             var folder = Path.Combine(Path.GetFullPath(fingerprintFolder).TrimEnd('/'), FolderName);
-            // Not on the fingerprint folder's own local filesystem: touch nothing (a stall, or a mount hiding the recorded
-            // files, which would then look "already gone" and lose their ledger entries). Everything stays recorded.
-            if (MountProblem(folder, Disk.MountIdentity) != null) return record.Attempts.ToList();
-            return record.Attempts.Where(a => !a.Valid || !DeleteIfUnheld(folder, a.FileName, view)).ToList();
+            // Ownership must be VERIFIABLE from here before any file is deleted: a different boot (every process that could
+            // hold it is gone), or the same boot AND PID namespace on a procfs without hidepid (the open-file scan can see
+            // every process that could hold it). A record cleared by offline recovery across namespaces keeps its files.
+            if (OwnershipProblem(record, view) != null) return record.Attempts.ToList();
+            return record.Attempts.Where(a => !a.Valid || !DeleteIfUnheld(folder, a.FileName, view, Disk.MountIdentity)).ToList();
+        }
+
+        /// <summary>Why the processes that could hold <paramref name="record"/>'s staged files cannot all be seen from here (null: they can).</summary>
+        internal static string? OwnershipProblem(SlotRecord record, IProcView view)
+        {
+            var boot = view.BootId();
+            if (boot.Presence != ProcPresence.Present) return "the current boot cannot be identified";
+            if (!string.Equals(boot.Value, record.BootId, StringComparison.Ordinal)) return null;
+            var ns = view.PidNamespace();
+            if (ns.Presence != ProcPresence.Present || !string.Equals(ns.Value, record.PidNamespace, StringComparison.Ordinal))
+                return "the staged files were recorded in another PID namespace of this boot";
+            var visibility = view.Visibility();
+            return visibility.Presence == ProcPresence.Present && !visibility.Value.Restricted ? null : "procfs visibility is restricted or unknown";
         }
 
         /// <summary>
@@ -216,8 +238,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return null;
         }
 
-        private static bool DeleteIfUnheld(string folder, string fileName, IProcView view)
+        private static bool DeleteIfUnheld(string folder, string fileName, IProcView view, Func<string, string?> mountIdentity)
         {
+            // Before ANY access to the folder: never touch a staging folder that is (now) on another mount.
+            if (MountProblem(folder, mountIdentity) != null) return false;
             var path = Path.Combine(folder, fileName);
             switch (Disk.Probe(path))
             {
@@ -295,10 +319,23 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return holders;
         }
 
-        /// <summary>Total size of everything in the staging folder (known or unknown files). Null: cannot be measured.</summary>
+        /// <summary>
+        /// Total size of everything in the staging folder (recorded, retained or unknown files). Null: cannot be measured,
+        /// including when it holds anything but regular files (a subfolder or symlink could hide bytes from the quota).
+        /// </summary>
         private long? RetainedBytes()
         {
-            try { return Directory.EnumerateFiles(_folder).Sum(f => new FileInfo(f).Length); }
+            try
+            {
+                long total = 0;
+                foreach (var entry in new DirectoryInfo(_folder).EnumerateFileSystemInfos())
+                {
+                    if (entry is not FileInfo file || entry.LinkTarget != null) return null;
+                    total += file.Length;
+                }
+
+                return total;
+            }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
         }
 
@@ -309,11 +346,18 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 var part = Math.Min(length, StagingPolicy.ChunkBytes);
                 if (!budget.TryAdmit(part)) return new StagingResult(StagingStatus.NotInspected, "the run's staging-read budget is exhausted");
                 var offset = header.Length;
-                var chunk = Worker(() => _readChunk(candidate.LibraryPath, offset, part), perChunk, remaining);
+                var chunk = Worker(() => _readChunk(candidate, offset, part) ?? SourceChanged, perChunk, remaining);
                 if (chunk.Status != WorkStatus.Completed)
                 {
-                    if (chunk.Status is WorkStatus.TimedOut or WorkStatus.WorkerStuck) budget.Abandon(part);
+                    // Unknown bytes count in full: a timed-out read, and a read that returned some bytes and then threw.
+                    if (chunk.Status != WorkStatus.WorkerBusy) budget.Abandon(part);
                     return Unavailable(chunk.Status, "header read");
+                }
+
+                if (ReferenceEquals(chunk.Value, SourceChanged))
+                {
+                    budget.Abandon(part);
+                    return new StagingResult(StagingStatus.Changed, "the opened library file no longer matches Lidarr's record (size or modification time)");
                 }
 
                 budget.Completed(chunk.Value!.Length);
@@ -333,6 +377,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return _worker.RunJob(job, wait, latchOnTimeout: wait >= perChunk);
         }
 
+        /// <summary>Sentinel: the opened handle's own size or modification time differs from Lidarr's record.</summary>
+        private static readonly byte[] SourceChanged = new byte[1];
+
         /// <summary>Sentinel for "not there": never equal to an expected size (sizes are positive).</summary>
         private static readonly LibraryStat Missing = new LibraryStat(-1, -1);
 
@@ -350,7 +397,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private StagingResult Discard(Reservation run, StagingAttempt entry, string path, StagingBudget budget, long written, StagingStatus status, string detail)
         {
             budget.Discard(written);
-            var deleted = DeleteIfUnheld(_folder, entry.FileName, LinuxProcView.Instance) && _slot.RemoveAttempt(run, entry.Id);
+            var deleted = DeleteIfUnheld(_folder, entry.FileName, LinuxProcView.Instance, _mountIdentity) && _slot.RemoveAttempt(run, entry.Id);
             return new StagingResult(status, deleted ? detail : detail + " (the partial staged file is kept and recorded for later cleanup)");
         }
 
@@ -360,10 +407,18 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return info.Exists ? new LibraryStat(info.Length, info.LastWriteTimeUtc.Ticks) : null;
         }
 
-        /// <summary>Read-only library access (worker thread only): exactly <paramref name="length"/> bytes at <paramref name="offset"/>, or fewer at EOF.</summary>
-        private static byte[] ReadLibraryChunk(string path, long offset, int length)
+        /// <summary>
+        /// Read-only library access (worker thread only): exactly <paramref name="length"/> bytes at <paramref name="offset"/>,
+        /// or fewer at EOF. The OPENED HANDLE itself (not just the path) must have Lidarr's expected size and modification
+        /// time, before and after the read: a file replaced or rewritten between chunks is caught even if the path looks
+        /// the same before and after the whole copy. Null: the handle does not match.
+        /// </summary>
+        private static byte[]? ReadLibraryChunk(StagingCandidate candidate, long offset, int length)
         {
-            using var stream = File.OpenRead(path);
+            using var stream = File.OpenRead(candidate.LibraryPath);
+            bool Matches() => RandomAccess.GetLength(stream.SafeFileHandle) == candidate.ExpectedSize &&
+                              File.GetLastWriteTimeUtc(stream.SafeFileHandle).Ticks == candidate.ExpectedModifiedTicks;
+            if (!Matches()) return null;
             stream.Seek(offset, SeekOrigin.Begin);
             var buffer = new byte[length];
             var total = 0;
@@ -374,6 +429,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 total += read;
             }
 
+            if (!Matches()) return null;
             return total == length ? buffer : buffer[..total];
         }
 

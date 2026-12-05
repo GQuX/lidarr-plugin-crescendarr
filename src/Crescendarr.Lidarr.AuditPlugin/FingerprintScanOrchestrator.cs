@@ -72,6 +72,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             // The provider must fingerprint with the SAME binary the reservation is recorded for (and the cache is keyed on).
             if (!string.Equals(_provider.Sha256, _executable.Sha256, StringComparison.Ordinal))
                 return Stop("the fingerprint provider's binary is not the validated executable the reservation is for");
+            // The reservation, the staging ledger and staging itself must all live in ONE fingerprint folder, in a store that
+            // can be written (a read-only inspection store never reserves).
+            if (_store.IsReadOnly || !string.Equals(_store.Folder, System.IO.Path.GetFullPath(_fingerprintFolder).TrimEnd('/'), StringComparison.Ordinal))
+                return Stop("the slot store is not the writable store of this fingerprint folder");
             if (settings.FilesPerRun < 1 || settings.FilesPerRun > FingerprintScanPolicy.MaxFilesPerRun)
                 return Stop($"files per run must be 1..{FingerprintScanPolicy.MaxFilesPerRun}");
             StagingBudget budget;
