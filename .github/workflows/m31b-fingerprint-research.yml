@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - 'tools/experiments/fingerprint_research.py'
+      - 'tools/experiments/fingerprint_calibration.py'
       - '.github/workflows/m31b-fingerprint-research.yml'
   workflow_dispatch:
 
@@ -43,6 +44,11 @@ jobs:
         run: |
           python3 tools/experiments/fingerprint_research.py "$FPCALC" ffmpeg "${RUNNER_TEMP}/fp" "${RUNNER_TEMP}/fingerprint-research.md" "${RUNNER_TEMP}/fingerprint-research.json"
           cat "${RUNNER_TEMP}/fingerprint-research.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Calibrate staged-prefix acceptance (item count vs decodable audio; truncated, VBR, corrupted, short tracks)
+        shell: bash
+        run: |
+          python3 tools/experiments/fingerprint_calibration.py "$FPCALC" ffmpeg "${RUNNER_TEMP}/cal" "${RUNNER_TEMP}/fingerprint-calibration.md" "${RUNNER_TEMP}/fingerprint-calibration.json"
+          cat "${RUNNER_TEMP}/fingerprint-calibration.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -50,4 +56,6 @@ jobs:
           path: |
             ${{ runner.temp }}/fingerprint-research.md
             ${{ runner.temp }}/fingerprint-research.json
+            ${{ runner.temp }}/fingerprint-calibration.md
+            ${{ runner.temp }}/fingerprint-calibration.json
           retention-days: 14
