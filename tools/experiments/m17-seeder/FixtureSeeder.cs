@@ -94,7 +94,7 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
             var root = RequireRoot();
             var (total, superior, missing) = message.Scenario switch
             {
-                "three" => (3, new[] { 2 }, new[] { 3 }),
+                "three" or "three-recordings" => (3, new[] { 2 }, new[] { 3 }),
                 "twelve" => (12, new[] { 12 }, Array.Empty<int>()),
                 "realistic" or "realistic-repeated" => (0, Array.Empty<int>(), Array.Empty<int>()),
                 _ => throw new CommandFailedException("Unknown scenario.")
@@ -270,12 +270,14 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
             Tagless("Crescendarr Synthetic Album [tagless remix]", false, i => $"Synthetic Track {i} (Club Remix)", _ => null);
             Tagless("Crescendarr Synthetic Album [conflicting id]", false, i => $"Synthetic Track {i}", i => Uuid(9, i));
 
+            object recordings = null;
+            if (message.Scenario == "three-recordings") recordings = SeedRecordings(artist, metadata, profile);
             var foreign = SeedForeign(rootFolder, profile, metadataProfile);
             SettleModified();
             var seed = new
             {
                 scenario = message.Scenario, artistId = artist.Id, artistPath = artist.Path, albumId = album.Id,
-                releaseId = release.Id, alternateReleaseId = alternate.Id, qualityProfileId = profile.Id, tracks = evidence, foreign
+                releaseId = release.Id, alternateReleaseId = alternate.Id, qualityProfileId = profile.Id, tracks = evidence, foreign, recordings
             };
             File.WriteAllText(Path.Combine(root, "seed.json"), JsonSerializer.Serialize(seed, new JsonSerializerOptions { WriteIndented = true }));
             var line = $"CRESCENDARR_SEEDED scenario={message.Scenario} artist={artist.Id} album={album.Id} release={release.Id} alternate={alternate.Id} owned={evidence.Count}";
@@ -402,6 +404,97 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
                 !File.Exists(Path.Combine(root, ".crescendarr-disposable-host")))
                 throw new CommandFailedException("Fixture seeder requires the disposable CI opt-in.");
             return Path.GetFullPath(root).TrimEnd('/');
+        }
+
+        /// <summary>
+        /// M31a fixture (scenario "three-recordings"): extra release groups of the same artist that share MusicBrainz
+        /// recordings with the main album (recording i = Uuid(1, i)). Expected catalog verdicts are asserted by the lane:
+        /// single S1 [R1] redundant (covered by the compilation's FLAC); single S3 [R3, file] holds the only copy; single SB
+        /// [R2 + exclusive B-side] contains exclusive; EP [R1, R2, MP3-192 files] redundant; compilation [R1 FLAC, R2 MP3]
+        /// holds the preferred R1 copy; live album [R1 live recording] exclusive; deluxe [R1-R3 + bonus] contains exclusive
+        /// and fully contains the main album.
+        /// </summary>
+        private object SeedRecordings(Artist artist, ArtistMetadata metadata, QualityProfile profile)
+        {
+            var created = new List<object>();
+            void Album(string key, string title, string type, string[] secondary, (int Recording, string Title, double Seconds, Quality File, bool Lyric)[] tracks)
+            {
+                var album = _albums.Insert(new Album
+                {
+                    ArtistMetadataId = metadata.Id, ForeignAlbumId = Uuid(70, created.Count + 1), OldForeignAlbumIds = new List<string>(),
+                    Title = title, Overview = string.Empty, Disambiguation = string.Empty, ReleaseDate = new DateTime(2021, 1, 1),
+                    Images = new List<MediaCover.MediaCover>(), Links = new List<Links>(), Genres = new List<string>(), AlbumType = type,
+                    SecondaryTypes = secondary.Select(s => s == "Compilation" ? SecondaryAlbumType.Compilation : SecondaryAlbumType.Live).ToList(),
+                    Ratings = new Ratings(), CleanTitle = title.ToLowerInvariant().Replace(" ", string.Empty), Monitored = true, AnyReleaseOk = false,
+                    LastInfoSync = DateTime.UtcNow, Added = DateTime.UtcNow
+                });
+                var release = _releases.Insert(new AlbumRelease
+                {
+                    AlbumId = album.Id, ForeignReleaseId = Uuid(71, created.Count + 1), OldForeignReleaseIds = new List<string>(), Title = title,
+                    Status = "Official", Duration = 0, Label = new List<string>(), Disambiguation = string.Empty, Country = new List<string>(),
+                    ReleaseDate = new DateTime(2021, 1, 1), Media = new List<Medium> { new Medium { Number = 1, Name = string.Empty, Format = "Digital Media" } },
+                    TrackCount = tracks.Length, Monitored = true
+                });
+                var rows = tracks.Select((t, n) => new Track
+                {
+                    ForeignTrackId = Uuid(72, (created.Count + 1) * 100 + n + 1), OldForeignTrackIds = new List<string>(), ForeignRecordingId = Uuid(1, t.Recording),
+                    OldForeignRecordingIds = new List<string>(), AlbumReleaseId = release.Id, ArtistMetadataId = metadata.Id, TrackNumber = (n + 1).ToString(),
+                    AbsoluteTrackNumber = n + 1, Title = t.Title, Duration = (int)(t.Seconds * 1000), Explicit = false, Ratings = new Ratings(), MediumNumber = 1, TrackFileId = 0
+                }).ToList();
+                _tracks.InsertMany(rows);
+                rows = _tracks.GetTracksByRelease(release.Id).OrderBy(r => r.AbsoluteTrackNumber).ToList();
+                album.Artist = artist;
+                release.Album = album;
+                var files = new List<object>();
+                for (var n = 0; n < tracks.Length; n++)
+                {
+                    var spec = tracks[n];
+                    if (spec.File == null) continue;
+                    var track = rows[n];
+                    track.AlbumRelease = release;
+                    var flac = spec.File == Quality.FLAC;
+                    var ext = flac ? ".flac" : ".mp3";
+                    var path = _fileNames.BuildTrackFilePath(new List<Track> { track }, artist, album, new TrackFile { Path = Path.Combine(artist.Path, $"{key}-{n + 1:00} - {spec.Title}{ext}") }, ext);
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    File.WriteAllBytes(path, flac ? SyntheticFlac(spec.Seconds, out _) : SilentMp3(192, spec.Seconds, out _));
+                    Tag(path, spec.Recording, release.ForeignReleaseId, track.ForeignTrackId);
+                    var tag = new AudioTag(path);
+                    var info = new FileInfo(path);
+                    info.LastWriteTimeUtc = StableMtime(info);
+                    var file = new TrackFile
+                    {
+                        Path = path, AlbumId = album.Id, Size = info.Length, Modified = info.LastWriteTimeUtc, DateAdded = DateTime.UtcNow,
+                        Quality = new QualityModel(spec.File), MediaInfo = tag.MediaInfo
+                    };
+                    _mediaFiles.Add(file);
+                    track.TrackFileId = file.Id;
+                    _tracks.SetFileId(new List<Track> { track });
+                    if (spec.Lyric)
+                    {
+                        var lyricPath = Path.ChangeExtension(path, ".lrc");
+                        File.WriteAllText(lyricPath, "[00:00.00] SYNTHETIC M31 LYRIC\n");
+                        _lyrics.Upsert(new LyricFile
+                        {
+                            ArtistId = artist.Id, AlbumId = album.Id, TrackFileId = file.Id, RelativePath = Path.GetRelativePath(artist.Path, lyricPath),
+                            Extension = ".lrc", Added = DateTime.UtcNow, LastUpdated = DateTime.UtcNow
+                        });
+                    }
+
+                    files.Add(new { recording = spec.Recording, trackFileId = file.Id, quality = spec.File.Name, size = info.Length });
+                }
+
+                created.Add(new { key, albumId = album.Id, title, type, secondary, files });
+            }
+
+            Quality none = null;
+            Album("s1", "Synthetic Track 1", "Single", Array.Empty<string>(), new[] { (1, "Synthetic Track 1", Seconds(1), none, false) });
+            Album("s3", "Synthetic Track 3", "Single", Array.Empty<string>(), new[] { (3, "Synthetic Track 3", Seconds(3), Quality.MP3_192, false) });
+            Album("sb", "Synthetic Track 2", "Single", Array.Empty<string>(), new[] { (2, "Synthetic Track 2", Seconds(2), none, false), (77, "Synthetic B-Side", 30.0, none, false) });
+            Album("ep", "Crescendarr Synthetic EP", "EP", Array.Empty<string>(), new[] { (1, "Synthetic Track 1", Seconds(1), Quality.MP3_192, false), (2, "Synthetic Track 2", Seconds(2), Quality.MP3_192, false) });
+            Album("comp", "Crescendarr Synthetic Hits", "Album", new[] { "Compilation" }, new[] { (1, "Synthetic Track 1", Seconds(1), Quality.FLAC, false), (2, "Synthetic Track 2", Seconds(2), Quality.MP3_192, false) });
+            Album("live", "Crescendarr Synthetic Live", "Album", new[] { "Live" }, new[] { (501, "Synthetic Track 1 (Live)", 40.0, none, false) });
+            Album("dlx", "Crescendarr Synthetic Album (Deluxe)", "Album", Array.Empty<string>(), new[] { (1, "Synthetic Track 1", Seconds(1), none, false), (2, "Synthetic Track 2", Seconds(2), none, false), (3, "Synthetic Track 3", Seconds(3), none, false), (4, "Synthetic Bonus", 25.0, none, false) });
+            return created;
         }
 
         private static double Seconds(int i) => 10 + i;

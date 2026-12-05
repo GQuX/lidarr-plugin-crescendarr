@@ -14,6 +14,7 @@ on:
       - 'tools/experiments/m17-seeder/**'
       - 'tools/experiments/run_disposable_m1[78].py'
       - 'tools/experiments/run_disposable_m2[05].py'
+      - 'tools/experiments/cifs_fixture.py'
       - 'docs/audit-beta/**'
       - '.github/workflows/m25-audit-beta.yml'
   workflow_dispatch:
@@ -122,7 +123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [audit-readonly, package-lifecycle]
+        scenario: [audit-readonly, package-lifecycle, recording-inventory, recording-inventory-cifs]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -152,6 +153,19 @@ jobs:
           cd "${RUNNER_TEMP}/candidate" && sha256sum --check SHA256SUMS
           python3 -c "import zipfile,sys; z=zipfile.ZipFile('crescendarr-audit-beta-0.25.0-audit-beta.1.zip'); open('${RUNNER_TEMP}/candidate-dll.dll','wb').write(z.read('Lidarr.Plugin.Crescendarr.dll'))"
           mkdir -p "${RUNNER_TEMP}/candidate-plugin" && mv "${RUNNER_TEMP}/candidate-dll.dll" "${RUNNER_TEMP}/candidate-plugin/Lidarr.Plugin.Crescendarr.dll"
+      - name: M31a CIFS lane only - install Samba and the kernel CIFS client
+        if: matrix.scenario == 'recording-inventory-cifs'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq samba cifs-utils >/dev/null
+          sudo systemctl stop smbd nmbd samba-ad-dc 2>/dev/null || true
+          sudo systemctl disable smbd nmbd 2>/dev/null || true
+          if ! sudo modprobe cifs; then
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null || true
+            sudo modprobe cifs
+          fi
       - name: Build the separate test-only fixture seeder
         shell: bash
         run: |
@@ -163,6 +177,13 @@ jobs:
           if [ "${{ matrix.scenario }}" = package-lifecycle ]; then artifact="${RUNNER_TEMP}/candidate"; else artifact="${RUNNER_TEMP}/candidate-plugin/Lidarr.Plugin.Crescendarr.dll"; fi
           python3 tools/experiments/run_disposable_m25.py "${{ steps.runtime.outputs.bin }}" "$artifact" \
             "${RUNNER_TEMP}/seeder/Lidarr.Plugin.CrescendarrFixtureSeeder.dll" "${{ matrix.scenario }}"
+      - name: Always unmount and stop any leftover Samba (M31a CIFS lane)
+        if: always() && matrix.scenario == 'recording-inventory-cifs'
+        shell: bash
+        run: |
+          for m in $(findmnt -rn -t cifs -o TARGET); do sudo umount -l "$m" || true; done
+          sudo pkill -9 smbd || true
+          sudo chmod -R a+rX "${RUNNER_TEMP}"/crescendarr-m25-samba-* 2>/dev/null || true
       - name: Upload evidence (logs, DB copies, audit state; synthetic data only)
         if: always()
         uses: actions/upload-artifact@v6

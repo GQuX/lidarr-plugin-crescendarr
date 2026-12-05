@@ -23,11 +23,11 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Run no-NuGet executable core specifications
         run: dotnet run --project tests/Crescendarr.Core.Spec/Crescendarr.Core.Spec.csproj --configuration Release
-      - name: M29 boundary - no writer, planner, journal or registry code references the audit-only provisional preview
+      - name: M29/M31a boundary - no writer, planner, journal or registry code references the audit-only preview or recording inventory
         shell: bash
         run: |
           set -euo pipefail
-          pattern='Crescendarr\.Core\.Preview|ProvisionalFacts|ProvisionalProjection|ProvisionalIdentity|TentativeComparison|IdentityAssessment|IdentityTier'
+          pattern='Crescendarr\.Core\.Preview|ProvisionalFacts|ProvisionalProjection|ProvisionalIdentity|TentativeComparison|IdentityAssessment|IdentityTier|Crescendarr\.Core\.Recordings|RecordingInventory|BoundedProbe|ProfileRanking'
           if grep -rnE "$pattern" --include=*.cs src/Crescendarr.Lidarr.Plugin src/Crescendarr.RecoveryLab src/Crescendarr.Core/Planning src/Crescendarr.Core/Journal src/Crescendarr.Core/Registry src/Crescendarr.Core/Domain src/Crescendarr.Core/Inventory src/Crescendarr.Core/Policies; then
             echo "::error::the provisional preview must stay audit-only"; exit 1
           fi
