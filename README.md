@@ -1,53 +1,63 @@
 # Crescendarr
 
-**Selective, quality-aware track upgrades for [Lidarr](https://github.com/Lidarr/Lidarr).**
+**Selective, quality-aware track previews for [Lidarr](https://github.com/Lidarr/Lidarr).**
 
-Crescendarr is a single additive Lidarr plugin designed to improve individual tracks from completed album downloads, rather than replacing an entire album and discarding files you already prefer. It uses Lidarr's matching and quality profiles, respects the monitored MusicBrainz edition, and treats existing audio and `.lrc` lyrics as assets to protect.
+Crescendarr is a single additive Lidarr plugin designed to evaluate individual tracks from completed album downloads without needlessly replacing better existing audio or losing `.lrc` lyrics. The published plugin is **audit-only**: it reports decisions but cannot perform imports or modify the music library.
 
 ## Current status
 
-| Build | Status | What it can do |
+| Build or milestone | Status | What it does |
 | --- | --- | --- |
-| **Audit-only beta** | **Built and CI-tested; not published** | Preview upgrades, files to keep, missing tracks and reasons for review. Cannot import or change library media, lyric links or Lidarr release records. |
-| **Write-enabled importer** | **Disposable CI only; production NO-GO** | Selective importing and recovery have passed extensive synthetic tests, but physical power loss, non-MP3 payload integrity and stock Lidarr SMB rescan behavior remain release blockers. |
+| **[v0.25.0-audit-beta.1](https://github.com/GQuX/lidarr-plugin-crescendarr/releases/tag/v0.25.0-audit-beta.1)** | **Published pre-release** (November 24, 2026) | Read-only previews with strict MusicBrainz identity and edition checks. This is the only published plugin version. |
+| **M29 / M30** | Merged into `main`, **not released** | Unverified-but-tentative track previews, clearer identification diagnostics, and narrowly validated Lyrics3 v2 MP3 trailer handling. **Not present in the published beta.** |
+| **M31 design / M31a** | Draft PRs [#73](https://github.com/GQuX/lidarr-plugin-crescendarr/pull/73) and [#74](https://github.com/GQuX/lidarr-plugin-crescendarr/pull/74); **not merged or deployed** | Recording-first deduplication research and a read-only inventory prototype. |
+| **Write-enabled importer** | **Production NO-GO** | Experimental code is exercised only in disposable CI. Stock Lidarr import, lyric and SMB recovery behavior remain blockers. |
 
-**There is no public release or supported production installer yet.** The next step is [GitHub URL installation (M26)](https://github.com/GQuX/lidarr-plugin-crescendarr/issues/65). Until that is implemented and tested, **pasting this repository URL into Lidarr's Plugins page will not install Crescendarr**.
+**Do not install a writer build on a real library.** The published audit-only pre-release is the only supported release artifact. A newer `main` commit does not imply a newer published plugin.
 
-The audit-only candidate is available as a GitHub Actions artifact for controlled testing, **not** as a published GitHub release. A GitHub-installer-compatible audit ZIP is being prepared, but it cannot be installed by URL until an approved pre-release is published. See [audit beta documentation](docs/audit-beta/README-AUDIT-BETA.md), [release evidence](docs/release-gates/m25-audit-beta.md) and [native installer contract](docs/release-gates/m26-native-installer.md).
+## Install the published audit-only beta
 
-## What would it do?
+Tested host: **Lidarr 3.1.6.5079 on Linux/.NET 8**, including the LinuxServer.io image `3.1.6.5079-ls49`. Other versions and operating systems have not been validated.
 
-For each track in a completed album download, the planner can report:
+1. In Lidarr, open **System > Plugins > Install**.
+2. Enter `https://github.com/GQuX/lidarr-plugin-crescendarr`.
+3. Restart Lidarr and check the log for `CRESCENDARR AUDIT_BUILD_READY` with `libraryWrites=impossible`.
+4. To preview downloads, configure **Settings > Connect > Crescendarr**. The default mode is **Disabled**. Select **Audit only**, the download clients to observe, and allowed completed-download folders.
+
+The exact downloadable ZIP, checksum and pinned source commit are in the [published release](https://github.com/GQuX/lidarr-plugin-crescendarr/releases/tag/v0.25.0-audit-beta.1). The release is immutable; later work in this repository does not change its contents.
+
+## What the beta previews
 
 | Preview | Meaning |
 | --- | --- |
-| **Upgrade** | The incoming track is better under the artist's Lidarr quality profile. |
-| **Keep** | The existing file is better or equal, so it should not be replaced. |
-| **Add** | The track is missing from the library. |
-| **Review** | The edition, identity, quality or file ownership is ambiguous, so no automatic change should be made. |
+| **Upgrade** | A candidate meets the artist's Lidarr quality profile and strict identity rules. |
+| **Keep** | The existing file is better or equal under the planner's policy. |
+| **Add** | A verified track is missing and present in the download. |
+| **Review** | Edition, identity, quality or file ownership is ambiguous; nothing is authorized. |
 
-The audit build produces a readable `report.md`, machine-readable `report.json` and redacted diagnostics under `<Lidarr AppData>/crescendarr-audit/`. It starts **Disabled**. Users explicitly select which configured Lidarr download clients and completed-download folders it may inspect.
+The published beta writes only its own diagnostics beneath `<Lidarr AppData>/crescendarr-audit/`, including `report.md`, `report.json` and `diagnostics-redacted.json`. It cannot import, move, delete, retag, relink, recycle, approve, or settle library or download files.
 
-**Read-only means Crescendarr itself does not write to the music library.** Lidarr's own Completed Download Handling, rescans and other scheduled tasks can still change files independently.
+**Important:** stock Lidarr's **Completed Download Handling** and rescans operate independently. Crescendarr's `Keep` preview does **not** prevent stock Lidarr from importing a download and replacing files or removing registered lyrics. Review any critical downloads with that distinction in mind.
 
-## Compatibility and boundaries
+## Design and safety boundaries
 
-- **Tested host:** unmodified Lidarr **3.1.6.5079**, Linux / .NET 8. Other versions and platforms have not been validated for this beta.
-- **One plugin:** no Lidarr fork, companion daemon, torrent client, or direct SABnzbd API integration. Downloader access uses Lidarr's configured clients.
-- **Safeguards:** edition matching, better-file preservation, global shared-file checks, lyric backups and journaled recovery are exercised by the disposable writer integration tests. These tests **do not** authorize real-library writes.
-- **Outstanding limits:** the audit build still needs field verification with a real SABnzbd client and kernel-mounted SMB library; the write-enabled build remains blocked for production.
+- **One plugin:** no Lidarr fork or companion daemon. It observes download clients through Lidarr's configured integrations, without a direct SABnzbd API dependency.
+- **Strict identity:** the published beta requires matching embedded MusicBrainz identities and the monitored edition before claiming a verified change. M29's tentative identity layer is currently unreleased.
+- **Quality:** stock profile preferences determine comparisons; a larger file or higher sample rate alone is not proof of better mastering.
+- **Storage:** an offline, missing or blocked SMB/CIFS library is never permission to assume files are absent. A stalled CIFS recovery remains under investigation in [issue #72](https://github.com/GQuX/lidarr-plugin-crescendarr/issues/72).
+- **Lyrics:** preserving existing registered and sidecar lyrics is a release-blocking requirement for any future writer.
 
 ## Documentation
 
-Start with the **[documentation guide](docs/README.md)** for setup, release evidence, architecture, development tests and historical research.
+- [Audit beta guide](docs/audit-beta/README-AUDIT-BETA.md) and [published beta release notes](docs/release/v0.25.0-audit-beta.1.md).
+- [M25 read-only acceptance evidence](docs/release-gates/m25-audit-beta.md) and [M27 release-readiness tests](docs/release-gates/m27-release-readiness.md).
+- [M29 provisional-identity design](docs/release-gates/m29-provisional-identity.md) and [M30 Lyrics3 fix](docs/release-gates/m30-lyrics3v2.md), **merged but not yet released**.
+- [Documentation map](docs/README.md), [engineering history](FEASIBILITY.md) and [issue #72](https://github.com/GQuX/lidarr-plugin-crescendarr/issues/72).
 
-- [Audit-only beta usage and limitations](docs/audit-beta/README-AUDIT-BETA.md)
-- [Audit beta release gate and proof](docs/release-gates/m25-audit-beta.md)
-- [Kernel CIFS/SMB durability evidence](docs/release-gates/m23-cifs-durability.md)
-- [Development history and findings](FEASIBILITY.md)
+Historical milestone documents may say a release or feature was "not yet published". Those statements describe the state **when that milestone was written**; refer to the release page and this status table for current publication state.
 
-## Development
+## Development and contributions
 
-The main code is in `src/Crescendarr.Core/` (pure planner and registry policy), `src/Crescendarr.Lidarr.AuditPlugin/` (read-only beta flavor) and `src/Crescendarr.Lidarr.Plugin/` (CI-gated experimental importer). Synthetic integration harnesses and safety tests live in `tests/` and `tools/experiments/`.
+The shared planner is in `src/Crescendarr.Core/`; the read-only plugin is in `src/Crescendarr.Lidarr.AuditPlugin/`; and the experimental, CI-gated writer prototype is in `src/Crescendarr.Lidarr.Plugin/`. Regression and disposable-host safety suites are in `tests/` and `tools/experiments/`.
 
-Crescendarr is licensed under [0BSD](LICENSE). Contributions and issue reports are welcome, especially reproducible compatibility and safety cases.
+Crescendarr is licensed under [0BSD](LICENSE). Please redact download IDs, filesystem paths and private library details before posting reports to GitHub issues.
