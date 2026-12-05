@@ -511,11 +511,21 @@ internal static class FpcalcSpecs
         var clock = Stopwatch.StartNew();
         while (clock.Elapsed < TimeSpan.FromSeconds(3))
         {
-            if (LinuxProcView.Instance.Stat(pid).Presence == ProcPresence.Absent) return true;
+            if (Terminated(pid)) return true;
             Thread.Sleep(20);
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Exited: absent, or a zombie/dead task (the same rule as ProcessIdentity.Probe). Containers without a reaping init
+    /// leave killed orphans as zombies; a zombie has exited and its files are closed. A live process (any other state) is NOT.
+    /// </summary>
+    private static bool Terminated(int pid)
+    {
+        var stat = LinuxProcView.Instance.Stat(pid);
+        return stat.Presence == ProcPresence.Absent || (stat.Presence == ProcPresence.Present && stat.Value.State is 'Z' or 'X');
     }
 
     private static void ArgumentsEnvironmentPriority()
@@ -620,14 +630,14 @@ internal static class FpcalcSpecs
         var result = box.Runner().Fingerprint(box.Validated(), box.Staged(), 120);
         Check(result.Status == FpcalcStatus.UnexpectedDescendant && result.Detail.Contains("confirmed gone", StringComparison.Ordinal),
             $"a child that outlives fpcalc is reported, never Completed ({result.Status}: {result.Detail})");
-        Check(LinuxProcView.Instance.Stat(ReadPid(Path.Combine(box.Staging, "child.pid"))).Presence == ProcPresence.Absent && box.SlotText == null,
+        Check(Terminated(ReadPid(Path.Combine(box.Staging, "child.pid"))) && box.SlotText == null,
             "it was killed, termination confirmed, slot free");
 
         // A grandchild that appears only AFTER the first discovery pass.
         box.Fake("( /bin/sleep 0.4; /bin/sleep 300 & echo $! > \"$PWD/grandchild.pid\"; wait ) &\n/bin/sleep 1\n" + GoodJson);
         var late = box.Runner().Fingerprint(box.Validated(), box.Staged(), 120);
         Check(late.Status == FpcalcStatus.UnexpectedDescendant, $"late grandchild reported ({late.Status}: {late.Detail})");
-        Check(LinuxProcView.Instance.Stat(ReadPid(Path.Combine(box.Staging, "grandchild.pid"))).Presence == ProcPresence.Absent, "the late grandchild was killed too");
+        Check(Terminated(ReadPid(Path.Combine(box.Staging, "grandchild.pid"))), "the late grandchild was killed too");
 
         // Escaped: a subshell double-forks a sleep that holds stdout and exits at once. Caught and killed, or fail closed.
         box.Fake("( /bin/sleep 300 & echo $! > \"$PWD/escaped.pid\" ) &\nexit 0");
