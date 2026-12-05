@@ -28,7 +28,7 @@ CASES = {
     "MISSING_WAIT": (1, "never waits for termination with a bound"),
     "UNBOUNDED_WAIT": (1, "calls the unbounded WaitForExit()"),
     "MISSING_PRIORITY": (1, "never calls System.Diagnostics.Process::set_PriorityClass"),
-    "CALLER_INDIRECT": (1, "CrescendarrRecordingInventoryExecutor::Execute can reach FpcalcRunner indirectly"),
+    "CALLER_INDIRECT": (1, "CrescendarrRecordingInventoryExecutor::Execute can reach FpcalcRunner or other manual-only scan machinery indirectly"),
     "HANDLER_INTERFACE": (1, "the manual fingerprint-scan handler implements NzbDrone.Core.Plugins.Crescendarr.IScanEntry"),
     "LOCATOR_CTOR": (1, "SneakyLocator::Anywhere constructs NzbDrone.Core.Plugins.Crescendarr.FpcalcLocator outside its factory"),
     "VALIDATED_CTOR": (1, "SneakyValidated::Forge constructs NzbDrone.Core.Plugins.Crescendarr.ValidatedExecutable outside its factory"),
@@ -40,6 +40,7 @@ CASES = {
     "ASSEMBLY_LOAD": (1, "System.Reflection.Assembly::LoadFrom"),
     "SHELL_LITERAL": (1, "string literal names '/bin/sh'"),
     "CALLER_INVENTORY": (1, "only the manual fingerprint-scan handler may start fpcalc"),
+    "SCHEDULED_REACHES_STAGER": (1, "CrescendarrRecordingInventoryExecutor::Execute can reach FpcalcRunner or other manual-only scan machinery"),
     "STORE_BARRIER_MISSING": (1, "FileSlotStore::WriteRecord mutates the filesystem without calling AuditBarrier.RequireStatePath"),
     "STORE_MUTATOR_OUTSIDE": (1, "FileSlotStore::Read calls filesystem mutator System.IO.File::Delete outside the barrier-protected sites"),
 }
