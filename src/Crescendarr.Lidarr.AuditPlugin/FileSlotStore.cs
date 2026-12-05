@@ -91,13 +91,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             _markerPath = Path.Combine(folder, MarkerName);
         }
 
-        /// <summary>The random id written once by <see cref="Initialize"/>; the caller records it and passes it to <see cref="Open"/>.</summary>
+        /// <summary>The random id written once by <see cref="Initialize(string)"/>; the caller records it and passes it to <see cref="Open(string, string)"/>.</summary>
         public string StoreId { get; private set; } = string.Empty;
 
         /// <summary>The store folder (full path); consumers check it is the fingerprint folder they were given.</summary>
         public string Folder => _folder;
 
-        /// <summary>True for a store opened by <see cref="OpenReadOnly"/>: every mutation fails without touching the disk.</summary>
+        /// <summary>True for a store opened by <see cref="OpenReadOnly(string)"/>: every mutation fails without touching the disk.</summary>
         public bool IsReadOnly => _readOnly;
 
         /// <summary>Test seam ONLY: called at each persistence transition (tests crash the process there). Null in production.</summary>
@@ -121,8 +121,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// FIRST-TIME initialization of the store in <paramref name="folder"/> (Crescendarr's AppData state folder +
         /// "/fingerprint"). Creates only that folder (never its parents), the lock file and the marker, and returns the new
         /// store with its <see cref="StoreId"/>. Refused when a store already exists there, when the folder holds anything
-        /// but an unfinished initialization, and for every reason <see cref="Open"/> refuses. The caller must call this
-        /// ONLY when its own durable configuration records no store; otherwise it must <see cref="Open"/> the recorded id.
+        /// but an unfinished initialization, and for every reason <see cref="Open(string, string)"/> refuses. The caller must call this
+        /// ONLY when its own durable configuration records no store; otherwise it must <see cref="Open(string, string)"/> the recorded id.
         /// </summary>
         public static (FileSlotStore? Store, string? Refusal) Initialize(string folder) => Initialize(folder, Disk.MountInstance);
 
@@ -134,7 +134,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public static (FileSlotStore? Store, string? Refusal) Open(string folder, string? expectedStoreId) => Open(folder, expectedStoreId, Disk.MountInstance);
 
         /// <summary>
-        /// Inspection only: validates the established store like <see cref="Open"/> but never creates, locks or removes
+        /// Inspection only: validates the established store like <see cref="Open(string, string)"/> but never creates, locks or removes
         /// anything. Reads rely on the atomic rename (a reader sees the old or the new record, never a mix).
         /// </summary>
         public static (FileSlotStore? Store, string? Refusal) OpenReadOnly(string folder) => OpenReadOnly(folder, Disk.MountInstance);
@@ -437,7 +437,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         // ---- barrier-protected mutation sites (the audit scan allows filesystem mutators only here) ----
 
         /// <summary>
-        /// Barrier site: take the exclusive lock (bounded retry). Only <see cref="Initialize"/> may create the folder
+        /// Barrier site: take the exclusive lock (bounded retry). Only <see cref="Initialize(string)"/> may create the folder
         /// (never its parents) and the lock file (<paramref name="create"/>); afterwards both must already exist, so a
         /// vanished store is never recreated.
         /// </summary>
