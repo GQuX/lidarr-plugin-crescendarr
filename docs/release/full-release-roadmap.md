@@ -28,15 +28,17 @@
 
 | | Acceptance criterion |
 |---|---|
-| **M** | Two weeks of daily audit cycles and inventories with **zero** Crescendarr-attributed library, lyric, DB or setting changes. The evidence is your before/after snapshot script, which I will provide |
+| **M** | Daily audit cycles (and, if enabled, inventories) over an observation period, **provisionally two weeks**: the period is a provisional gate, adjusted to the evidence actually collected. **Zero Crescendarr-attributed** changes to library audio, lyrics or stock settings, and **zero unauthorized** database mutations. The evidence is your before/after snapshot script, which I will provide. The review is split three ways: **(a) stock Lidarr's own changes** (imports, rescans, renames: attributed through stock History and kept separate); **(b) expected plugin-owned changes** (its Connect settings row and files under `crescendarr-audit/`: listed and reviewed); **(c) anything else**, which is a failure |
 | **M** | The redacted diagnostics (`diagnostics-redacted.json`, `inventory-redacted.json`) shared back show: 0 errors, the inventory duration, probe coverage and undecided counts |
 | **M** | Each preview checked by hand for ≥ 20 real downloads. Every disagreement is triaged (plan error, identity gap or stock behaviour) and either fixed or documented |
-| **M** | NAS behaviour: one deliberate NAS unavailability during a cycle (your choice of time). Previews show *unknown*, never *missing*, and resume afterwards |
+| **M** | NAS behaviour is proven in **disposable** environments (M23, M27, the D-state experiment): previews show *unknown*, never *missing*, and resume afterwards. **No production NAS disruption is required**; a deliberate outage on your own system happens only if you separately authorize it. On your library, record any *naturally occurring* unavailability seen in the reports |
 | *O* | Embedded-tag inspection enabled and its coverage measured over several days |
 
 ## Stage 3: guarded manual selective-import beta
 
-**Scope (recommended, D5):** **Add-only** first: missing tracks from a completed download, one download at a time, after an explicit typed approval. There is no replacement, so no existing file or lyric is ever recycled. *Upgrade* comes in 3b.
+**Scope (approved, D5):** **Add-only** first: missing tracks from a completed download, one download at a time, after an explicit typed approval. *Upgrade* comes in 3b.
+
+**Add-only is not automatically safe.** Crescendarr itself replaces nothing, but stock Lidarr participates: the native import runs stock code, and stock rescans and extra-file handling can touch the album (#41). The Add-only beta must **prove** that existing audio and lyrics stay untouched **even when stock Lidarr participates in the import or a rescan**.
 
 | | Acceptance criterion |
 |---|---|
@@ -47,7 +49,8 @@
 | **M** | An operator approval surface usable without the API (a Connect-page action or report links), with the typed token kept |
 | **M** | A disposable matrix green: local, CIFS `soft`, CIFS `hard` (stall policy), SIGKILL at every journal boundary, SABnzbd and Blackhole |
 | **M** | The IL scan for the writer build: mutation sites exactly the journaled executor's, and nothing reachable from scheduled code (manual only) |
-| **M** | Real-library trial (yours): Add-only on ≥ 10 albums with a backup taken first; post-checks show only the approved additions |
+| **M** | **Existing audio and lyrics untouched while stock participates:** disposable lanes cover an Add-only import followed by a stock rescan; Completed Download Handling acting on the same download; and a rescan interleaved with the import. Each asserts byte-identical existing audio and lyrics and unchanged rows for every untouched track |
+| **M** | Real-library trial (yours): Add-only on ≥ 10 albums with a backup taken first. Post-checks show only the approved additions, with stock changes attributed separately |
 | **3b M** | **#41 proven guard:** album-wide lyric preservation across stock rescans interleaved with an Upgrade (the source-pinned case from #41 plus daemon lanes), before *Upgrade* is enabled |
 | *O* | Per-track selection inside a download, and approval batching |
 
@@ -55,7 +58,7 @@
 
 | | Acceptance criterion |
 |---|---|
-| **M** | Stage 3 (including 3b) in real use for ≥ 4 weeks without an unexplained outcome |
+| **M** | Stage 3 (including 3b) in real use without an unexplained outcome over an observation period, **provisionally 4 weeks** (a provisional gate, adjusted to the evidence actually collected) |
 | **M** | Unattended cycle re-validated (the M20 design, revised by stage 3's lessons): one operation in flight globally; review instead of acting on any doubt; health surfacing |
 | **M** | Settlement and retention: the plugin registry and the stock queue are consistent; tested across a restart, a client retry and a failed job |
 | **M** | Writer paths at scale: 50k-track library lanes with no command-thread starvation (measured responsiveness of stock commands during a cycle) |
