@@ -6,4 +6,7 @@
   <ItemGroup>
     <ProjectReference Include="../../src/Crescendarr.Core/Crescendarr.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <None Include="Fixtures/**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>
