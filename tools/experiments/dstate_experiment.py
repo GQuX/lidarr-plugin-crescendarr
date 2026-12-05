@@ -103,8 +103,9 @@ def proc_state(pid: int) -> str | None:
 
 
 def fpcalc_pids(marker: str) -> list[int]:
-    out = subprocess.run(["pgrep", "-f", marker], capture_output=True, text=True).stdout.split()
-    return [int(p) for p in out if int(p) != os.getpid()]
+    """Only real fpcalc processes (exact process name), not the driver whose command line also contains the name."""
+    out = subprocess.run(["pgrep", "-x", "fpcalc"], capture_output=True, text=True).stdout.split()
+    return [int(p) for p in out if marker in Path(f"/proc/{p}/cmdline").read_bytes().decode(errors="replace")]
 
 
 def main() -> int:
