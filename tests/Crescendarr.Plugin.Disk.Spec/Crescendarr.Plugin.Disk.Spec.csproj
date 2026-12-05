@@ -12,6 +12,8 @@
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/Disk.cs" Link="Plugin/Disk.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/BoundedProbe.cs" Link="Audit/BoundedProbe.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/AudioEvidenceInspector.cs" Link="Audit/AudioEvidenceInspector.cs" />
+    <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs" Link="Audit/FpcalcIsolation.cs" />
+    <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/FpcalcRunner.cs" Link="Audit/FpcalcRunner.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Crescendarr.Core/Crescendarr.Core.csproj" />

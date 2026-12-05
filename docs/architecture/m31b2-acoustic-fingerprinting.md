@@ -1,6 +1,14 @@
 # M31b-2: opt-in acoustic fingerprinting (technical design, for review)
 
-**Status:** design approved in direction (review of 2026-12-04, decisions recorded in §8). Nothing here is implemented; fpcalc work starts only after M31b-1.1 (§6) is reviewed. Audit-only and recommendation-only. Write-enabled Crescendarr stays **NO-GO**; #72 and the other recovery blockers stay open.
+**Status:** design approved. **M31b-2a (process-isolation foundation) is implemented** in `FpcalcIsolation.cs` / `FpcalcRunner.cs`: validation, pins, runner, slot and the scanner rules of §4, with tests. Nothing in the plugin calls the runner yet (the scan proves `FPCALC_CALLERS 0`); staging, SMB I/O, similarity verdicts and the manual scan command come in later increments.
+
+**M31b-2a implementation notes:**
+- **Pins:** three distinct official fpcalc binaries cover six tarballs; glibc and musl builds ship the same static fpcalc. They are x64 `085a1adf…`, arm64 `bfcdd59a…` and arm `480b716d…`. CI re-derives them from every official 3.1.6.5079 Linux tarball.
+- **What isn't checked, and why:**
+  - Without P/Invoke (forbidden by §4), .NET can't read a file's owner or link count. Validation therefore relies on: no symlink, no group or world write on the file or its folder, executable, at most 64 MiB, and the pinned hash, rechecked immediately before each launch.
+  - A same-user attacker who can rewrite Lidarr's install folder already controls Lidarr itself.
+- **Descendants:** they are tracked from `/proc/<pid>/task/*/children` while fpcalc runs and killed afterwards. A descendant that escapes before it is seen and keeps the output open makes the runner **fail closed**: it records an `UnknownDescendant` that only a reboot or a manual clear removes.
+- **Scanner limits:** the scan can't prove that `FileName` comes from the validator; the C# type (`Launch` takes a `ValidatedExecutable`, which only `FpcalcLocator` can create) enforces that. Audit-only and recommendation-only. Write-enabled Crescendarr stays **NO-GO**; #72 and the other recovery blockers stay open.
 
 **Builds on:**
 - M31a: recording inventory and the single bounded storage worker;
@@ -55,86 +63,154 @@
 
 ## 2. fpcalc process isolation and cleanup
 
-### 2.1 Executable validation (once per run, before any process starts)
+### 2.1 Executable validation (`FpcalcLocator`; before every launch)
 
-1. **Exact path:** `Path.Combine(AppContext.BaseDirectory, "fpcalc")`, which is Lidarr's own install folder. There is no `PATH` lookup, no setting and no override. Windows and macOS are out of scope; this audit build targets Linux hosts and LSIO containers.
-2. **File checks:**
-   - it is a regular file: not a symlink, not a directory, and its link count is 1;
-   - it is **not writable by the Lidarr process user**, and neither is its directory, checked with `File.GetUnixFileMode` plus owner and group. In LSIO containers both belong to root; on a writable install the result is "fingerprinting unavailable: fpcalc location is writable".
-3. **Pinned hash:** the SHA-256 must be in a pinned allow-list of fpcalc binaries shipped in official Lidarr tarballs for the supported versions and architectures: x64 `085a1adf…` for 3.1.6.5079, plus the arm64, arm and musl equivalents, which are added from the official tarballs in CI. An unknown hash means **unavailable**, reported with the hash; nothing runs.
-4. **Version probe:** `-version` must print `fpcalc version 1.5.1`. This first launch is itself a full runner invocation (§2.2), so it gets the same limits.
-5. **Swap window:** the hash is computed on the worker thread, with the file opened read-only, immediately before each run, not once per Lidarr start. The time-of-check to time-of-use window is limited to the gap between hashing and `exec`, inside a root-owned folder Lidarr cannot write to (step 2).
+1. **Exact path, single production constructor:**
+   - The path is `Path.Combine(AppContext.BaseDirectory, "fpcalc")`, Lidarr's own install folder. There is no `PATH` lookup, setting or override. Linux only.
+   - **Production:** only `FpcalcLocator.ForLidarrInstall()`, which uses the frozen official pins. The general constructor is `internal`. In the shipped DLL the scan allows it only from `ForLidarrInstall`, and allows `ValidatedExecutable` construction only from `Locate` (§4).
+   - **Tests:** they compile the sources and inject their own folder and pins. Test injection never exists in the shipped DLL as a callable path.
+2. **Path checks** (no symlink anywhere):
+   - from `/` to the install folder, no directory may be a symlink, and none may be group- or world-writable **unless it is sticky** (as `/tmp` is);
+   - the file itself is not a symlink, not a directory or device, **1 byte to 64 MiB**, user-executable, and **not group- or world-writable**.
+3. **Special files:** st_size 0 also rejects FIFOs, devices and sockets *before anything is opened*, so a FIFO can't block the hash read.
+4. **Pinned hash:**
+   - the SHA-256 must be one of the **frozen** official pins (`FpcalcPins.Official`: x64, arm64 and arm, with glibc and musl identical), re-derived in CI from all six official 3.1.6.5079 tarballs;
+   - an unknown hash means **unavailable**, reported with the hash, and nothing runs;
+   - each pin carries `CalibratedForComparison`, which is true only for x64 (the build calibrated in §3.2a). Uncalibrated builds may be validated and launched in later increments, but **never feed similarity comparisons**.
+5. **Recheck before every launch:** validation is repeated immediately before every launch, so a substitution (different bytes or path) is refused before `exec`. The residual window between that hash and `exec` is §9.
+6. **Version probe:** `-version` must print `fpcalc version 1.5.1`. It goes through the same runner and limits.
 
-### 2.2 Launching (one exact site, `FpcalcRunner.Run`)
+**Trust model:**
+- **What is assumed:** the trust root is the pinned hash, plus the absence of symlinks and of group or world write on the whole path.
+- **What can't be checked:** without P/Invoke (forbidden, §4), .NET cannot read a file's **owner**, its **link count** or its file-type bits.
+  - So a folder **owned by Lidarr's own user** (typical for tarball installs) is accepted. Anyone who can write it as that user can already replace Lidarr's own DLLs, so this check adds no new trust boundary there.
+  - In **LSIO** images the install folder belongs to root and isn't writable by the `abc` user.
+- **Fail closed:** wherever a check cannot be made (unreadable mode, missing `/proc`, an exception), the result is unavailable.
 
-**`ProcessStartInfo` settings:**
-- `FileName` is the validated absolute path;
+### 2.2 Launching (`FpcalcRunner.Launch`, the one process site)
+
+**Entry points:** the runner exposes `Version(executable)` and `Fingerprint(executable, stagedFile, lengthSeconds)`. Both go through the private `Launch`, the only method allowed to touch `System.Diagnostics.Process`.
+
+**Staged input:**
+- it must be a file **directly** inside the staging root, named `<32 lowercase hex>.<ext>` (a random 128-bit name generated by the stager);
+- its extension must be one of `flac`, `mp3`, `ogg`, `opus`, `wav`, `aiff` or `m4a`;
+- it must not be a symlink, and its size must be 1 byte to 256 MiB;
+- the staging root itself must not be a symlink;
+- the run ID belongs in the staging ledger (§3.3), not in the name.
+
+**`ProcessStartInfo`:**
+- `FileName` is the validated path;
 - `UseShellExecute = false`;
-- `ArgumentList` only (never the `Arguments` string): `-raw -json -algorithm 2 -length <120|0> -ignore-errors <staged-path>`;
-- `<staged-path>` is generated by us and **unique per staging attempt**: `<AppData>/crescendarr-audit/fingerprint/staging/<runId>-<attemptGuid>.<ext>`. It is never reused, even after a crash or restart. It never contains a library file name, so there is no injection or leading-dash risk.
+- `ArgumentList` only: `-raw -json -algorithm 2 -length N -ignore-errors <staged>`;
+- the **child** environment is cleared, then `LC_ALL=C` is set. Lidarr's own process environment is never modified (tested);
+- `WorkingDirectory` is the staging root;
+- stdin is closed at once.
 
-**Environment and streams:**
-- environment cleared (`Environment.Clear()`), with only `LC_ALL=C` set;
-- `WorkingDirectory` is the staging folder;
-- stdin is redirected and closed immediately (or used as the data source, §3);
-- stdout and stderr are redirected.
+**Output and parsing:**
+- stdout is capped at **512 KiB** and stderr at **16 KiB**, read asynchronously with cancellation. Overflow kills the process.
+- JSON is parsed only after exit, and rejected unless `duration` is a finite number in (0, 24 h] and `fingerprint` is a non-empty array of 32-bit integers.
 
-**Bounded output:**
-- stdout and stderr are drained asynchronously into fixed buffers: **stdout up to 512 KiB** (a whole 20-minute track is about 120 KiB of raw JSON) and **stderr up to 16 KiB**;
-- exceeding either kills the process and the result is `Failed: oversized output`;
-- the JSON is parsed only after the process has exited.
+**Priority:** `PriorityClass = BelowNormal`, which is nice 10 on Linux (tested). It is best effort: failure never blocks the safety handling.
 
-**Priority:** after start, `PriorityClass = BelowNormal` (nice 10). Exactly one fpcalc process runs at a time (§2.4).
+### 2.3 Deadlines, termination and descendants
 
-**Hard timeout:**
-- 120 s window: **30 s** of wall time (measured: under 1 s of CPU per file);
-- whole-file mode: `min(120 s, 10 s + duration/4)`.
+**One monotonic deadline:**
+- the process's run time is `Timeout`: **30 s** in the defaults; whole-file mode will pass its own value;
+- killing, confirming termination of fpcalc **and every descendant**, and draining output all share **one** `CleanupAllowance` (**5 s**). It is never a fresh grace period per process.
 
-### 2.3 Cleanup on timeout, oversize or cancellation
+**Killing and confirmation:**
+- `Kill(entireProcessTree: true)`.
+- fpcalc's exit is confirmed with a bounded `WaitForExit`.
+- Each tracked descendant that is still the *same* process (same start time) is killed, and its **termination is confirmed through `/proc`**: confirmed absent, or the PID reused. **A kill request is never counted as termination.**
 
-1. **Kill:** `Process.Kill(entireProcessTree: true)`. fpcalc is a single static process with no children, but the tree kill is kept as defence in depth.
-2. **Grace period:** `WaitForExit` with a **5 s** grace period, then close the redirected streams so no read can hang on a pipe.
-3. **If it exited:** the slot is free and the staged file is deleted (§3.3).
-4. **If it did not exit:** the slot becomes **Unresolved** (§2.4).
+**Descendant tracking:**
+- Descendants are polled every 50 ms from `/proc/<pid>/task/*/children`, recursively through every known descendant on every pass, so late grandchildren are found. There is one final pass after fpcalc exits.
+- Limits: at most 64 tracked descendants and a depth of 16.
 
-**Reaping:** .NET reaps exited children through its SIGCHLD handling, so this adds no zombies of its own. A process that eventually returns from the kernel is reaped then.
+**Output pipes:** each drain ends as `Eof`, `Failed` or `Cancelled`. Containment needs **genuine EOF on both pipes**. A failed or cancelled read never produces fingerprint evidence and preserves the reservation, marked as an unknown descendant.
 
-### 2.4 The single slot and "never spawn while unresolved"
+**When something can't be confirmed, fail closed:**
 
-`FingerprintSlot` is a process-wide singleton with these states: `Idle`, `Running(pid, startTicks)` and `Unresolved(pid, startTicks, since)`.
-
-**Starting a process:**
-- only from `Idle`;
-- `Running` and `Unresolved` both refuse, with the reason "a previous fingerprint process has not exited". The run carries on with tags only, and fingerprint evidence for the remaining copies is `NotInspected`.
-
-**Becoming `Idle` again:** only when the tracked process has exited and been reaped, checked at the start of each run. The check is `Process.HasExited` while the handle is alive, otherwise `/proc/<pid>/stat`: absent, or a different start time, means gone.
-
-**Across restarts:** the slot is persisted to `fingerprint/slot.json` in AppData with:
-- `pid` and `startTicks` (field 22 of `/proc/<pid>/stat`, in clock ticks since boot);
-- `bootId` from `/proc/sys/kernel/random/boot_id`;
-- `pidNamespace`: the inode of `/proc/self/ns/pid`, as `readlink` shows it (`pid:[4026532xxx]`);
-- `exeSha256` of the validated fpcalc.
-
-On the first manual run after a restart, a persisted `Running`/`Unresolved` record is assessed in this order:
-
-| Check | Result |
+| Situation | Result |
 |---|---|
-| `bootId` differs from the current boot | **The machine rebooted**: every process of the old boot is gone, so the record clears |
-| `pidNamespace` differs from ours | **Can't be assessed.** We are in a new container or PID namespace, and the PID means nothing here. The old process may still be alive in the host's namespace, stuck on the share. **Stay `Unresolved`** and report "cannot confirm that an earlier fpcalc process ended (different PID namespace); clear by restarting the host or manually". Fail closed |
-| Same boot and namespace, and `/proc/<pid>` absent | Gone: clear |
-| Same boot and namespace, PID present, but start time or `exe` differs | PID reused by another process: the original is gone, so clear |
-| Same boot, namespace, start time and `exe` | Still alive: stay `Unresolved`, and report its `/proc` state (`D` = stuck in kernel I/O) |
+| fpcalc not confirmed exited | `Unresolved` |
+| A descendant not confirmed terminated | `Unresolved`, with its identity persisted |
+| Children unreadable, or the limits exceeded | `Unresolved`, recorded as an unknown descendant |
+| Output pipes still open after everything identified has ended | `OutputHeldOpen`, recorded as an unknown descendant |
 
-**Clearing manually:** an operator clears a stale `Unresolved` record that can't be confirmed only by deleting `fingerprint/slot.json` while Lidarr is stopped. The report says so, and Crescendarr never clears it by itself.
+**A process that exits before it can be identified (approved rule):** `-version` can exit, and be reaped by .NET, before its identity is read. A **confirmed** absence proves it has exited. It then counts as contained only if **both** output pipes reach genuine EOF; otherwise it fails closed. An **unreadable** identity is never treated this way: it fails closed.
 
-**Reporting:**
-- the state comes from `/proc/<pid>/stat` (`D` means stuck in kernel I/O) and is shown in the report and health message: "fingerprinting paused: process <pid> stuck in uninterruptible I/O since …";
-- there is **no automatic retry loop and no replacement process**;
-- the latch never stops tag inspection or the catalog phases.
+**Errors:**
+- **Before process creation**, any failure releases the reservation, because nothing can survive.
+- An `exec` failure (`Win32Exception`) is treated as nothing having run.
+- **Any other uncertainty after creation** may have started a process, so it preserves the reservation: start outcome unknown, identity not capturable, identity not persistable, or an unexpected exception.
+- **Cleanup:** handles are always disposed and drain tasks are cancelled. A process-wide counter proves that none accumulate (tested).
+
+### 2.4 The slot, the reservation and recovery
+
+**Atomic persistence contract (`ISlotStore`):**
+- **Operations:** `Read`, `TryCreate` (create-if-absent), and `TryReplace` / `TryDelete` (compare-and-swap on a version). Writes return their new version atomically and never re-read it.
+- **Reference store:** `InMemorySlotStore` gives exclusion inside one process only.
+- **Blocking prerequisite for M31b-2b:** a local AppData file store with the same guarantees **across processes**. It needs a new, reviewed, barrier-protected write site. Until it exists, operational fingerprinting must not be enabled.
+
+**Record (schema 3):**
+- `State`: one of `Launching`, `Running` or `Unresolved`;
+- `BootId`, `PidNamespace`, and the owner's real **`Uid`** (fpcalc and its descendants run as the same user);
+- **`Owner`**: the reserving Lidarr process (PID and start time), written **before** a process can be created;
+- `Fpcalc` (PID and start time) once published;
+- `Descendants`, `UnknownDescendant`;
+- the executable's path and hash, a reservation token, a timestamp and a reason.
+
+**Validation before any assessment:**
+- **These never clear automatically:** a record with any missing, malformed or incomplete field, an unknown namespace, an unsupported state or schema, or a structurally corrupt record.
+
+**`/proc` answers are three-valued:** each is present, **confirmed absent**, or unverifiable. Unverifiable covers permission, I/O, malformed data and a missing `/proc`. An executable path proves nothing, because exec, rename and deletion all change it, so it is never used to declare termination.
+
+**Finalized and interrupted lifecycles:** a run is **positively finalized** in exactly two ways:
+- a successful run **deletes** its record (compare-and-swap);
+- an unsuccessful one writes **one** `Unresolved` record atomically, holding every identity it knows, including surviving descendants.
+
+A `Launching` or `Running` record whose owner is gone is an **interrupted lifecycle**: a crash, or a failed final write. Descendants discovered in memory may never have been recorded, so such a record **never clears automatically**, even if the owner and fpcalc are confirmed gone. This is deliberately conservative recovery rather than a continuously updated descendant journal.
+
+**Automatic clearing happens only on:**
+1. a **verified different boot**; or
+2. a **finalized `Unresolved` record** on the same boot and PID namespace, whose fpcalc and every recorded descendant are **confirmed absent or verified reused** (same PID, different start time).
+
+**Procfs visibility (supported assumptions):**
+- *Confirmed absent* is trusted only when `/proc` can show the recorded processes:
+  - `/proc` is mounted **without `hidepid`** (the LSIO and Docker default, and tarball installs on a default host); or
+  - `hidepid` is set (for example systemd `ProtectProc=invisible`), but the recorded processes ran as **the current user**, whose processes are always visible to it. This holds for LSIO with a constant `PUID` and for a systemd service user.
+- **Otherwise absence cannot be established, so the record stays and fails closed:** a different UID under `hidepid` (for example a changed `PUID`), an unknown mount, or an unreadable UID.
+- Verified PID reuse (the PID visibly belongs to another process) remains valid evidence.
+- **Tested** under a real `hidepid=2` mount, as a non-root user, in a disposable container.
+
+**Everything else blocks:**
+- an unverifiable answer;
+- a different or unknown namespace;
+- an unknown descendant;
+- **a launch whose fpcalc was never published**, whether its owner is alive or gone. A crash, or a restart beside a stuck old Lidarr, can leave an unidentified fpcalc behind, so seeing no fpcalc proves nothing.
+
+**Overlapping instances:**
+- `TryCreate` makes exactly one reservation win (tested with 16 concurrent instances over 20 rounds).
+- A second Lidarr instance never clears the first's reservation while that owner lives, nor after it disappears without publishing fpcalc.
+
+**Manual recovery (approved two-phase procedure, implemented in M31b-2b.1):**
+1. **Read-only inspection.** The report lists every recorded identity (owner, fpcalc, descendants: PID, start time, UID, boot, namespace), the record's state and reason, and its **reservation token and store version**.
+2. **Explicit offline recovery.** With Lidarr stopped, the operator confirms that **every earlier owner and recorded process has terminated**, or that the host has rebooted. The clear is bound to the **exact reservation token and version**, so a record that changed in the meantime is not touched.
+
+There is no "force clear" button, no automatic termination of unrelated processes, and no automatic deletion of retained staged files. A **verified reboot remains the preferred recovery** for unidentifiable processes.
+
+The rules below also apply to manual recovery. It must be done by an operator who has **confirmed that every recorded process has terminated**: the owner, fpcalc and each descendant, by PID and start time, or that the host has rebooted. **Stopping the current Lidarr is not enough**, because an earlier owner can survive beside it.
+- The report lists every recorded identity for that purpose.
+- The command or procedure that clears the record, with that confirmation, belongs to M31b-2b. Crescendarr never clears such a record by itself.
+
+**Reporting:** the state comes from `/proc/<pid>/stat` (`D` means stuck in kernel I/O). There is no automatic retry loop and no replacement process, and the latch never stops tag inspection or the catalog phases.
 
 ### 2.5 Lidarr's command thread
 
-Fingerprinting runs inside the existing `CrescendarrRecordingInventory` command:
+Fingerprinting runs **only** inside the separate manual command `CrescendarrFingerprintScan` (§1), which an operator starts. **The scheduled `CrescendarrRecordingInventory` never starts fingerprinting, staging or an fpcalc process.** It only reads the fingerprint cache to display earlier results with their date. The audit scan enforces this: `FpcalcRunner` may be called only from the manual command's handler (§4).
+
+Inside the manual command:
 - staging reads go through the **existing single storage worker** (`BoundedProbe.RunJob`);
 - `FpcalcRunner` waits are bounded by the per-file timeout **and** the remaining run budget, using the same `min(perFile, remaining)` rule as the M31b-1 fix.
 
@@ -242,7 +318,7 @@ Two things can still hold a staged file:
 
 A file either of them may still hold is **never deleted, truncated, reopened or reused**.
 
-**Unique paths.** Every staging attempt gets a new path (`<runId>-<attemptGuid>.<ext>`, §2.2). A retry or a later run never writes to an earlier attempt's path, so a still-blocked worker can never interleave writes with a new attempt.
+**Unique paths.** Every staging attempt gets a new path (`<32 hex>.<ext>`, a random 128-bit name; the run ID is kept in the ledger, §2.2). A retry or a later run never writes to an earlier attempt's path, so a still-blocked worker can never interleave writes with a new attempt.
 
 **Ownership ledger.** `fingerprint/staging-ledger.json` (AppData, written through the barrier site) has one entry per attempt:
 - `path`, `runId`, `createdUtc`;
@@ -266,7 +342,15 @@ A file either of them may still hold is **never deleted, truncated, reopened or 
 
 Clean-up runs at the start and end of each manual scan, through the barrier site. Each deletion is recorded in the report.
 
-**Across restarts.** A Lidarr restart ends the worker thread, so a `Worker` owner whose `runId` belongs to a previous process instance clears once the process instance has changed. The **process** owners still go through the §2.4 checks. Files left by an unconfirmable owner stay, and the report shows them: "staging file kept: an earlier fpcalc process could not be confirmed ended".
+**Across restarts.** A new process-instance ID does **not** prove that the old one has gone. A Lidarr process blocked in kernel CIFS I/O can survive a "restart" that started a new instance beside it, for example a supervisor that respawns, or a container restart while the old PID namespace lingers. So **every** owner is verified the same way:
+- a `Worker` owner is recorded with **the Lidarr process's own** identity (`pid`, `startTicks`, `bootId`, `pidNamespace`, `exe`), written when the attempt starts;
+- a `Process` owner is recorded with fpcalc's identity.
+
+The owner clears only when the §2.4 checks prove that process is gone:
+- a **different boot ID**; or
+- the **same boot and the same PID namespace**, and either `/proc/<pid>` is absent or it now belongs to a different start time or `exe`.
+
+A **different PID namespace** can't be checked, so the owner stays and the file is kept (fail closed). Files left by an unconfirmable owner stay, count against the staging quota, and the report shows them: "staging file kept: its earlier owner (Lidarr or fpcalc, pid …) could not be confirmed ended; clear manually with Lidarr stopped".
 
 **Space.** Kept files count against a staging quota: **512 MiB of retained staging files**. While retained files exceed it, no new staging attempt starts: `NotInspected: staging space held by unresolved attempts`. A stuck share therefore can't fill AppData by repeated runs.
 
@@ -279,20 +363,21 @@ Clean-up runs at the start and end of each manual scan, through the barrier site
 - A file held open by a separate test process: it is kept even after its ledger owner is `None`.
 - The quota: retained files at the limit block new attempts.
 
-## 4. Audit DLL scan: deny by default, one exact exception
+## 4. Audit DLL scan: deny by default, one exact exception (implemented in M31b-2a)
 
-These rules are added to `tools/audit-scan`, each with a deliberately violating fixture DLL in CI that must **fail** the scan.
+The rules are structural IL checks (§9), each proven by a deliberately violating fixture in CI (`tools/audit-scan/fixtures`: 26 violating cases and 2 compliant ones).
 
-1. **Process use:** any reference to `System.Diagnostics.Process`, `ProcessStartInfo` or `Process.Start` overloads, outside the exact site `NzbDrone.Core.Plugins.Crescendarr.FpcalcRunner::Run` and its compiler-generated closures, is a violation.
-2. **Inside that site:**
-   - forbidden: `ProcessStartInfo.set_Arguments` (the string form), the static `Process.Start(string…)` overloads, and `set_UseShellExecute` unless the preceding IL is `ldc.i4.0`;
-   - required: `get_ArgumentList`, `Kill(bool)` and `WaitForExit`;
-   - `set_FileName` may only take the value returned by `FpcalcLocator::ValidatedPath`.
-3. **No P/Invoke:** any `ImplMap` (`DllImport` or `LibraryImport`) entry in the audit DLL is a violation, so `fork`, `exec` and `posix_spawn` can't be reached another way.
-4. **No reflection around the rules:** any string literal naming `System.Diagnostics.Process`, `ProcessStartInfo`, `Assembly.Load*` or `Activator.CreateInstance` with a type name is a violation.
-5. **Report:** the scan output lists the single allowed process site explicitly (`PROCESS_SITE FpcalcRunner::Run (allowed: fpcalc only)`), so reviewers see it.
-
-Nothing else is relaxed. The filesystem-mutator rule stays as it is, with the staging writer as an existing barrier site.
+1. **One process site:**
+   - any call on `System.Diagnostics.Process` or `ProcessStartInfo` outside `NzbDrone.Core.Plugins.Crescendarr.FpcalcRunner::Launch` (and its closures and local functions) is a violation;
+   - **forbidden in the site:** the static `Process.Start`, the `Arguments` string, `ProcessStartInfo(string…)`, `UseShellExecute` other than a constant `false`, `Verb`, `UserName`, `Password` or `Domain`, an unbounded `WaitForExit()` or `WaitForExitAsync`, and any `Kill` other than `Kill(true)`;
+   - **required in the site:** `ArgumentList`, `get_Environment` **immediately followed by `Clear`**, a bounded `WaitForExit(timeout)`, `Kill(true)` and `PriorityClass`.
+2. **Callers:** only `CrescendarrFingerprintScanExecutor`, the future manual handler, may call `FpcalcRunner`.
+   - **Indirect paths:** any method that can reach the runner through direct call edges, *including through that handler*, is a violation. A scheduled inventory calling the handler therefore fails.
+   - **Handler interfaces:** the handler may implement only Lidarr's `IExecute<T>`, so it can't be entered through an interface.
+   - **Today:** `FPCALC_CALLERS 0` and `FPCALC_REACHABLE_FROM 0`, and M25 asserts both.
+3. **Factories:** `FpcalcLocator` may be constructed only in `ForLidarrInstall`, and `ValidatedExecutable` only in `Locate`.
+4. **No native code or loading:** P/Invoke (`DllImport` and `LibraryImport`), `calli` and function pointers, `NativeLibrary`, `Marshal.GetDelegateForFunctionPointer`, `Type.GetType`, `Activator.CreateInstance`, `Assembly.Load*`, reflective `Invoke`, and string literals naming process types or shells.
+5. **Report:** the scan prints `PROCESS_SITE`, `FPCALC_CALLERS` and `FPCALC_REACHABLE_FROM`. The writer build stays rejected (positive control).
 
 ## 5. Evidence rules (experimental until §7 is met)
 
@@ -410,3 +495,40 @@ This is a small, separate fix that goes first.
 5. **M31b-1.1 first,** in its own small PR (§6).
 
 Second review corrections: the prefix rule is now a calibrated item-count rule, not fpcalc's JSON duration (§3.2a); the FLAC corruption profile guard (§3.2a); staging ownership and clean-up during blocked reads (§3.3). Refinements added at review: prefix decode validation (§3.2a), boot-ID and PID-namespace checks on slot recovery (§2.4), simulated unresolved-process tests in ordinary CI with real D-state tests only in an isolated disposable environment (§7.1), and strict accounting of share bytes read (§3.2b).
+
+## 9. M31b-2a guarantees and limits (what is proven, and what is not)
+
+**Structural, not runtime.** The audit scan (§4) checks the compiled IL. It checks direct call edges, delegate creation and constants, the only allowed process site, the required calls in it (a child environment `Clear`, a bounded `WaitForExit`, `Kill(true)` and `PriorityClass`), the factory-only constructors, and transitive reachability of the runner. It is **not a sandbox**. Virtual or interface dispatch, reflection beyond the denied APIs, and Lidarr's own code are outside what a metadata scan can see. The runtime behaviour is proven by the specs, not by the scan.
+
+**Not bounded by managed code:**
+- `Process.Start` (fork and exec);
+- the pre-launch hash of fpcalc;
+- `/proc` reads;
+- the slot store.
+
+The M31b-2b integration must call the runner on a dedicated worker with a caller-side deadline, like `BoundedProbe`, with fpcalc, the staging folder and the slot store on **local** storage. AppData on network storage already makes fingerprinting unavailable (§3.1).
+
+**Descendant containment is not complete:**
+- **Polling:** `/proc/<pid>/task/*/children` polling every 50 ms can miss a process that double-forks and is reparented between two polls.
+- **Tree kill:** `Kill(entireProcessTree: true)` only reaches processes still linked to the tree.
+- **Session escape:** a descendant that calls `setsid`, closes its inherited output and escapes before it is seen can't be detected without kernel support. That would need cgroups or a subreaper, both unavailable without P/Invoke.
+- **What is caught:** escapes that keep fpcalc's output open (they fail closed as `OutputHeldOpen`) and every descendant that is seen.
+- **Main mitigation:** the pinned official fpcalc is a static binary that never forks, so any descendant at all is already treated as abnormal.
+
+**Residual windows:**
+- **Hash to exec:** between the last hash check and `exec` (microseconds), within a folder the trust model above covers.
+- **Crash before reservation:** a crash between `TryCreate` and process creation leaves a `Launching` record that needs manual recovery. This is deliberate, because we fail closed.
+- **D-state:** a real kernel stall is simulated in ordinary CI. A real stall test belongs only in an isolated, disposable environment (§7.1).
+
+**Review decisions (2026-12-05) for what follows M31b-2a:**
+- **M31b-2b is split** into two separately reviewed increments:
+  - **M31b-2b.1**: the persistent reservation store, cross-process exclusion and recovery;
+  - **M31b-2b.2**: bounded audio staging and SMB safety.
+- **Persistent store (M31b-2b.1), approved in principle together with one narrowly scoped barrier-protected write site:**
+  - **Required properties:** atomic creation, compare-and-swap, durable versioning, crash-safe updates and conservative failure behaviour.
+  - **Locking to investigate:** OS-backed file locking on a lock file with a stable inode, plus in-process synchronization. A lock file merely existing is not sufficient.
+  - **No fallback:** the in-memory store must never be available as a production fallback.
+- **Descendant containment** is accepted with the documented polling limits under the pinned, non-forking executable. There will be no P/Invoke, no new executable sites and no general sandbox.
+- **File metadata:** the owner and link-count limits are accepted for this inactive foundation, keeping the installation trust assumptions and pinned hashes.
+- **Genuine D-state testing** is mandatory before operational approval, and only in a fresh disposable environment.
+- **Open M31b-2b requirement:** investigate whether the pinned fpcalc (with FFmpeg 4.4 inside) can follow external references or attempt network access for malformed or misleadingly named local inputs (for example playlists or reference containers). A local input path alone is not proof of local-only decoder I/O.

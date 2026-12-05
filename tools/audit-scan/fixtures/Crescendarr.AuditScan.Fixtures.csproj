@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- M31b-2a: INTENTIONALLY VIOLATING assemblies for the audit scanner. Built once per case with -p:FixtureCase=NAME;
+       run_fixtures.py asserts the scanner rejects every violating case and accepts the two compliant ones.
+       Never packaged, never loaded, never executed. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <IsPackable>false</IsPackable>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <NoWarn>$(NoWarn);CS0168;CS0219;CS8321;CA1031;CA1303;CA1822;CA2000;CA2101;CA5392;SYSLIB1054</NoWarn>
+    <DefineConstants>$(DefineConstants);$(FixtureCase)</DefineConstants>
+  </PropertyGroup>
+</Project>

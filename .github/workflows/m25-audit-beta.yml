@@ -78,7 +78,11 @@ jobs:
             echo "The scan did not reject the WRITER build: it cannot be trusted" >&2; exit 1
           fi
           echo "WRITER_BUILD_REJECTED $(grep -c '^VIOLATION' "${RUNNER_TEMP}/writer-scan.txt") violations (positive control)" | tee -a "$GITHUB_STEP_SUMMARY"
-          grep -E 'AUDIT_SCAN|FILE_MUTATOR' "${RUNNER_TEMP}/audit-scan.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E 'AUDIT_SCAN|FILE_MUTATOR|PROCESS_SITE|FPCALC_CALLERS' "${RUNNER_TEMP}/audit-scan.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+          # M31b-2a: exactly one process site (fpcalc), and nothing in this build may start it (no operational scan yet).
+          grep -qx 'PROCESS_SITE NzbDrone.Core.Plugins.Crescendarr.FpcalcRunner::Launch (the only allowed process site: fpcalc)' "${RUNNER_TEMP}/audit-scan.txt"
+          grep -qx 'FPCALC_CALLERS 0' "${RUNNER_TEMP}/audit-scan.txt"
+          grep -qx 'FPCALC_REACHABLE_FROM 0' "${RUNNER_TEMP}/audit-scan.txt"
       - name: Package twice and require byte-identical candidate zips
         shell: bash
         run: |
