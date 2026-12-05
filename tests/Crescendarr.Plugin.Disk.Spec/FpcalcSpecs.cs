@@ -90,6 +90,8 @@ internal static class FpcalcSpecs
 
         public void Fake(string body, string shebang = "#!/bin/sh")
         {
+            // The runner starts fpcalc in "/" (never the staging folder), so fakes get the staging path written in.
+            body = body.Replace("$PWD", Staging, StringComparison.Ordinal);
             File.WriteAllText(Fpcalc, shebang + "\n" + body + "\n");
             File.SetUnixFileMode(Fpcalc, Rx);
             Pins[Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Fpcalc))).ToLowerInvariant()] = new FpcalcPin("test fake", false);
@@ -520,7 +522,7 @@ internal static class FpcalcSpecs
     {
         if (!Linux("arguments")) return;
         using var box = new Sandbox();
-        box.Fake("for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$PWD/args.txt\"\n/usr/bin/env > \"$PWD/env.txt\"\n/bin/sleep 0.3\n/bin/cat /proc/$$/stat > \"$PWD/stat.txt\"\n" + GoodJson);
+        box.Fake("for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$PWD/args.txt\"\n/usr/bin/env > \"$PWD/env.txt\"\n/bin/sleep 0.3\n/bin/cat /proc/$$/stat > \"$PWD/stat.txt\"\n/bin/readlink /proc/$$/cwd > \"$PWD/cwd.txt\"\n" + GoodJson);
         Environment.SetEnvironmentVariable("CRESCENDARR_SPEC_MARKER", "lidarr-secret");
         try
         {
@@ -535,6 +537,7 @@ internal static class FpcalcSpecs
             var stat = File.ReadAllText(Path.Combine(box.Staging, "stat.txt"));
             var nice = stat[(stat.LastIndexOf(')') + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries)[16];
             Check(nice == "10", "the child runs at below-normal priority (nice 10), got " + nice);
+            Check(File.ReadAllText(Path.Combine(box.Staging, "cwd.txt")).Trim() == "/", "the child starts in \"/\", never the staging folder (vfork + chdir hazard)");
         }
         finally
         {
