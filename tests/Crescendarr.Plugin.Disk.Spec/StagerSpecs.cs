@@ -20,6 +20,7 @@ internal static class StagerSpecs
         ("M31b-2b.2 staging: a failed ledger write creates no file", LedgerFailure),
         ("M31b-2b.2 cleanup: files held open (this or another process), symlinks and concurrent releases are handled conservatively", Cleanup),
         ("M31b-2b.2 recovery: crashes before/after ownership publication, live or unverifiable owners, reboot, corrupt ledger", Recovery),
+        ("M31b-2b.2 unverifiable host: a same-uid process with unreadable descriptors (e.g. systemd's sd-pam) means nothing is deleted", UnverifiableHost),
     };
 
     private static void Check(bool condition, string message)
@@ -126,6 +127,7 @@ internal static class StagerSpecs
 
     private static void EndToEnd()
     {
+        if (!Verifiable()) return;
         if (!Linux("staging end to end")) return;
         using var env = new Env();
         var run = env.Run();
@@ -165,6 +167,7 @@ internal static class StagerSpecs
 
     private static void Formats()
     {
+        if (!Verifiable()) return;
         if (!Linux("formats")) return;
         using var env = new Env();
         var run = env.Run();
@@ -217,6 +220,7 @@ internal static class StagerSpecs
 
     private static void Mp4External()
     {
+        if (!Verifiable()) return;
         if (!Linux("mp4 external")) return;
         using var env = new Env();
         var run = env.Run();
@@ -230,6 +234,7 @@ internal static class StagerSpecs
 
     private static void NeverReturns()
     {
+        if (!Verifiable()) return;
         if (!Linux("never returns")) return;
         using var env = new Env();
         var run = env.Run();
@@ -266,6 +271,7 @@ internal static class StagerSpecs
 
     private static void ChangesDuringStaging()
     {
+        if (!Verifiable()) return;
         if (!Linux("changes")) return;
         using var env = new Env();
         var run = env.Run();
@@ -287,6 +293,7 @@ internal static class StagerSpecs
 
     private static void Budget()
     {
+        if (!Verifiable()) return;
         if (!Linux("budget")) return;
         using var env = new Env();
         var run = env.Run();
@@ -340,15 +347,15 @@ internal static class StagerSpecs
 
     private static void Cleanup()
     {
+        if (!Verifiable()) return;
         if (!Linux("cleanup")) return;
         using var env = new Env();
         var run = env.Run();
         var stager = env.Stager();
         var staged = stager.Stage(run, env.Candidate("t.wav", Wave(30), 30_000), new StagingBudget(StagingPolicy.DefaultRunReadBudget), 0, PerChunk, Forever);
-        if (AudioStager.OpenHolders(staged.StagedPath!) != 0) Console.WriteLine("  DIAG " + Diagnose());
         using (File.OpenRead(staged.StagedPath!))
         {
-            Check(AudioStager.OpenHolders(staged.StagedPath!) >= 1, "an open handle in this process is seen: " + Diagnose());
+            Check(AudioStager.OpenHolders(staged.StagedPath!) >= 1, "an open handle in this process is seen");
             Check(!stager.Release(run, staged.AttemptId!, env.View) && File.Exists(staged.StagedPath), "a file still open is never deleted");
         }
 
@@ -372,6 +379,50 @@ internal static class StagerSpecs
         var results = new bool[2];
         Parallel.For(0, 2, i => results[i] = env.Stager().Release(run, staged.AttemptId!, env.View));
         Check(results.Count(r => r) == 1 && !File.Exists(staged.StagedPath), "two concurrent releases: exactly one succeeds, the file is deleted once");
+    }
+
+    private static bool? verifiable;
+
+    /// <summary>
+    /// Can this host prove a staged file is unheld? Not if a process acting as our user has an unreadable descriptor table
+    /// (systemd's non-dumpable "(sd-pam)" on hosts with a user manager, e.g. GitHub runners). Then the deletion-dependent
+    /// specs are skipped HERE (they run in the clean containerized lane of m31b2a-fpcalc-isolation.yml, which fails if it
+    /// ever reports this) and UnverifiableHost asserts the conservative behaviour instead.
+    /// </summary>
+    private static bool Verifiable()
+    {
+        if (verifiable == null)
+        {
+            if (!OperatingSystem.IsLinux()) return false;
+            var probe = Path.Combine(Path.GetTempPath(), "crescendarr-verify-" + Guid.NewGuid().ToString("N"));
+            File.WriteAllBytes(probe, new byte[1]);
+            verifiable = AudioStager.OpenHolders(probe) == 0;
+            File.Delete(probe);
+            if (verifiable == false) Console.WriteLine("  (CLEANUP_UNVERIFIABLE on this host: " + Diagnose() + ")");
+        }
+
+        if (verifiable == false) Console.WriteLine("  (skipped here: cleanup is unverifiable on this host; runs in the containerized lane)");
+        return verifiable.Value;
+    }
+
+    private static void UnverifiableHost()
+    {
+        if (!Linux("unverifiable host")) return;
+        if (Verifiable())
+        {
+            Console.WriteLine("  (this host can verify cleanup; the conservative path is covered by the held-open specs)");
+            return;
+        }
+
+        using var env = new Env();
+        var run = env.Run();
+        var staged = env.Stager().Stage(run, env.Candidate("t.wav", Wave(30), 30_000), new StagingBudget(StagingPolicy.DefaultRunReadBudget), 0, PerChunk, Forever);
+        Check(staged.Status == StagingStatus.Staged, "staging itself works");
+        Check(!env.Stager().Release(run, staged.AttemptId!, env.View) && File.Exists(staged.StagedPath), "an unverifiable host never deletes a staged file");
+        Check(FingerprintSlot.Deserialize(env.Store.Read().Text!)!.Attempts.Count == 1 && !env.Slot.Release(run), "it stays recorded and the run cannot release the slot");
+        var refused = env.Stager().Stage(run, env.Candidate("bad.m4a", Mp4WithDref(0), 30_000), new StagingBudget(StagingPolicy.DefaultRunReadBudget), 0, PerChunk, Forever);
+        Check(refused.Status == StagingStatus.NotInspected && refused.Detail.Contains("kept and recorded", StringComparison.Ordinal) &&
+              FingerprintSlot.Deserialize(env.Store.Read().Text!)!.Attempts.Count == 2, "a discarded attempt is kept AND recorded (bounded by the retained quota), never lost");
     }
 
     /// <summary>Test diagnostics: which same-filesystem-uid processes have unreadable descriptor tables, and why.</summary>
@@ -424,6 +475,7 @@ internal static class StagerSpecs
 
     private static void Recovery()
     {
+        if (!Verifiable()) return;
         if (!Linux("recovery")) return;
 
         // 1. Crash AFTER ownership publication and file creation: an earlier Lidarr owns the record and its file.
