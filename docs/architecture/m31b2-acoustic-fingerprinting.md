@@ -134,7 +134,9 @@ On the first manual run after a restart, a persisted `Running`/`Unresolved` reco
 
 ### 2.5 Lidarr's command thread
 
-Fingerprinting runs inside the existing `CrescendarrRecordingInventory` command:
+Fingerprinting runs **only** inside the separate manual command `CrescendarrFingerprintScan` (§1), which an operator starts. **The scheduled `CrescendarrRecordingInventory` never starts fingerprinting, staging or an fpcalc process.** It only reads the fingerprint cache to display earlier results with their date. The audit scan enforces this: `FpcalcRunner` may be called only from the manual command's handler (§4).
+
+Inside the manual command:
 - staging reads go through the **existing single storage worker** (`BoundedProbe.RunJob`);
 - `FpcalcRunner` waits are bounded by the per-file timeout **and** the remaining run budget, using the same `min(perFile, remaining)` rule as the M31b-1 fix.
 
@@ -266,7 +268,15 @@ A file either of them may still hold is **never deleted, truncated, reopened or 
 
 Clean-up runs at the start and end of each manual scan, through the barrier site. Each deletion is recorded in the report.
 
-**Across restarts.** A Lidarr restart ends the worker thread, so a `Worker` owner whose `runId` belongs to a previous process instance clears once the process instance has changed. The **process** owners still go through the §2.4 checks. Files left by an unconfirmable owner stay, and the report shows them: "staging file kept: an earlier fpcalc process could not be confirmed ended".
+**Across restarts.** A new process-instance ID does **not** prove that the old one has gone. A Lidarr process blocked in kernel CIFS I/O can survive a "restart" that started a new instance beside it, for example a supervisor that respawns, or a container restart while the old PID namespace lingers. So **every** owner is verified the same way:
+- a `Worker` owner is recorded with **the Lidarr process's own** identity (`pid`, `startTicks`, `bootId`, `pidNamespace`, `exe`), written when the attempt starts;
+- a `Process` owner is recorded with fpcalc's identity.
+
+The owner clears only when the §2.4 checks prove that process is gone:
+- a **different boot ID**; or
+- the **same boot and the same PID namespace**, and either `/proc/<pid>` is absent or it now belongs to a different start time or `exe`.
+
+A **different PID namespace** can't be checked, so the owner stays and the file is kept (fail closed). Files left by an unconfirmable owner stay, count against the staging quota, and the report shows them: "staging file kept: its earlier owner (Lidarr or fpcalc, pid …) could not be confirmed ended; clear manually with Lidarr stopped".
 
 **Space.** Kept files count against a staging quota: **512 MiB of retained staging files**. While retained files exceed it, no new staging attempt starts: `NotInspected: staging space held by unresolved attempts`. A stuck share therefore can't fill AppData by repeated runs.
 
