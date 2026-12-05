@@ -87,7 +87,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var readings = new Dictionary<int, TagReading>();
             var notes = new List<string>();
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            int reads = 0, hits = 0, failures = 0, changed = 0;
+            int reads = 0, hits = 0, failures = 0, changed = 0, uncertain = 0;
             var availabilityChanges = new Dictionary<int, Availability>();
             var exhausted = false;
             var readBudgetHit = false;
@@ -165,6 +165,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     continue;
                 }
 
+                if (outcome.Reading.Status == InspectionStatus.StorageUnavailable)
+                {
+                    // Unknown, never missing: no read counted, the cache entry kept, the copy no longer 'Available'.
+                    uncertain++;
+                    failures++;
+                    continue;
+                }
+
                 if (outcome.Reading.FromCache) hits++;
                 else reads++;
                 if (outcome.Reading.Status != InspectionStatus.Read) failures++;
@@ -173,6 +181,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             if (readBudgetHit) notes.Add($"read budget ({readBudget} files per run) reached: some candidates keep their previous evidence or stay not inspected");
+            if (uncertain > 0) notes.Add($"{uncertain} file(s) could not be checked (filesystem error, unreachable or possibly unmounted folder): storage state unknown, never treated as missing");
             if (changed > 0) notes.Add($"{changed} file(s) changed since Lidarr's record or during inspection: no evidence kept, sent to review");
             return new InspectionReport(readings, candidates.Count, reads, hits, failures, exhausted, _worker.Stuck, notes, availabilityChanges, changed);
         }
@@ -182,13 +191,74 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private static JobOutcome ChangedOutcome(string detail, Availability availability) =>
             new JobOutcome(new TagReading(InspectionStatus.Changed, null, null, null, null, 0, false, detail), null, true, false, availability);
 
+        /// <summary>Storage could not say: never 'Missing'. The cache entry is kept (nothing is known to have changed).</summary>
+        private static JobOutcome UncertainOutcome(string detail) =>
+            new JobOutcome(new TagReading(InspectionStatus.StorageUnavailable, null, null, null, null, 0, false, detail), null, false, false, Availability.Unavailable);
+
+        private enum Presence { Present, ConfirmedMissing, Uncertain, NotAFile }
+
+        private sealed record Stat(Presence Presence, long Size, long ModifiedTicks, string Detail);
+
+        /// <summary>
+        /// Review fix: FileInfo.Exists == false does NOT prove a file is missing (access denied, I/O error, a disconnected or
+        /// unmounted share all look the same). A file is CONFIRMED missing only when the OS says "not found" for the file itself
+        /// AND its folder is reachable, lists without error and still has other entries (an empty folder may be an unmounted
+        /// mount point). Every other case is Uncertain: storage state unknown.
+        /// </summary>
+        private static Stat StatFile(string path)
+        {
+            switch (Disk.Probe(path))
+            {
+                case Disk.PathState.Error:
+                    return new Stat(Presence.Uncertain, 0, 0, "filesystem error (access denied, I/O error or disconnected share): storage state unknown");
+                case Disk.PathState.Directory:
+                    return new Stat(Presence.NotAFile, 0, 0, "the path is now a directory");
+                case Disk.PathState.Absent:
+                    return ConfirmAbsent(path);
+            }
+
+            try
+            {
+                var info = new FileInfo(path);
+                return new Stat(Presence.Present, info.Length, info.LastWriteTimeUtc.Ticks, null);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return new Stat(Presence.Uncertain, 0, 0, "could not read size or modification time (" + error.GetType().Name + "): storage state unknown");
+            }
+        }
+
+        private static Stat ConfirmAbsent(string path)
+        {
+            var folder = Path.GetDirectoryName(path);
+            if (string.IsNullOrEmpty(folder) || Disk.Probe(folder) != Disk.PathState.Directory)
+                return new Stat(Presence.Uncertain, 0, 0, "not found, and its folder is not reachable: storage state unknown (possibly unmounted or disconnected)");
+            try
+            {
+                using var entries = Directory.EnumerateFileSystemEntries(folder).GetEnumerator();
+                return entries.MoveNext()
+                    ? new Stat(Presence.ConfirmedMissing, 0, 0, "not found, while its folder is reachable and lists other entries")
+                    : new Stat(Presence.Uncertain, 0, 0, "not found, and its folder is empty: storage state unknown (possibly an unmounted share)");
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return new Stat(Presence.Uncertain, 0, 0, "not found, and its folder could not be listed (" + error.GetType().Name + "): storage state unknown");
+            }
+        }
+
         /// <summary>Runs ON the worker thread: stat, then cache hit or (budget permitting) a tag read.</summary>
         private JobOutcome Job(InspectionCandidate candidate, CacheEntry cached, bool allowRead)
         {
-            var info = new FileInfo(candidate.Path);
-            if (!info.Exists) return ChangedOutcome("file no longer present at inspection time", Availability.Missing);
-            var size = info.Length;
-            var modified = info.LastWriteTimeUtc.Ticks;
+            var before = StatFile(candidate.Path);
+            switch (before.Presence)
+            {
+                case Presence.Uncertain: return UncertainOutcome(before.Detail);
+                case Presence.ConfirmedMissing: return ChangedOutcome("file no longer present at inspection time: " + before.Detail, Availability.Missing);
+                case Presence.NotAFile: return ChangedOutcome(before.Detail, Availability.SizeMismatch);
+            }
+
+            var size = before.Size;
+            var modified = before.ModifiedTicks;
 
             // M31b-1.1: the inventory was built on Lidarr's recorded size (and M31a's probe confirmed it). A different size now
             // means the file changed in between: no tag read, no cache answer, and its availability is downgraded.
@@ -201,11 +271,17 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var reading = _readTags(candidate.Path);
 
             // Re-stat: a file replaced or rewritten while it was being read gives evidence about neither version.
-            var after = new FileInfo(candidate.Path);
-            if (!after.Exists) return ChangedOutcome("file disappeared while it was being read", Availability.Missing);
-            if (after.Length != size || after.LastWriteTimeUtc.Ticks != modified)
+            var after = StatFile(candidate.Path);
+            switch (after.Presence)
+            {
+                case Presence.Uncertain: return UncertainOutcome("after the read: " + after.Detail);
+                case Presence.ConfirmedMissing: return ChangedOutcome("file disappeared while it was being read: " + after.Detail, Availability.Missing);
+                case Presence.NotAFile: return ChangedOutcome("after the read: " + after.Detail, Availability.SizeMismatch);
+            }
+
+            if (after.Size != size || after.ModifiedTicks != modified)
                 return ChangedOutcome("size or modification time changed while the file was being read",
-                    after.Length != candidate.ExpectedSize ? Availability.SizeMismatch : Availability.Unavailable);
+                    after.Size != candidate.ExpectedSize ? Availability.SizeMismatch : Availability.Unavailable);
             var entry = new CacheEntry
             {
                 Path = candidate.Path, Size = size, ModifiedTicks = modified, Status = reading.Status.ToString(), RecordingId = reading.RecordingId,

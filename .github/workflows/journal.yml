@@ -22,6 +22,8 @@ on:
       - 'tests/Crescendarr.Journal.Spec/**'
       - 'tests/Crescendarr.Plugin.Disk.Spec/**'
       - 'src/Crescendarr.Lidarr.Plugin/Disk.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/AudioEvidenceInspector.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/BoundedProbe.cs'
       - 'Directory.Build.props'
       - 'global.json'
       - '.github/workflows/journal.yml'

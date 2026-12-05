@@ -34,6 +34,7 @@ internal static class Program
             ("M31b inspector: an interrupted run keeps prior cache entries; a policy change invalidates everything", InspectInterruptedAndPolicy),
             ("M31b-1.1: a size differing from Lidarr's record is never read or answered from the cache; availability is downgraded", InspectSizeDiffersFromRecord),
             ("M31b-1.1: a file changed, grown, retouched or deleted WHILE being read keeps no evidence and is not cached", InspectChangedDuringRead),
+            ("M31b-1.1 (review fix): only a CONFIRMED absence is Missing; unreachable, empty or erroring folders are unknown storage", InspectMissingVersusUnknown),
             ("M31b inspector (review fix): the run's total deadline bounds every wait; a budget cut is not 'storage unavailable' and queues nothing", InspectTotalDeadline),
         };
         var failed = 0;
@@ -489,5 +490,76 @@ internal static class Program
         Check(report.AvailabilityChanges[3] == Crescendarr.Core.Recordings.Availability.Missing, "deleted during the read: Missing");
         Check(report.Readings[4].Status == Crescendarr.Core.Recordings.InspectionStatus.Read && report.AvailabilityChanges.Count == 3, "the untouched file reads normally");
         Check(cache.Entries.Keys.SequenceEqual(new[] { "4" }), "nothing read from a changing file is cached");
+    }
+
+    private static void InspectMissingVersusUnknown()
+    {
+        var dir = Path.Combine(root, "uncertain-" + Guid.NewGuid().ToString("N"));
+        string Album(string name, int tracks)
+        {
+            var folder = Path.Combine(dir, name);
+            Directory.CreateDirectory(folder);
+            for (var i = 1; i <= tracks; i++) File.WriteAllBytes(Path.Combine(folder, $"{i:00}.flac"), new byte[100 + i]);
+            return folder;
+        }
+
+        var siblings = Album("siblings", 2);          // 01 deleted, 02 stays: a confirmed absence
+        var lonely = Album("lonely", 1);              // its only file gone: empty folder, maybe an unmounted share
+        var vanished = Album("vanished", 1);          // the whole folder gone: parent unreachable
+        var during = Album("during", 2);              // the folder disappears while the file is being read
+        var candidates = new List<InspectionCandidate>
+        {
+            new(1, Path.Combine(siblings, "01.flac"), 101), new(2, Path.Combine(lonely, "01.flac"), 101),
+            new(3, Path.Combine(vanished, "01.flac"), 101), new(4, Path.Combine(during, "01.flac"), 101),
+        };
+        var cache = new AudioEvidenceInspector.CacheFile();
+        var setup = new AudioEvidenceInspector(new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available), _ => GoodTags);
+        setup.Inspect(candidates, cache, 100, TimeSpan.FromSeconds(30));
+        Check(cache.Entries.Count == 4, "baseline: four files read and cached");
+
+        File.Delete(Path.Combine(siblings, "01.flac"));
+        File.Delete(Path.Combine(lonely, "01.flac"));
+        Directory.Delete(vanished, recursive: true);
+        var inspector = new AudioEvidenceInspector(new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available), path =>
+        {
+            if (path.StartsWith(during, StringComparison.Ordinal)) Directory.Delete(during, recursive: true);
+            return GoodTags;
+        });
+        File.SetLastWriteTimeUtc(Path.Combine(during, "01.flac"), DateTime.UtcNow.AddMinutes(1));   // forces a real read for file 4
+        var report = inspector.Inspect(candidates, cache, 100, TimeSpan.FromSeconds(30));
+
+        var unknown = Crescendarr.Core.Recordings.InspectionStatus.StorageUnavailable;
+        Check(report.Readings[1].Status == Crescendarr.Core.Recordings.InspectionStatus.Changed &&
+              report.AvailabilityChanges[1] == Crescendarr.Core.Recordings.Availability.Missing, "not found while its folder lists other files: confirmed Missing");
+        Check(report.Readings[2].Status == unknown && report.AvailabilityChanges[2] == Crescendarr.Core.Recordings.Availability.Unavailable,
+            $"not found in an EMPTY folder (possibly an unmounted share): unknown, never Missing ({report.Readings[2].Detail})");
+        Check(report.Readings[3].Status == unknown && report.AvailabilityChanges[3] == Crescendarr.Core.Recordings.Availability.Unavailable,
+            $"its folder is gone (parent unreachable): unknown, never Missing ({report.Readings[3].Detail})");
+        Check(report.Readings[4].Status == unknown && report.AvailabilityChanges[4] == Crescendarr.Core.Recordings.Availability.Unavailable &&
+              report.Readings[4].RecordingId == null, $"the folder vanished DURING the read: unknown, tags discarded ({report.Readings[4].Detail})");
+        Check(!cache.Entries.ContainsKey("1") && cache.Entries.ContainsKey("2") && cache.Entries.ContainsKey("3"),
+            "a confirmed absence is evicted; unknown storage keeps its cache entry (nothing is known to have changed)");
+        Check(report.Changed == 1 && report.Failures == 4 && report.Notes.Any(n => n.Contains("never treated as missing", StringComparison.Ordinal)), "counted and noted");
+
+        if (OperatingSystem.IsLinux() && Environment.UserName != "root")
+        {
+            var locked = Album("locked", 2);
+            var target = new InspectionCandidate(5, Path.Combine(locked, "01.flac"), 101);
+            File.SetUnixFileMode(locked, UnixFileMode.None);                                  // access denied (EACCES)
+            try
+            {
+                var denied = inspector.Inspect(new List<InspectionCandidate> { target }, new AudioEvidenceInspector.CacheFile(), 100, TimeSpan.FromSeconds(30));
+                Check(denied.Readings[5].Status == unknown && denied.AvailabilityChanges[5] == Crescendarr.Core.Recordings.Availability.Unavailable,
+                    $"access denied: unknown storage, never Missing ({denied.Readings[5].Detail})");
+            }
+            finally
+            {
+                File.SetUnixFileMode(locked, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+        }
+        else
+        {
+            Console.WriteLine("  (access-denied case runs on Linux CI as a non-root user only)");
+        }
     }
 }
