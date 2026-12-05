@@ -69,8 +69,8 @@ internal static class OrchestratorSpecs
         public FileSlotStore Store { get; }
         public BoundedProbe Worker { get; } = new(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available);
 
-        public FingerprintScanOrchestrator Orchestrator(IFingerprintProvider provider, Func<string, long, int, byte[]>? read = null) =>
-            new(Store, LinuxProcView.Instance, Worker, State, provider, new ValidatedExecutable("/opt/lidarr/fpcalc", AcousticCalibration.CalibratedSha256,
+        public FingerprintScanOrchestrator Orchestrator(IFingerprintProvider provider, Func<string, long, int, byte[]>? read = null, string? executableSha256 = null) =>
+            new(Store, LinuxProcView.Instance, Worker, State, provider, new ValidatedExecutable("/opt/lidarr/fpcalc", executableSha256 ?? AcousticCalibration.CalibratedSha256,
                 new FpcalcPin("calibrated test", true)), read);
 
         public ScanCandidate File(int id, string name, byte[] bytes, bool preferred, string recording = Rec)
@@ -119,6 +119,9 @@ internal static class OrchestratorSpecs
         var arm = env.Orchestrator(new SyntheticProvider { Sha256 = "bfcdd59a9b78a3cb99cff5b32e95b7423f6c3e1dba92984702a0626e0af38ed6" })
             .Run(On, selection, new Dictionary<int, FingerprintCacheEntry>(), Forever);
         Check(arm.Status.Contains("not the calibrated build", StringComparison.Ordinal) && arm.BytesRead == 0, "an uncalibrated binary produces no evidence and reads nothing");
+        var mismatch = env.Orchestrator(provider, executableSha256: new string('c', 64)).Run(On, selection, new(), Forever);
+        Check(mismatch.Status.Contains("not the validated executable", StringComparison.Ordinal) && mismatch.BytesRead == 0 && provider.Calls == 0,
+            "a provider whose binary differs from the reserved executable is refused before anything is read");
         Check(env.Orchestrator(provider).Run(On with { FilesPerRun = 26 }, selection, new(), Forever).BytesRead == 0, "more than 25 files per run is refused");
         Check(env.Orchestrator(provider).Run(On with { ReadBudgetBytes = 3L * 1024 * 1024 * 1024 }, selection, new(), Forever).BytesRead == 0, "a budget over 2 GiB is refused");
         Check(env.Store.Read().Status == StoreReadStatus.Empty, "no reservation was taken");
