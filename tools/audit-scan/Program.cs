@@ -72,6 +72,12 @@ internal static class Program
         ("NzbDrone.Core.Plugins.Crescendarr.Disk", "WriteAtomically"),
         ("NzbDrone.Core.Plugins.Crescendarr.Disk", "WriteProbeProblem"),
         ("NzbDrone.Core.Plugins.Crescendarr.CrescendarrAuditExecutor", "Read"),
+        // M31b-2b.1: the persistent fingerprint slot store, one site per mutation kind (lock file, record write, record
+        // delete, abandoned temp files). Every other FileSlotStore method is read-only.
+        ("NzbDrone.Core.Plugins.Crescendarr.FileSlotStore", "OpenLock"),
+        ("NzbDrone.Core.Plugins.Crescendarr.FileSlotStore", "WriteRecord"),
+        ("NzbDrone.Core.Plugins.Crescendarr.FileSlotStore", "DeleteRecord"),
+        ("NzbDrone.Core.Plugins.Crescendarr.FileSlotStore", "RemoveAbandonedPartials"),
     };
 
     // M31b-2a: process execution is denied everywhere except this one site (its closures and local functions included).

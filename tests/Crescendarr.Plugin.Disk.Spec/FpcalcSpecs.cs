@@ -351,7 +351,9 @@ internal static class FpcalcSpecs
         view.Processes.Clear();
         Check(Of(Record()) == Liveness.Gone, "finalized record, unrestricted /proc, everything absent: gone");
         view.VisibilityAnswer = ProcRead<ProcVisibility>.Present(new ProcVisibility(true, 1000, "rw,hidepid=invisible"));
-        Check(Of(Record()) == Liveness.Gone, "hidepid, but the recorded processes ran as OUR user (always visible to us): gone");
+        Check(Of(Record()) == Liveness.Unverifiable, "any hidepid mode is unsupported: even a same-UID process can be hidden (ptrace/dumpability/LSM), so absence is not trusted");
+        view.VisibilityAnswer = ProcRead<ProcVisibility>.Present(new ProcVisibility(true, 1000, "rw,hidepid=ptraceable"));
+        Check(Of(Record()) == Liveness.Unverifiable, "hidepid=ptraceable (4): absence is not trusted either");
         view.VisibilityAnswer = ProcRead<ProcVisibility>.Present(new ProcVisibility(true, 1001, "rw,hidepid=2"));
         Check(Of(Record()) == Liveness.Unverifiable, "hidepid and a different user (e.g. PUID changed): absence cannot be established");
         view.VisibilityAnswer = ProcRead<ProcVisibility>.Unverifiable("no proc mount");

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- M31b-2b.1: OFFLINE operator tool for the approved two-phase fingerprint-reservation recovery. Run with Lidarr
+       stopped. It is NOT part of the plugin: it compiles the same store/identity sources, inspects read-only, and clears
+       only the exact token+version after the operator's explicit confirmation. It never kills processes or deletes
+       staging files. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <Nullable>disable</Nullable>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CA1031;CA1303;CA1305;CA1307;CA1310;CA1822;CA1849;CA2201;CA5394;CS8632</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/Crescendarr.Lidarr.Plugin/Disk.cs" Link="Shared/Disk.cs" />
+    <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs" Link="Audit/FpcalcIsolation.cs" />
+    <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/FileSlotStore.cs" Link="Audit/FileSlotStore.cs" />
+    <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/SlotRecovery.cs" Link="Audit/SlotRecovery.cs" />
+  </ItemGroup>
+</Project>

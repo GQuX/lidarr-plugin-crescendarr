@@ -40,6 +40,8 @@ CASES = {
     "ASSEMBLY_LOAD": (1, "System.Reflection.Assembly::LoadFrom"),
     "SHELL_LITERAL": (1, "string literal names '/bin/sh'"),
     "CALLER_INVENTORY": (1, "only the manual fingerprint-scan handler may start fpcalc"),
+    "STORE_BARRIER_MISSING": (1, "FileSlotStore::WriteRecord mutates the filesystem without calling AuditBarrier.RequireStatePath"),
+    "STORE_MUTATOR_OUTSIDE": (1, "FileSlotStore::Read calls filesystem mutator System.IO.File::Delete outside the barrier-protected sites"),
 }
 
 

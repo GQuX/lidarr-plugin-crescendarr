@@ -150,8 +150,8 @@
 
 **Atomic persistence contract (`ISlotStore`):**
 - **Operations:** `Read`, `TryCreate` (create-if-absent), and `TryReplace` / `TryDelete` (compare-and-swap on a version). Writes return their new version atomically and never re-read it.
-- **Reference store:** `InMemorySlotStore` gives exclusion inside one process only.
-- **Blocking prerequisite for M31b-2b:** a local AppData file store with the same guarantees **across processes**. It needs a new, reviewed, barrier-protected write site. Until it exists, operational fingerprinting must not be enabled.
+- **Test reference only:** `InMemorySlotStore` gives exclusion inside one process. It is never a production fallback.
+- **Production:** `FileSlotStore`, the persistent cross-process store, implemented in M31b-2b.1 (§10).
 
 **Record (schema 3):**
 - `State`: one of `Launching`, `Running` or `Unresolved`;
@@ -176,13 +176,14 @@ A `Launching` or `Running` record whose owner is gone is an **interrupted lifecy
 1. a **verified different boot**; or
 2. a **finalized `Unresolved` record** on the same boot and PID namespace, whose fpcalc and every recorded descendant are **confirmed absent or verified reused** (same PID, different start time).
 
-**Procfs visibility (supported assumptions):**
-- *Confirmed absent* is trusted only when `/proc` can show the recorded processes:
-  - `/proc` is mounted **without `hidepid`** (the LSIO and Docker default, and tarball installs on a default host); or
-  - `hidepid` is set (for example systemd `ProtectProc=invisible`), but the recorded processes ran as **the current user**, whose processes are always visible to it. This holds for LSIO with a constant `PUID` and for a systemd service user.
-- **Otherwise absence cannot be established, so the record stays and fails closed:** a different UID under `hidepid` (for example a changed `PUID`), an unknown mount, or an unreadable UID.
+**Procfs visibility (supported configuration, narrowed in M31b-2b.1):**
+- *Confirmed absent* is trusted **only** when `/proc`:
+  - is a procfs mounted **without `hidepid`**, which is the LSIO, Docker and default-host case (LSIO verified, §10.5); and
+  - belongs to **our own PID namespace**: `/proc/self` must name this process.
+- **Every `hidepid` mode is unsupported** (1/`noaccess`, 2/`invisible`, 4/`ptraceable`). In the kernel's `has_pid_permissions()`, visibility depends on `ptrace_may_access(PTRACE_MODE_READ)`, which also depends on dumpability and LSM policy. So even a **same-UID** process can be hidden, and matching UIDs are not proof. The M31b-2a same-UID exception is removed. Under `hidepid`, absence fails closed, and recovery is by reboot or the manual procedure.
+- A permission failure is never read as absence: an ESRCH-style read error counts as absence only on a typed *not found* for `/proc/<pid>` itself (not `Directory.Exists`).
 - Verified PID reuse (the PID visibly belongs to another process) remains valid evidence.
-- **Tested** under a real `hidepid=2` mount, as a non-root user, in a disposable container.
+- The owner's UID is still recorded, for reports.
 
 **Everything else blocks:**
 - an unverifiable answer;
@@ -532,3 +533,96 @@ The M31b-2b integration must call the runner on a dedicated worker with a caller
 - **File metadata:** the owner and link-count limits are accepted for this inactive foundation, keeping the installation trust assumptions and pinned hashes.
 - **Genuine D-state testing** is mandatory before operational approval, and only in a fresh disposable environment.
 - **Open M31b-2b requirement:** investigate whether the pinned fpcalc (with FFmpeg 4.4 inside) can follow external references or attempt network access for malformed or misleadingly named local inputs (for example playlists or reference containers). A local input path alone is not proof of local-only decoder I/O.
+
+## 10. M31b-2b.1: persistent reservation store and recovery (implemented, inactive)
+
+### 10.1 Research findings (Linux, .NET 8)
+
+| Question | Finding | Consequence |
+|---|---|---|
+| What does `FileShare.None` do on Linux? | .NET takes `flock(LOCK_EX\|LOCK_NB)` on the **open file description** | It conflicts with every other descriptor, including another `FileStream` in the **same** process and other processes |
+| `FileStream.Lock` | POSIX `fcntl` record locks: process-associated, and released when **any** descriptor of the file in the process closes | Not used |
+| Process death, including SIGKILL | The kernel closes the descriptors and releases the `flock` | Tested with an independent process |
+| Inheritance by children | .NET opens files `O_CLOEXEC`, so the lock is not inherited | The lock is also never held while a process starts |
+| `DOTNET_SYSTEM_IO_DISABLEFILELOCKING` / `System.IO.DisableFileLocking` | Turns the lock into a no-op | Refused. A runtime self-test (a second exclusive open must fail) independently catches ineffective locking (mutation-tested) |
+| Atomic replace | `File.Move(overwrite: true)` is `rename(2)`: atomic for observers, and a process crash keeps either the old or the new file | Used |
+| Durability | Files are `fsync`ed. The **parent directory cannot be `fsync`ed from managed code** | After a **power loss** a previous record may reappear. That is safe: power loss implies a reboot, and a different boot ID proves every recorded process gone. A process crash cannot lose a completed rename |
+| Network filesystems | `flock` on CIFS and NFS is emulated or advisory per client and unreliable across hosts | Refused by an allow-list of **persistent** local filesystem types: ext2/3/4, xfs, btrfs, zfs, f2fs, bcachefs, jfs. **tmpfs and overlay are refused for the store** (corrective review): both can vanish (container recreated, tmpfs unmounted) while a recorded fpcalc survives in the same boot |
+| Bind mounts | `mountinfo` reports the backing filesystem type | A Docker named volume shows `ext4` (accepted). A Docker Desktop Windows bind shows `9p` (refused). Unknown types are refused |
+| Mount replaced in place | `mountinfo` gives each mount a **mount ID** that changes on every mount, even of the same source at the same place | `Disk.MountInstance` adds the mount ID and device number; an open store compares it before every operation |
+| Inode identity without P/Invoke | `/proc/self/fd/<fd>` names the locked inode's path, or "(deleted)" | Checked after locking and immediately before each mutation, so a replaced lock file aborts the operation |
+
+### 10.2 Design (`FileSlotStore`, `SlotRecovery`)
+
+- **Location:** `<AppData>/crescendarr-audit/fingerprint/`, holding `slot.lock`, `store.json` (the marker) and `slot.json` (the record).
+- **First-time initialization and reopening are separate** (corrective review, 2026-12-05):
+  - `Initialize` creates **only** the store folder (never its parents: a missing AppData chain is refused), the lock file and the marker `{Schema, StoreId}` with a random id. It refuses when a store is already there, and when the folder holds anything other than an unfinished initialization (a lock file and marker temp files). The caller records the id in its own durable configuration.
+  - `Open(folder, expectedStoreId)` **reopens** an established store and never creates anything. Folder, lock file and a valid marker must exist, and the marker id must equal the recorded id. A vanished AppData mount (empty directory or nothing), a deleted folder, or a fresh store initialized in its place is **refused**, so a new local directory can never silently stand in for a lost reservation. `null` is accepted only from the offline recovery tool.
+  - `OpenReadOnly` validates the same way for inspection, and never creates, locks or removes anything.
+- **Opening refuses:** non-Linux; a symlink anywhere on the path; a non-persistent, non-local or unknown filesystem; a store folder that is a separate mount from its parent; disabled locking; a failing self-test.
+- **Lock file:** created once, by `Initialize` only, and never deleted or replaced. Every later operation requires the folder, lock file and marker to **already exist**, the **mount instance (including the mount ID) to be unchanged** and the marker to carry the same store id. So a vanished or replaced mount (and the empty directory under it) is never mistaken for "no reservation".
+- **Locking order:** a per-path `SemaphoreSlim` (threads), then the `flock` (descriptors and processes), with a bounded 2 s wait. A busy lock makes reads *unreadable* and writes *failed*, never *empty*.
+- **Record envelope:** `{Schema, Version, PayloadSha256, Payload}`.
+  - `Version` is a random 128-bit value for every write, so a version never recurs (no ABA).
+  - The record is at most 64 KiB.
+  - Corrupt, truncated, oversized, symlinked, checksum-mismatched or unknown-schema records are **unreadable** (never absent), and no write proceeds over them.
+- **Mutations** happen only in four barrier sites: `OpenLock`, `WriteRecord`, `DeleteRecord` and `RemoveAbandonedPartials`. Each calls `AuditBarrier.RequireStatePath`, and the scan enforces it with positive and negative fixtures.
+- **Abandoned temp files** (`slot.json.partial-<hex>`) are removed under the lock, by exact name only.
+- **Recovery (two-phase):**
+  - `SlotRecovery.Inspect` is read-only, and the tool runs it on `OpenReadOnly`. It reports the token, version, state, every identity with its liveness, and whether a host attestation is required.
+  - **Each identity is probed only in its own context:** the same boot id, the same PID namespace and a procfs of known visibility. A different boot proves it gone without probing. Another or unknown namespace, an unknown boot, unknown visibility or an invalid record makes it **unverifiable**. A raw PID is never probed across namespaces, where it could name an unrelated process or none. Under `hidepid`, a visible live process is still reported alive, but an absence is unverifiable.
+  - `SlotRecovery.RecoverOffline` clears only the exact token **and** version, with the exact confirmation phrase (which lists every inspected identity) **in every case**, and never while any identity or the assessment is alive.
+  - **Whenever the assessment is not Gone**, whether the lifecycle was interrupted **or finalized**, a written host attestation is also required. "No recorded process is visibly alive" is never enough on its own. An unreadable store is never cleared.
+  - **Offline is attested, not established.** The code cannot prove Lidarr is stopped, because Lidarr may run in another container or PID namespace. The operator must pass `--lidarr-stopped`; a process named Lidarr visible from the tool is refused as an extra best-effort check. Concurrent safety does not rest on it: the clear is a compare-and-swap on the exact version, so a record Lidarr rewrote is never removed.
+  - **Attestations are operator statements, not machine-verified proof.** The tool requires and records them but cannot check them. A verified reboot (a different boot id) is the only machine-verified recovery.
+  - It never kills a process or deletes a staging file, and there is no force-clear.
+  - `tools/fingerprint-recovery` is the offline operator tool. It is not part of the plugin.
+
+### 10.3 Tests (Linux; independent processes via the spec program's helper mode)
+
+| Area | Coverage |
+|---|---|
+| Opening | Refusals: symlinks (open and initialize), cifs/smb3/nfs4/fuse/9p/**tmpfs/overlay**/unknown with nothing created, a separate mount at the store folder, disabled locking in a separate process |
+| Lifecycle | Reopening a missing store creates nothing; initialization never recreates a missing AppData chain; an established store is never re-initialized; a wrong expected id is refused; after the storage is lost, a new instance on an empty folder **and an independent new process** refuse and create nothing; a substitute store gets a new id and the instance bound to the lost id refuses it; an unfinished initialization can be completed, a folder holding a record without a marker cannot |
+| Storage replaced | A new mount ID under an open instance makes reads unreadable and writes fail; a changed marker stops every operation |
+| Read-only inspection | A missing or empty folder: refused, nothing created; with another process **holding the lock**, it reads without waiting; every mutation fails; the folder listing (names, sizes, times, including an abandoned temp file) is unchanged |
+| Semantics | Create, compare-and-swap, stale versions, ABA, 200 writes with unique versions |
+| Bad records | Corrupt, truncated, empty, oversized, checksum mismatch, unknown schema, symlink |
+| Unavailability | Permission failures; a vanished store, which is never recreated |
+| Exclusion | 12 processes racing create (3 rounds, exactly one winner); 6 processes × 30 compare-and-swap increments (no lost update, 181 unique versions); 16 threads |
+| Lock holder | A SIGKILLed lock holder (others blocked with a bounded wait, then released) |
+| Crashes | `Environment.FailFast` at every transition (lock acquired, temp written, renamed, before and after delete), each leaving exactly the old or new state and a working store |
+| Lock file | Replaced while held: the operation is aborted |
+| Recovery | Wrong token, version, phrase or attestation; alive processes; stale confirmation after a newer write; finalized versus interrupted; unpublished launch; unreadable store; staging files untouched; the phrase and the Lidarr-stopped attestation are required even when gone |
+| Recovery contexts | Another PID namespace (a live unrelated PID and an empty view both stay unverifiable, never probed); a finalized but unverifiable reservation needs an attestation; `hidepid` (absence unverifiable, a visible live process alive and never overridden); an active owner; a reused owner PID; a stale phrase against a newer version; a different boot (gone, nothing probed, no attestation); an unknown boot |
+
+**Mutation tests:**
+- Breaking exclusion (`FileShare.ReadWrite`) is caught by the self-test.
+- Removing the environment check is still caught by the self-test.
+- Breaking exclusion **and** the self-test **and** the thread gate makes the process and thread race specs fail: 12 of 12 "won", increments were lost, and 5 of 16 threads won.
+
+### 10.4 Limits
+- **Directory durability:** no directory `fsync` is available. This is safe by the reboot argument in §10.1.
+- **Inode check:** the lock-file inode check uses the `/proc/self/fd` path, not the inode number. Only external tampering could defeat it, since nothing in Crescendarr replaces the lock file.
+- **Local storage only:** the store must be on persistent local storage, and other storage is refused.
+- **Tampering:** the guarantees hold against concurrent Crescendarr instances and threads, crashes, SIGKILL and ordinary storage failures (vanished, replaced or read-only mounts, deleted folders). Deliberate administrative tampering by someone with write access to AppData (hand-edited records, an old backup restored, a store copied to another path, mounts stacked between two checks) is **detected best-effort only, not prevented**.
+
+### 10.4a Supported deployment contract (persistent storage)
+The plugin cannot manage volumes. These guarantees therefore depend on the deployment:
+1. **AppData is one persistent local volume** (LSIO: `/config` as a named volume or a bind mount of a local ext4/xfs/btrfs/zfs host folder). It must not be tmpfs, the container's writable layer, or network storage. The store refuses tmpfs, overlay and network filesystems, so a misconfigured `/config` fails closed rather than silently.
+2. **The store id lives in the same failure domain.** The future wiring will record the store id in Crescendarr's settings in Lidarr's database, which is on the same AppData volume. If AppData is lost entirely, Lidarr itself starts fresh, the plugin is unconfigured, and no scan can run until an operator configures it again. If only the store folder is lost or replaced, the recorded id no longer matches and every scan is refused.
+3. **Re-initializing after a loss is an operator action:** reboot the host (or otherwise establish that no earlier fpcalc survives), then reset the recorded store id. The plugin never does this on its own.
+4. **Restoring an AppData backup** can bring back an older record. It is safe only after a reboot (a different boot id proves every recorded process gone). This is documented, not enforced.
+- **Bounded waits:** a process stuck holding the lock (for example in local-disk D-state) makes others fail after 2 s, never proceed.
+
+### 10.5 LSIO characterization (image pinned by digest in M27, inspected read-only in a disposable container)
+- **`/proc`:** a procfs without `hidepid`, so supported.
+- **Lidarr:** runs as `abc` (`s6-setuidgid abc /app/lidarr/bin/Lidarr -data=/config`).
+- **`/config`:**
+  - a Docker named volume is `ext4`, and the store accepts it;
+  - a Docker Desktop Windows bind mount is `9p`, and the store refuses it;
+  - a Linux host bind mount shows the host's filesystem type.
+- **`/app/lidarr/bin/fpcalc`:**
+  - its SHA-256 is **`085a1adf…`**, the pinned and calibrated x64 build;
+  - the folders `/`, `/app`, `/app/lidarr` and `/app/lidarr/bin` are root-owned with mode 755;
+  - the file is owned by UID 1001 with mode 755. Only a container started with `PUID=1001` could modify it in place, and the pre-launch hash recheck covers that.
