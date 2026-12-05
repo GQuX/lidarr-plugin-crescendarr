@@ -36,7 +36,11 @@ namespace NzbDrone.Core.Test.MediaFiles
             var located = new FpcalcLocator(Path.Combine(_root, "install"), FpcalcPins.Official).Locate();
             Assert.That(located.Executable, Is.Null);
             Assert.That(located.Unavailable, Does.Contain("not found"));
-            Assert.That(FpcalcLocator.ForLidarrInstall().Locate().Executable, Is.Null);
+            // Lidarr's own build places its official fpcalc next to the test binaries: production validation must accept
+            // exactly a pinned official build there, or refuse; it must never accept anything else.
+            var production = FpcalcLocator.ForLidarrInstall().Locate();
+            TestContext.Progress.WriteLine("production locator in Lidarr's test host: " + (production.Executable?.Build ?? production.Unavailable));
+            Assert.That(production.Executable == null || FpcalcPins.Official.ContainsKey(production.Executable.Sha256), Is.True);
         }
 
         [Test]

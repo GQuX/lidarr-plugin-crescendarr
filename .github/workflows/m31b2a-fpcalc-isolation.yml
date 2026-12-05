@@ -99,5 +99,5 @@ jobs:
           tar -xzf "$archive" -C "${RUNNER_TEMP}" Lidarr/fpcalc
           sha=$(sha256sum "${RUNNER_TEMP}/Lidarr/fpcalc" | cut -d' ' -f1)
           echo "${{ matrix.asset }} fpcalc sha256 $sha" | tee -a "$GITHUB_STEP_SUMMARY"
-          grep -q "\[\"$sha\"\] = \"Lidarr 3.1.6.5079 .*${{ matrix.asset }}" src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs
-          test "$(grep -cE '^\s+\["[0-9a-f]{64}"\] = "Lidarr ' src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs)" = 3
+          grep -q "\[\"$sha\"\] = new FpcalcPin(\"Lidarr 3.1.6.5079 .*${{ matrix.asset }}" src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs
+          test "$(grep -cE '^\s+\["[0-9a-f]{64}"\] = new FpcalcPin\("Lidarr ' src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs)" = 3
