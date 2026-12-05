@@ -10,7 +10,7 @@ Crescendarr is a single additive Lidarr plugin designed to evaluate individual t
 | --- | --- | --- |
 | **[v0.25.0-audit-beta.1](https://github.com/GQuX/lidarr-plugin-crescendarr/releases/tag/v0.25.0-audit-beta.1)** | **Published pre-release** (November 24, 2026) | Read-only previews with strict MusicBrainz identity and edition checks. This is the only published plugin version. |
 | **M29 / M30** | Merged into `main`, **not released** | Unverified-but-tentative track previews, clearer identification diagnostics, and narrowly validated Lyrics3 v2 MP3 trailer handling. **Not present in the published beta.** |
-| **M31 design / M31a** | Draft PRs [#73](https://github.com/GQuX/lidarr-plugin-crescendarr/pull/73) and [#74](https://github.com/GQuX/lidarr-plugin-crescendarr/pull/74); **not merged or deployed** | Recording-first deduplication research and a read-only inventory prototype. |
+| **M31 design / M31a** | **Merged into `main`, not released or deployed** ([#73](https://github.com/GQuX/lidarr-plugin-crescendarr/pull/73), [#74](https://github.com/GQuX/lidarr-plugin-crescendarr/pull/74)) | Recording-first deduplication research and the read-only catalog inventory. Neither is part of the published beta. |
 | **Write-enabled importer** | **Production NO-GO** | Experimental code is exercised only in disposable CI. Stock Lidarr import, lyric and SMB recovery behavior remain blockers. |
 
 **Do not install a writer build on a real library.** The published audit-only pre-release is the only supported release artifact. A newer `main` commit does not imply a newer published plugin.
