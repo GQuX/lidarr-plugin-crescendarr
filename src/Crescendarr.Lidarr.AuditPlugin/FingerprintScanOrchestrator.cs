@@ -69,6 +69,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (!settings.Enabled) return Stop("fingerprinting is off (default); nothing was read");
             if (!string.Equals(_provider.Sha256, AcousticCalibration.CalibratedSha256, StringComparison.Ordinal) || !_executable.CalibratedForComparison)
                 return Stop("the fingerprint binary is not the calibrated build: no comparison evidence can be produced");
+            // The provider must fingerprint with the SAME binary the reservation is recorded for (and the cache is keyed on).
+            if (!string.Equals(_provider.Sha256, _executable.Sha256, StringComparison.Ordinal))
+                return Stop("the fingerprint provider's binary is not the validated executable the reservation is for");
             if (settings.FilesPerRun < 1 || settings.FilesPerRun > FingerprintScanPolicy.MaxFilesPerRun)
                 return Stop($"files per run must be 1..{FingerprintScanPolicy.MaxFilesPerRun}");
             StagingBudget budget;
