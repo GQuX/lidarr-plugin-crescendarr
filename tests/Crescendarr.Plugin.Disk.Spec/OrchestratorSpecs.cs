@@ -58,7 +58,8 @@ internal static class OrchestratorSpecs
             State = Path.Combine(Root, "crescendarr-audit", "fingerprint");
             Library = Path.Combine(Root, "library");
             Directory.CreateDirectory(Library);
-            var (store, refusal) = FileSlotStore.Open(State);
+            Directory.CreateDirectory(Path.GetDirectoryName(State)!);   // Crescendarr's AppData state folder exists first
+            var (store, refusal) = FileSlotStore.Initialize(State);
             Check(store != null, "store: " + refusal);
             Store = store!;
         }
@@ -122,6 +123,15 @@ internal static class OrchestratorSpecs
         var mismatch = env.Orchestrator(provider, executableSha256: new string('c', 64)).Run(On, selection, new(), Forever);
         Check(mismatch.Status.Contains("not the validated executable", StringComparison.Ordinal) && mismatch.BytesRead == 0 && provider.Calls == 0,
             "a provider whose binary differs from the reserved executable is refused before anything is read");
+        var otherFolder = Path.Combine(env.Root, "crescendarr-audit", "elsewhere");
+        var foreign = new FingerprintScanOrchestrator(env.Store, LinuxProcView.Instance, env.Worker, otherFolder, provider,
+            new ValidatedExecutable("/opt/lidarr/fpcalc", AcousticCalibration.CalibratedSha256, new FpcalcPin("calibrated test", true))).Run(On, selection, new(), Forever);
+        Check(foreign.Status.Contains("not the writable store of this fingerprint folder", StringComparison.Ordinal) && foreign.BytesRead == 0 && provider.Calls == 0,
+            "a store from another folder is refused: reservation, ledger and staging must share one fingerprint folder");
+        var (reader, _) = FileSlotStore.OpenReadOnly(env.State);
+        var readOnly = new FingerprintScanOrchestrator(reader!, LinuxProcView.Instance, env.Worker, env.State, provider,
+            new ValidatedExecutable("/opt/lidarr/fpcalc", AcousticCalibration.CalibratedSha256, new FpcalcPin("calibrated test", true))).Run(On, selection, new(), Forever);
+        Check(readOnly.Status.Contains("not the writable store", StringComparison.Ordinal) && readOnly.BytesRead == 0, "a read-only (inspection) store never reserves");
         Check(env.Orchestrator(provider).Run(On with { FilesPerRun = 26 }, selection, new(), Forever).BytesRead == 0, "more than 25 files per run is refused");
         Check(env.Orchestrator(provider).Run(On with { ReadBudgetBytes = 3L * 1024 * 1024 * 1024 }, selection, new(), Forever).BytesRead == 0, "a budget over 2 GiB is refused");
         Check(env.Store.Read().Status == StoreReadStatus.Empty, "no reservation was taken");
