@@ -668,11 +668,12 @@ The plugin cannot manage volumes. These guarantees therefore depend on the deplo
 **Budget:**
 - the default is 512 MiB of read bytes per run, with a configurable maximum of 2 GiB (an out-of-range value is refused);
 - each chunk is admitted **before** allocation and read;
-- a timed-out chunk counts in full as abandoned, and discarded attempts keep their bytes.
+- a timed-out chunk counts in full as abandoned, and discarded attempts keep their bytes;
+- **a read that returned some bytes and then threw also counts in full** (corrective review: before, it was not counted at all), as does a chunk refused by the per-handle check below.
 
-**Retained quota:** 512 MiB, counting **every** file in the staging folder, including unknown ones, which are never deleted. A new attempt is admitted only if existing plus planned bytes fit.
+**Retained quota:** 512 MiB, counting **every** file in the staging folder, including unknown ones and files retained after recovery, which are never deleted by pattern. A new attempt is admitted only if existing plus planned bytes fit. Anything in the folder that is not a regular file (a subfolder or symlink, which could hide bytes) makes the folder unmeasurable, so staging is refused.
 
-**Before and after:** before staging, the size and modification time must equal Lidarr's record; after staging they are checked again; a changed file, a missing file or an early EOF discards the attempt.
+**Before and after:** before staging, the size and modification time must equal Lidarr's record; after staging they are checked again; a changed file, a missing file or an early EOF discards the attempt. **Per opened handle** (corrective review): every chunk is read through a newly opened handle, and that handle's own length (`RandomAccess.GetLength`) and modification time (`File.GetLastWriteTimeUtc(SafeFileHandle)`) must equal Lidarr's record before and after the read. A file replaced or rewritten between chunks is therefore caught even when the path looks the same before and after the whole copy. Remaining limit: a rewrite that restores both the size and the modification time to the recorded values between two checks of one handle is not detectable without content hashing.
 
 **Ledger order:**
 - `AddAttempt(Writing)` is persisted **before** the file is created; if it fails, no file exists;
@@ -687,7 +688,21 @@ The plugin cannot manage volumes. These guarantees therefore depend on the deplo
 - no process of **our UID** has it open (a `/proc/*/fd` scan); an unreadable same-UID descriptor table means *keep*;
 - for the earlier-run path, the record was proven finished.
 
-**Who is not checked:** other non-root users cannot open a 0600 file in a 0700 folder. **Root processes are outside the check and trusted by assumption**, because their descriptor tables are unreadable to us.
+**Who is not checked:** other non-root users cannot open a 0600 file in a 0700 folder. **Root processes are outside the check.** Decision (2026-12-05): in the supported deployment layouts (LSIO container, a dedicated Lidarr service user), **root is part of the trusted administrative boundary**. Their descriptor tables are unreadable to us, so they are not scanned. Known open descriptors of our user always prevent cleanup, and a same-user process whose descriptors cannot be read fails closed.
+
+**Limits of the open-file scan** (it is evidence, not universal proof that no process holds a file):
+- **Descriptor passing:** a descriptor sent over a Unix socket (`SCM_RIGHTS`) is in flight in no process's table until received. Only our own processes and fpcalc open staged files, and none passes descriptors, so this needs a cooperating same-user process.
+- **UID changes:** the scan matches each task's **filesystem** UID. A task that opened a staged file and then changed its UIDs keeps the descriptor but is skipped unless it still acts as our user. Root-owned tasks fall under the root assumption; an unprivileged task cannot change to another non-root UID.
+- **Mount aliases:** `/proc/<pid>/fd` links name the path in the **holder's** mount namespace. A bind mount of the staging folder elsewhere, or a process in another mount namespace, shows a different path and is not matched. The supported layouts have neither; the staging folder must be on its parent's mount (Â§11.2), but the plugin cannot see other namespaces' views.
+- **Renamed files:** a staged file renamed while held shows the new name in the holder's link, and cleanup deletes only by the recorded name. A renamed file is no longer at the recorded path, so it looks "already gone" and its ledger entry is forgotten while the renamed file stays (still counted by the quota). Nothing in Crescendarr renames staged files.
+- **Other PID namespaces and `hidepid`:** processes outside our PID namespace are invisible, and `hidepid` is refused outright. Deletion of retained files therefore needs ownership to be **verifiable** (below).
+
+**Recovery and retained files** (corrective review): the reservation record is the **only durable ledger** of retained staged files, so clearing the process latch must not discard it.
+- Offline recovery of a record with staging attempts **rewrites it as `Recovered`** (every attempt kept, the attestation recorded) instead of deleting it. An invalid record that lists attempts is never cleared.
+- `Recovered` clears the process latch only. It **does not authorize deleting** a staged file.
+- A later run deletes a retained file only where its ownership is **verifiable**: a different boot, or the same boot **and** PID namespace on a procfs without `hidepid`, **and** the open-file scan shows no holder. Otherwise the files stay recorded and counted, and the slot stays taken until a reboot.
+- Cleanup and release never access a staging folder that is not on the fingerprint folder's trusted local mount. `Release` now checks this too, not only the earlier-run path.
+- The real runner can only be built from the `AudioStager` (`FpcalcRunner(locator, stager, ...)`), so it reads only from the stager's validated folder. It re-checks that mount before every launch. The explicit-root constructor is internal, for tests.
 
 ### 11.3 Tests (Linux, synthetic files, disposable folders; "SMB" simulated through the stager's read and stat seams on the real bounded worker)
 - **End to end:** a WAV named `.flac` is staged as WAV by content, exactly the computed prefix, byte-identical, 0600 in 0700, and recorded `Ready`. The **real pinned fpcalc fingerprints the staged prefix in run mode with `-format wav`: 948 items**. The record returns to `Staging`, the release deletes the file, and the run releases the slot.
@@ -714,6 +729,17 @@ The plugin cannot manage volumes. These guarantees therefore depend on the deplo
   - an entry whose file was never created is released as absent;
   - a corrupt or unsupported ledger releases nothing;
   - a verified reboot releases retained files.
+- **Recovery keeps the ledger:**
+  - a finalized run recorded in another PID namespace becomes `Recovered` with its attempt and attestation, and no file is deleted;
+  - the cleared latch does not release a file whose holders cannot be seen; it is kept, recorded and counted, and the slot stays taken;
+  - after a verified reboot it is released;
+  - in this namespace a recovered file still held open is kept, then released once unheld;
+  - an invalid record listing attempts is never cleared.
+- **Handles and accounting:**
+  - an opened handle whose modification time or size differs is refused, even when the path stat agrees;
+  - a read that returns some bytes and then throws counts in full;
+  - a release on a non-local mount deletes nothing and keeps the attempt;
+  - a subfolder in staging makes the quota fail closed.
 - **Fix found by these tests:** a discard ran while our own write handle was still open, and the open-file check correctly refused to delete. The handle is now closed first.
 
 ### 11.4 Not yet covered here (Phase 7 and the orchestration increment)

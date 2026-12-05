@@ -951,6 +951,12 @@ internal static class FpcalcSpecs
         fake.Processes[4300] = ProcRead<ProcStat>.Present(new ProcStat('Z', 77, 3));
         Check(ProcessIdentity.Probe(new ProcessId { Pid = 4300, StartTicks = 77 }, fake).Item1 != Liveness.Gone, "a zombie leader with 3 threads is NOT gone");
         Check(LinuxProcView.ParseStat("1 (x) Z" + string.Concat(Enumerable.Repeat(" 0", 14)) + " 20 0 3 0 77 0").Value?.Threads == 3, "num_threads is parsed");
+        // A thread group being torn down reports 0 threads while Z or X: exited, never "malformed" (a CI race, 2026-12-05).
+        var reaping = LinuxProcView.ParseStat("1 (x) X" + string.Concat(Enumerable.Repeat(" 0", 14)) + " 20 0 0 0 77 0");
+        Check(reaping.Presence == ProcPresence.Present && reaping.Value.Threads == 0, "0 threads while exiting is parsed");
+        fake.Processes[4301] = reaping;
+        Check(ProcessIdentity.Probe(new ProcessId { Pid = 4301, StartTicks = 77 }, fake).Item1 == Liveness.Gone, "and an exiting process with 0 threads is gone");
+        Check(LinuxProcView.ParseStat("1 (x) S" + string.Concat(Enumerable.Repeat(" 0", 14)) + " 20 0 0 0 77 0").Presence == ProcPresence.Unverifiable, "a RUNNING process claiming 0 threads is malformed");
 
         // Real: python's main thread calls pthread_exit while a second thread keeps the probe file open.
         if (!File.Exists("/usr/bin/python3"))
