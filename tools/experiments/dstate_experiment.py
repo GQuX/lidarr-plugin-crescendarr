@@ -99,8 +99,17 @@ def main() -> int:
             if (cifs_staging / name).exists():
                 break
             time.sleep(0.2)
-        proc = subprocess.Popen(["dotnet", dll, "dstate", "launch", fpcalc_dir, str(cifs_staging), str(store), name],
+        go = root / "go-freeze"
+        proc = subprocess.Popen(["dotnet", dll, "dstate", "launch", fpcalc_dir, str(cifs_staging), str(store), name, str(go)],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in proc.stdout:
+            print("  driver:", line.rstrip()[:400], flush=True)
+            if line.startswith("READY_TO_FREEZE"):
+                break
+        share.signal_server(signal.SIGSTOP)
+        time.sleep(3)                                    # past the attribute cache (actimeo=1): the next access must reach the server
+        print("SMB server frozen (SIGSTOP) before fpcalc opens its input", flush=True)
+        go.write_text("go")
         pid = None
         for _ in range(200):
             pids = fpcalc_pids(name)
@@ -108,10 +117,7 @@ def main() -> int:
                 pid = pids[0]
                 break
             time.sleep(0.05)
-        check(pid is not None, "the real fpcalc started on the share")
-        time.sleep(1.0)
-        share.signal_server(signal.SIGSTOP)
-        print(f"SMB server frozen (SIGSTOP) while fpcalc pid {pid} reads", flush=True)
+        check(pid is not None, "the real fpcalc started on the frozen share")
         result = {}
         for line in proc.stdout:
             print("  driver:", line.rstrip()[:600], flush=True)

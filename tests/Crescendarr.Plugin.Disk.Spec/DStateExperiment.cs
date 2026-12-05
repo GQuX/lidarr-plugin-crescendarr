@@ -14,7 +14,7 @@ internal static class DStateExperiment
         {
             return args[1] switch
             {
-                "launch" => Launch(args[2], args[3], args[4], args[5]),
+                "launch" => Launch(args[2], args[3], args[4], args[5], args[6]),
                 "check" => Check(args[2], args[3]),
                 "stage" => Stage(args[2], args[3]),
                 _ => 2,
@@ -37,16 +37,25 @@ internal static class DStateExperiment
     }
 
     /// <summary>Run the REAL runner on a staged file that lives on the CIFS mount (whole file, so the read lasts).</summary>
-    private static int Launch(string fpcalcDir, string cifsStaging, string storeDir, string stagedName)
+    private static int Launch(string fpcalcDir, string cifsStaging, string storeDir, string stagedName, string goFile)
     {
         var (store, exe, locator) = Setup(fpcalcDir, storeDir);
         var runner = new FpcalcRunner(locator, cifsStaging, new FingerprintSlot(store, LinuxProcView.Instance), LinuxProcView.Instance,
             new FpcalcLimits(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(4), 512 * 1024, 16 * 1024));
+        // After every pre-launch check (which touches the share), hand over to the experiment so it can freeze the server
+        // BEFORE fpcalc opens the file: its first read then blocks in the kernel deterministically.
+        runner.BeforeStartForTests = () =>
+        {
+            Console.WriteLine("READY_TO_FREEZE");
+            Console.Out.Flush();
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (!File.Exists(goFile) && waited.Elapsed < TimeSpan.FromSeconds(60)) Thread.Sleep(20);
+        };
         Console.WriteLine("LAUNCHING");
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var result = runner.Fingerprint(exe, Path.Combine(cifsStaging, stagedName), 0);
         var record = store.Read();
-        Console.WriteLine("RESULT " + JsonSerializer.Serialize(new { result.Status, result.Detail, seconds = clock.Elapsed.TotalSeconds, record = record.Text }));
+        Console.WriteLine("RESULT " + JsonSerializer.Serialize(new { Status = result.Status.ToString(), result.Detail, seconds = clock.Elapsed.TotalSeconds, record = record.Text }));
         return 0;
     }
 
@@ -54,10 +63,10 @@ internal static class DStateExperiment
     private static int Check(string fpcalcDir, string storeDir)
     {
         var (store, exe, _) = Setup(fpcalcDir, storeDir);
+        var inspection = SlotRecovery.Inspect(store, LinuxProcView.Instance);   // before reserving: the earlier record as found
         var decision = new FingerprintSlot(store, LinuxProcView.Instance).TryBegin(exe);
-        var inspection = SlotRecovery.Inspect(store, LinuxProcView.Instance);
         if (decision.MayLaunch) new FingerprintSlot(store, LinuxProcView.Instance).Release(decision.Reservation!);
-        Console.WriteLine("RESULT " + JsonSerializer.Serialize(new { decision.MayLaunch, decision.Reason, inspection.Assessment, inspection.AssessmentWhy }));
+        Console.WriteLine("RESULT " + JsonSerializer.Serialize(new { decision.MayLaunch, decision.Reason, Assessment = inspection.Assessment.ToString(), inspection.AssessmentWhy }));
         return 0;
     }
 

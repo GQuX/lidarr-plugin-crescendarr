@@ -87,6 +87,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// </summary>
         internal Func<Process, TimeSpan, bool>? ExitConfirmationForTests { get; set; }
 
+        /// <summary>
+        /// Test seam ONLY (the disposable D-state experiment): called after every pre-launch check, immediately before the
+        /// process is created, so an experiment can freeze a share deterministically. Null in production.
+        /// </summary>
+        internal Action? BeforeStartForTests { get; set; }
+
         /// <summary>Test seam ONLY: wraps fpcalc's output streams (to inject read failures). Null in production.</summary>
         internal Func<Stream, Stream>? OutputStreamForTests { get; set; }
 
@@ -224,6 +230,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return NotStarted(FpcalcStatus.LaunchFailed, "launch preparation failed: " + error.GetType().Name);
             }
 
+            BeforeStartForTests?.Invoke();
             var process = new Process { StartInfo = start };
             try
             {
