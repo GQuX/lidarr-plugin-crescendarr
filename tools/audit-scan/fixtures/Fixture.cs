@@ -216,6 +216,19 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 #endif
     }
 
+    // M31b-2d: staging is manual-only machinery too.
+    public sealed class AudioStager
+    {
+        public string Stage() => "staged";
+    }
+
+#if SCHEDULED_REACHES_STAGER
+    public sealed class CrescendarrRecordingInventoryExecutor
+    {
+        public string Execute() => new AudioStager().Stage();
+    }
+#endif
+
 #if CALLER_INVENTORY
     // The scheduled inventory must never start fingerprinting (design §2.5).
     public sealed class CrescendarrRecordingInventoryRun

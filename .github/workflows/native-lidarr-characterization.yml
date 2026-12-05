@@ -66,6 +66,7 @@ jobs:
             crescendarr/src/Crescendarr.Lidarr.Plugin/StockQualityPolicy.cs \
             crescendarr/src/Crescendarr.Core/Recordings/RecordingInventory.cs \
             crescendarr/src/Crescendarr.Core/Recordings/AudioIdentity.cs \
+            crescendarr/src/Crescendarr.Core/Recordings/AcousticComparison.cs \
             crescendarr/src/Crescendarr.Core/Preview/ProvisionalIdentity.cs \
             crescendarr/src/Crescendarr.Lidarr.AuditPlugin/ProfileRanking.cs \
             crescendarr/src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs \

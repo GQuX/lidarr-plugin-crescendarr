@@ -89,6 +89,13 @@ internal static class Program
     private const string ProcessSite = "NzbDrone.Core.Plugins.Crescendarr.FpcalcRunner::Launch";
     private const string FpcalcRunnerType = "NzbDrone.Core.Plugins.Crescendarr.FpcalcRunner";
 
+    // Manual-only machinery (design §2.5, §13): nothing but the manual scan handler (and these types themselves) may reach
+    // them, directly or indirectly. The scheduled inventory therefore can never start staging, orchestration or fpcalc.
+    private static readonly string[] ManualOnlyTypes =
+    {
+        FpcalcRunnerType, "NzbDrone.Core.Plugins.Crescendarr.AudioStager", "NzbDrone.Core.Plugins.Crescendarr.FingerprintScanOrchestrator",
+    };
+
     // Only the manual, operator-started fingerprint scan may call the runner (design §2.5). It does not exist yet, so
     // today the runner must have no caller at all.
     private static readonly string[] AllowedFpcalcCallers = { "NzbDrone.Core.Plugins.Crescendarr.CrescendarrFingerprintScanExecutor" };
@@ -324,7 +331,7 @@ internal static class Program
             foreach (var (caller, callees) in graph)
             {
                 if (reaching.Contains(caller)) continue;
-                if (callees.Any(c => c.StartsWith(FpcalcRunnerType + "::", StringComparison.Ordinal) || reaching.Contains(c)))
+                if (callees.Any(c => ManualOnlyTypes.Any(m => c.StartsWith(m + "::", StringComparison.Ordinal)) || reaching.Contains(c)))
                     changed |= reaching.Add(caller);
             }
         }
@@ -332,8 +339,8 @@ internal static class Program
         foreach (var method in reaching)
         {
             var owner = method[..method.IndexOf("::", StringComparison.Ordinal)];
-            if (owner != FpcalcRunnerType && !AllowedFpcalcCallers.Contains(owner) && !fpcalcCallers.Contains(method))
-                violations.Add($"{method} can reach FpcalcRunner indirectly: only the manual fingerprint-scan handler may start fpcalc");
+            if (!ManualOnlyTypes.Contains(owner) && !AllowedFpcalcCallers.Contains(owner) && !fpcalcCallers.Contains(method))
+                violations.Add($"{method} can reach FpcalcRunner or other manual-only scan machinery indirectly: only the manual fingerprint-scan handler may start fpcalc");
         }
 
         // The handler must be entered only by Lidarr's command dispatch, never through an interface our code can call.
@@ -356,7 +363,7 @@ internal static class Program
         }
 
         Console.WriteLine($"FPCALC_CALLERS {fpcalcCallers.Count}{(fpcalcCallers.Count == 0 ? string.Empty : ": " + string.Join(", ", fpcalcCallers))}");
-        Console.WriteLine($"FPCALC_REACHABLE_FROM {reaching.Count(m => !m.StartsWith(FpcalcRunnerType + "::", StringComparison.Ordinal))}");
+        Console.WriteLine($"FPCALC_REACHABLE_FROM {reaching.Count(m => !ManualOnlyTypes.Any(t => m.StartsWith(t + "::", StringComparison.Ordinal)))}");
     }
 
     // "Type::<Launch>b__3_0" and "Type::<Launch>g__Local|3_1" are parts of Type::Launch.
