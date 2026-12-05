@@ -34,6 +34,7 @@ internal static class FpcalcSpecs
         ("M31b-2a slot: an fpcalc that does not exit after SIGKILL blocks every later launch until proven gone", UnresolvedBlocks),
         ("M31b-2a slot: restart recovery against real live owner and fpcalc processes", RestartRecovery),
         ("M31b-2b.2 zombies: an exited but unreaped process is terminated, and holds no files", Zombies),
+        ("M31b-2b.2 zombie leader: a Z leader whose other threads run is ALIVE and its files are found per task", ZombieLeader),
         ("M31b-2a real fpcalc (pinned official build): version and a 948-item fingerprint", RealFpcalc),
     };
 
@@ -940,6 +941,54 @@ internal static class FpcalcSpecs
         var interrupted = box.Runner().Version(box.Validated());
         Check(interrupted.Status == FpcalcStatus.SlotBusy && interrupted.Detail.Contains("interrupted run", StringComparison.Ordinal),
             $"an interrupted Running record stays even with owner and fpcalc gone ({interrupted.Status}: {interrupted.Detail})");
+    }
+
+    private static void ZombieLeader()
+    {
+        if (!Linux("zombie leader")) return;
+        // Model: a zombie LEADER whose other threads still run is a live process.
+        var fake = new ScriptedView();
+        fake.Processes[4300] = ProcRead<ProcStat>.Present(new ProcStat('Z', 77, 3));
+        Check(ProcessIdentity.Probe(new ProcessId { Pid = 4300, StartTicks = 77 }, fake).Item1 != Liveness.Gone, "a zombie leader with 3 threads is NOT gone");
+        Check(LinuxProcView.ParseStat("1 (x) Z" + string.Concat(Enumerable.Repeat(" 0", 14)) + " 20 0 3 0 77 0").Value?.Threads == 3, "num_threads is parsed");
+
+        // Real: python's main thread calls pthread_exit while a second thread keeps the probe file open.
+        if (!File.Exists("/usr/bin/python3"))
+        {
+            Console.WriteLine("  (python3 unavailable: the real zombie-leader case runs on the CI host lane)");
+            return;
+        }
+
+        var probe = Path.Combine(Path.GetTempPath(), "crescendarr-leader-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllBytes(probe, new byte[1]);
+        var baseline = AudioStager.OpenHolders(probe);
+        const string script = "import ctypes, sys, threading, time\nf = open(sys.argv[1], 'rb')\nthreading.Thread(target=time.sleep, args=(6,)).start()\nctypes.CDLL(None).pthread_exit(None)\n";
+        using var process = Process.Start(new ProcessStartInfo("/usr/bin/python3") { ArgumentList = { "-c", script, probe }, UseShellExecute = false })!;
+        try
+        {
+            ProcRead<ProcStat> stat = default!;
+            var clock = Stopwatch.StartNew();
+            do
+            {
+                Thread.Sleep(20);
+                stat = LinuxProcView.Instance.Stat(process.Id);
+            }
+            while (!(stat.Presence == ProcPresence.Present && stat.Value.State == 'Z' && stat.Value.Threads >= 2) && clock.Elapsed < TimeSpan.FromSeconds(4));
+            Check(stat.Presence == ProcPresence.Present && stat.Value.State == 'Z' && stat.Value.Threads >= 2,
+                $"a real zombie leader with a live thread exists ({stat.Presence} {(stat.Presence == ProcPresence.Present ? stat.Value : null)})");
+            var (liveness, why) = ProcessIdentity.Probe(new ProcessId { Pid = process.Id, StartTicks = stat.Value.StartTicks }, LinuxProcView.Instance);
+            Check(liveness != Liveness.Gone, "the identity probe does NOT call a zombie leader with live threads gone: " + why);
+            var holders = AudioStager.OpenHolders(probe);
+            Check(holders != 0, "the open-file scan never reports a file held by a zombie leader's live thread as free");
+            if (baseline >= 0) Check(holders >= 1, $"on a verifiable host the live thread's descriptor is found ({holders})");
+            Console.WriteLine("ZOMBIE_LEADER_REAL_OK");
+        }
+        finally
+        {
+            try { process.Kill(); } catch (InvalidOperationException) { }
+            process.WaitForExit(5000);
+            File.Delete(probe);
+        }
     }
 
     private static void Zombies()
