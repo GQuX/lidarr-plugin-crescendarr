@@ -120,10 +120,10 @@ class Baseline:
         check(not (self.lane.base / "crescendarr").exists(), f"{label}: no writer state folder anywhere in the disposable root")
 
 
-def connect(host: Host, mode: int, clients: list[int], allowed: str, cycle: int = 1) -> dict:
+def connect(host: Host, mode: int, clients: list[int], allowed: str, cycle: int = 1, extra: dict | None = None) -> dict:
     existing = [n for n in host.api("GET", "notification") if n.get("implementation") == "CrescendarrAuditConnect"]
     resource = existing[0] if existing else [s for s in host.api("GET", "notification/schema") if s.get("implementation") == "CrescendarrAuditConnect"][0]
-    values = {"mode": mode, "observedClients": clients, "allowedDownloadFolders": allowed, "cycleMinutes": cycle}
+    values = {"mode": mode, "observedClients": clients, "allowedDownloadFolders": allowed, "cycleMinutes": cycle, **(extra or {})}
     for f in resource["fields"]:
         if f["name"] in values:
             f["value"] = values[f["name"]]
@@ -413,7 +413,16 @@ RECORDING_VERDICTS = {
     "Crescendarr Synthetic Hits": "HoldsPreferredCopy",               # a compilation may own the preferred copy
     "Crescendarr Synthetic Live": "ContainsExclusive",                # a live recording is a different recording
     "Crescendarr Synthetic Album (Deluxe)": "ContainsExclusive",      # bonus track
+    "Synthetic Track 1 (Tagless)": "CatalogRedundantWithCopies",      # M31b fixture: R1 copy without MusicBrainz tags
+    "Synthetic Track 3 (Conflict)": "CatalogRedundantWithCopies",     # M31b fixture: R3 copy tagged with a WRONG recording ID
+    "Synthetic Track 3 (Corrupt Copy)": "CatalogRedundantWithCopies", # M31b fixture: R3 copy no tag reader can parse
 }
+
+# M31b: with embedded-tag inspection ON, the conflicting and the unreadable R3 copies send recording 3 to review.
+AUDIO_VERDICTS = {**RECORDING_VERDICTS,
+                  "Crescendarr Synthetic Album": "CatalogUnknown", "Synthetic Track 3": "CatalogUnknown",
+                  "Synthetic Track 3 (Conflict)": "CatalogUnknown", "Synthetic Track 3 (Corrupt Copy)": "CatalogUnknown"}
+AUDIO_ON = {"audioInspection": 1, "audioInspectionBudget": 100}
 
 
 def run_inventory(lane: Lane, host: Host, deadline: float = 240) -> tuple[dict, str, float]:
@@ -437,15 +446,23 @@ def verdicts(data: dict) -> dict[str, str]:
     return {r["Title"]: r["Verdict"] for r in data["releases"]}
 
 
-def check_healthy_inventory(data: dict, label: str) -> None:
+def check_healthy_inventory(data: dict, label: str, audio: bool = False) -> None:
     v = verdicts(data)
-    for title, wanted in RECORDING_VERDICTS.items():
+    for title, wanted in (AUDIO_VERDICTS if audio else RECORDING_VERDICTS).items():
         check(v.get(title) == wanted, f"{label}: {title} -> {wanted} (got {v.get(title)})")
     space = data["space"]
-    check(space["TheoreticalCopies"] == 3 and space["BlockedWhileMonitoredCopies"] == 1,
-          f"{label}: theoretical = EP R1, EP R2, compilation R2; blocked = the compilation's R2 copy; the album's lyric-holding R1 copy excluded ({space})")
-    check(space["VerifiedActionableCopies"] == 0 and space["VerifiedActionableBytes"] == 0, f"{label}: verified actionable is 0 (audio identity not read)")
-    check(all(r["AudioEvidence"] == "NotRead" and r["ActionEligibility"] == "NotEligible" for r in data["releases"]), f"{label}: every release NotRead / NotEligible")
+    if audio:
+        check(space["TheoreticalCopies"] == 4 and space["BlockedWhileMonitoredCopies"] == 1 and space["VerifiedActionableCopies"] == 2,
+              f"{label}: theoretical = EP R1/R2, tagless R1, compilation R2 (blocked); verified actionable = the two EP copies (both sides tag-verified) ({space})")
+        check(all(r["ActionEligibility"] == "NotEligible" for r in data["releases"]), f"{label}: every release is still NotEligible")
+        evidence = {r["Title"]: r["AudioEvidence"] for r in data["releases"]}
+        check(evidence["Crescendarr Synthetic EP"] == "Verified" and evidence["Synthetic Track 1 (Tagless)"] == "Provisional",
+              f"{label}: the EP is tag-verified, the tagless single only provisional ({evidence})")
+    else:
+        check(space["TheoreticalCopies"] == 6 and space["BlockedWhileMonitoredCopies"] == 1,
+              f"{label}: theoretical = EP R1/R2, compilation R2 (blocked), tagless R1, conflict R3, corrupt R3; the album's lyric-holding R1 copy excluded ({space})")
+        check(space["VerifiedActionableCopies"] == 0 and space["VerifiedActionableBytes"] == 0, f"{label}: verified actionable is 0 (audio identity not read)")
+        check(all(r["AudioEvidence"] == "NotRead" and r["ActionEligibility"] == "NotEligible" for r in data["releases"]), f"{label}: every release NotRead / NotEligible")
     check(data["counters"]["actionEligible"] == 0, f"{label}: nothing is action-eligible")
     titles = {r["AlbumId"]: r["Title"] for r in data["releases"]}
     check(any(titles.get(o["AlbumA"]) == "Crescendarr Synthetic Album" and titles.get(o["AlbumB"]) == "Crescendarr Synthetic Album (Deluxe)" and o["AContainedInB"]
@@ -479,7 +496,35 @@ def lane_recordings(lane: Lane, share=None) -> None:
         check("Catalog-level findings, not verified audio" in markdown and "Synthetic Track 1" in markdown, "the readable report states the evidence level")
         redacted = (state_dir(lane) / "recordings" / "inventory-redacted.json").read_text()
         check("Synthetic" not in redacted and str(lane.base) not in redacted, "the shareable inventory contains no names or paths")
+        check(data["audio"]["mode"] == "Off" and data["counters"]["copiesInspected"] == 0, "audio inspection is off by default: no audio file is read")
         base.compare(host, "after-inventory", settings=False)
+
+        # M31b: opt in to embedded-tag inspection of duplicate candidates.
+        connect(host, 1, [client["id"]], str(lane.watch), cycle=1440, extra=AUDIO_ON)
+        audio, audio_summary, _ = run_inventory(lane, host)
+        note("AUDIO " + json.dumps(audio["audio"]))
+        check_healthy_inventory(audio, "embedded tags", audio=True)
+        counters = audio["counters"]
+        check(audio["audio"]["candidates"] == 10 and audio["audio"]["reads"] == 10 and audio["audio"]["cacheHits"] == 0,
+              f"only the 10 copies of recordings held more than once were inspected ({audio['audio']})")
+        check(counters["copiesVerified"] == 7 and counters["copiesIncomplete"] == 1 and counters["copiesContradicting"] == 1 and counters["copiesInspectionFailed"] == 1,
+              f"7 agree, the tagless copy is incomplete, the wrong ID contradicts, the corrupt copy could not be inspected ({counters})")
+        r3 = next(g for g in audio["recordings"] if g["Key"].startswith("00000001") and g["Key"].endswith("000000000003"))
+        check(r3["Decision"] == "Undecided" and "audio evidence requires review" in r3["Reasons"][0], f"recording 3 goes to review ({r3['Reasons']})")
+        states = {c["Path"].rsplit("/", 1)[-1]: c["IdentityState"] for g in audio["recordings"] for c in g["Copies"]}
+        note("AUDIO_STATES " + json.dumps(states))
+        cached, cached_summary, _ = run_inventory(lane, host)
+        check(cached["audio"]["reads"] == 0 and cached["audio"]["cacheHits"] == 10, f"the second run reads no tags: all 10 from the cache ({cached['audio']})")
+        check_healthy_inventory(cached, "embedded tags from the cache", audio=True)
+        ep_copy = next(c["Path"] for g in audio["recordings"] for c in g["Copies"] if c["Path"].rsplit("/", 1)[-1].startswith("ep-01"))
+        st = os.stat(ep_copy)
+        os.utime(ep_copy, (st.st_atime, st.st_mtime + 60))
+        try:
+            touched, _, _ = run_inventory(lane, host)
+            check(touched["audio"]["reads"] == 1 and touched["audio"]["cacheHits"] == 9, f"a changed modification time re-reads exactly that file ({touched['audio']})")
+        finally:
+            os.utime(ep_copy, (st.st_atime, st.st_mtime))
+        base.compare(host, "after-audio-inspection", settings=False)
 
         if share is None:
             # Unreadable artist folder (the same signal as an unmounted or stale share): unknown, never redundant.
@@ -492,7 +537,8 @@ def lane_recordings(lane: Lane, share=None) -> None:
             finally:
                 os.chmod(artist, stat.S_IMODE(mode))
         else:
-            # Frozen SMB server (issue #72): the command must finish within its bounds, and nothing is redundant.
+            # Frozen SMB server (issue #72), with audio inspection ON: the command must finish within its bounds, nothing is
+            # redundant, and no copy is reported as contradicting or missing because storage did not answer.
             share.signal_server(signal.SIGSTOP)
             note("SMB_SERVER_FROZEN (SIGSTOP) for the inventory")
             # The kernel CIFS client answers stat from its attribute cache for up to actimeo (default 1 s). CI showed a run
@@ -505,20 +551,22 @@ def lane_recordings(lane: Lane, share=None) -> None:
                 check_unknown_storage(frozen, "frozen SMB server")
                 check(frozen["probe"]["workerStuck"] or any("not reachable" in n for n in frozen["probe"]["notes"]),
                       f"the report says storage was unresponsive ({frozen['probe']})")
+                check(frozen["counters"]["copiesContradicting"] == 0 or frozen["counters"]["copiesInspected"] == 0,
+                      "a frozen share never produces a contradiction")
             finally:
                 share.signal_server(signal.SIGCONT)
                 note("SMB_SERVER_RESUMED (SIGCONT)")
             limit = time.monotonic() + 300
             while True:
                 again, again_summary, _ = run_inventory(lane, host)
-                if "workerStuck=False" in again_summary and verdicts(again).get("Synthetic Track 1") == "CatalogRedundantWithCopies":
+                if "workerStuck=False" in again_summary and verdicts(again).get("Crescendarr Synthetic EP") == "CatalogRedundantWithCopies":
                     break
                 check(time.monotonic() < limit, "after the share resumed the inventory recovered")
                 time.sleep(15)
-            check_healthy_inventory(again, "after the share resumed")
+            check_healthy_inventory(again, "after the share resumed", audio=True)
 
         healthy, _, _ = run_inventory(lane, host)
-        check_healthy_inventory(healthy, "storage restored")
+        check_healthy_inventory(healthy, "storage restored", audio=True)
         base.compare(host, "final", settings=False)
         written = sorted(str(p.relative_to(lane.data)) for p in state_dir(lane).rglob("*") if p.is_file())
         check(written and all(w.startswith("crescendarr-audit/") for w in written), "every inventory file lives in the audit state folder")
