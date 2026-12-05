@@ -12,6 +12,7 @@
    - The library root folder is probed first.
    - A frozen call latches the worker as stuck: later probes answer "unknown" at once, and no second thread is ever started.
    - Unknown storage is never read as missing or empty.
+   - On kernel CIFS a `stat` can be served from the client's attribute cache (`actimeo`, 1 s by default). `Available` is therefore what the kernel reported, not proof that the server just answered. A run started right after the server was frozen was answered from that cache in CI. Anything that later acts must re-verify.
 
 ## Outputs
 

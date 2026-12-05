@@ -495,6 +495,10 @@ def lane_recordings(lane: Lane, share=None) -> None:
             # Frozen SMB server (issue #72): the command must finish within its bounds, and nothing is redundant.
             share.signal_server(signal.SIGSTOP)
             note("SMB_SERVER_FROZEN (SIGSTOP) for the inventory")
+            # The kernel CIFS client answers stat from its attribute cache for up to actimeo (default 1 s). CI showed a run
+            # started right after SIGSTOP finishing in 0.3 s with cached 'Available'. Wait well past the cache window so the
+            # inventory really meets a frozen server.
+            time.sleep(10)
             try:
                 frozen, frozen_summary, frozen_elapsed = run_inventory(lane, host, deadline=300)
                 check(frozen_elapsed < 200, f"the inventory command finished while the share was frozen ({frozen_elapsed:.1f} s)")
