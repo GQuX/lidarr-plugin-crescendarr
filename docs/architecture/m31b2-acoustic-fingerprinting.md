@@ -1,6 +1,6 @@
 # M31b-2: opt-in acoustic fingerprinting (technical design, for review)
 
-**Status:** design only. Nothing here is implemented. Audit-only and recommendation-only. Write-enabled Crescendarr stays **NO-GO**; #72 and the other recovery blockers stay open.
+**Status:** design approved in direction (review of 2026-12-04, decisions recorded in §8). Nothing here is implemented; fpcalc work starts only after M31b-1.1 (§6) is reviewed. Audit-only and recommendation-only. Write-enabled Crescendarr stays **NO-GO**; #72 and the other recovery blockers stay open.
 
 **Builds on:**
 - M31a: recording inventory and the single bounded storage worker;
@@ -28,7 +28,19 @@
 
 ## 1. Scope and modes
 
-**Setting:** *Audio inspection* gains a third value. The options become: `Off` (the default), `EmbeddedTags`, and `EmbeddedTagsAndFingerprints`. Fingerprinting is never on without tags. There is also a separate *fingerprints per run* budget, defaulting to 25 with a range of 1–500.
+**On demand, not daily.** Fingerprinting is **not** part of the scheduled inventory. It runs only from a separate manual command, *Crescendarr: fingerprint duplicate candidates* (`CrescendarrFingerprintScan`), which the operator starts. The scheduled inventory keeps showing the last fingerprint results from the cache, marked with their date.
+
+**Settings:**
+- *Audio inspection* keeps `Off` / `EmbeddedTags`. A separate opt-in, *Allow on-demand fingerprinting* (default off), enables the manual command. Fingerprinting is never available without tag inspection.
+- **Budgets per manual run:**
+
+  | Setting | Default (conservative) | Configurable maximum |
+  |---|---|---|
+  | Fingerprints per run | **10** | 25 (allowed range 1–25) |
+  | Bytes staged per run | **512 MiB** | 2 GiB |
+  | Per process | 30 s | fixed |
+  | Total | 300 s | fixed |
+  | Whole-file comparison | **off** | opt-in |
 
 **What gets fingerprinted:**
 - Only copies that M31b-1 has already put in a group of two or more copies of **one recording ID**, and only when that copy's tags came back as `Agrees` or `Incomplete`.
@@ -97,10 +109,23 @@
 
 **Becoming `Idle` again:** only when the tracked process has exited and been reaped, checked at the start of each run. The check is `Process.HasExited` while the handle is alive, otherwise `/proc/<pid>/stat`: absent, or a different start time, means gone.
 
-**Across restarts:**
-- The slot is persisted to `fingerprint/slot.json` in AppData.
-- On the first run after a Lidarr or container restart, a persisted `Unresolved` or `Running` PID still counts if `/proc/<pid>` exists, its `exe` resolves to the validated fpcalc and its start time matches. In that case it stays unresolved and nothing is started.
-- Inside a container the restart normally ends the PID namespace, so the record clears.
+**Across restarts:** the slot is persisted to `fingerprint/slot.json` in AppData with:
+- `pid` and `startTicks` (field 22 of `/proc/<pid>/stat`, in clock ticks since boot);
+- `bootId` from `/proc/sys/kernel/random/boot_id`;
+- `pidNamespace`: the inode of `/proc/self/ns/pid`, as `readlink` shows it (`pid:[4026532xxx]`);
+- `exeSha256` of the validated fpcalc.
+
+On the first manual run after a restart, a persisted `Running`/`Unresolved` record is assessed in this order:
+
+| Check | Result |
+|---|---|
+| `bootId` differs from the current boot | **The machine rebooted**: every process of the old boot is gone, so the record clears |
+| `pidNamespace` differs from ours | **Can't be assessed.** We are in a new container or PID namespace, and the PID means nothing here. The old process may still be alive in the host's namespace, stuck on the share. **Stay `Unresolved`** and report "cannot confirm that an earlier fpcalc process ended (different PID namespace); clear by restarting the host or manually". Fail closed |
+| Same boot and namespace, and `/proc/<pid>` absent | Gone: clear |
+| Same boot and namespace, PID present, but start time or `exe` differs | PID reused by another process: the original is gone, so clear |
+| Same boot, namespace, start time and `exe` | Still alive: stay `Unresolved`, and report its `/proc` state (`D` = stuck in kernel I/O) |
+
+**Clearing manually:** an operator clears a stale `Unresolved` record that can't be confirmed only by deleting `fingerprint/slot.json` while Lidarr is stopped. The report says so, and Crescendarr never clears it by itself.
 
 **Reporting:**
 - the state comes from `/proc/<pid>/stat` (`D` means stuck in kernel I/O) and is shown in the report and health message: "fingerprinting paused: process <pid> stuck in uninterruptible I/O since …";
@@ -152,12 +177,33 @@ bytes = min(size, ceil(size × (window + 15 s) / duration) + headerAllowance)
 - the `moov` index may be at the end, so these are staged **whole**, within the byte caps;
 - otherwise the result is `NotInspected: container needs whole file`.
 
-**Caps:** **256 MiB per file**, plus a per-run byte budget of **2 GiB by default**. Whole-file mode uses the same caps.
+**Caps:** **256 MiB per file**, **fail closed**. A file larger than 256 MiB in whole-file or MP4 mode, or whose computed prefix exceeds it, is `NotInspected: too large to stage`; it is never partially fingerprinted in place of a whole file. The per-run byte budget is **512 MiB by default** (configurable up to 2 GiB, §1). Unsupported containers (anything other than FLAC, MP3, Ogg Vorbis/Opus, WAV, AIFF and the MP4 family) are `NotInspected: unsupported format`, never attempted.
+
+### 3.2a Is the staged prefix enough audio? (VBR and large headers)
+
+A byte estimate can be wrong: VBR MP3 and FLAC spend bits unevenly, and a front-loaded picture or padding block can be larger than allowed for. So the staged prefix is **verified, not trusted**:
+
+1. **Decode check from fpcalc's own output.** fpcalc's JSON reports `duration` as the decoded length of what it read. For a prefix, it must be ≥ **window + 5 s** (125 s for the 120 s window), unless the prefix is the whole file. Otherwise the fingerprint is discarded as `InsufficientPrefix`.
+2. **One bounded retry.** On `InsufficientPrefix`, the prefix is doubled once (within the 256 MiB cap and the run's byte budget), and the extra bytes are appended from the source by the storage worker. If it still falls short: `NotInspected: could not stage enough decodable audio`.
+3. **Fingerprint length.** The raw fingerprint must contain at least `0.95 × expected items` for the window (≈ 8.07 items/s). Fewer items, for example because decoding stopped at a corrupt frame, means `InsufficientPrefix`, never a fingerprint with low similarity. This prevents a short or damaged prefix from producing a false *Challenges*.
+4. **VBR estimate.** For MP3 with a Xing/VBRI header, or FLAC with a SEEKTABLE, the prefix length uses that table's byte offset for (window + 15 s) when the tag reader can supply it. Otherwise it uses the proportional estimate with the header allowance.
+5. **Whole files are not checked for prefix length**, but they still have to match the catalog length rule.
 
 **Standard input instead of staging:** fpcalc does accept `pipe:0`, but staging is chosen.
 - An MP4 with its index at the end cannot be decoded from a pipe.
 - A staged file can be hashed and size-checked before fpcalc runs.
 - The process stays killable at every point, since it only reads local disk.
+
+### 3.2b Accounting for bytes read from the share
+
+The per-run byte budget limits **actual bytes read from the share**, not files or bytes that ended up staged.
+
+- **Counted per read.** Each chunk job returns the number of bytes `Read` actually returned. They are added to `sharedBytesRead` as soon as the job completes, whether or not staging finishes.
+- **Abandoned reads.** If a chunk job times out, its bytes are unknown. The run counts the **whole requested chunk** (1 MiB) as read (the conservative assumption), marks the worker stuck and stops.
+- **Retries and discarded attempts are counted too:** prefix-doubling retries, staging discarded because the file changed, and `InsufficientPrefix` attempts.
+- **The budget is checked before each chunk:** a chunk is requested only when `sharedBytesRead + chunkSize ≤ budget`. A file that would cross the budget is abandoned (its bytes so far still counted) and reported `NotInspected: byte budget reached`.
+- **Report:** `sharedBytesRead`, `sharedBytesAbandoned`, `stagingAttempts`, `stagingsDiscarded`, and the bytes per completed fingerprint. The budget can never be exceeded by more than one chunk's worth of bytes in flight at the moment of a stall.
+- **Tests** count bytes with a read-counting stream wrapper in the Disk specs, and compare against the CIFS client's `/proc/fs/cifs/Stats` read bytes in the disposable kernel-CIFS lane.
 
 ### 3.3 Clean-up of staged files
 
@@ -238,9 +284,12 @@ This is a small, separate fix that goes first.
 | `sleep 3600` | Killed at the timeout, reaped within the grace period, slot `Idle` |
 | Ignores SIGTERM | SIGKILL used, so the result is the same as above |
 | Forks a child that keeps stdout open | Tree kill; the pipe read doesn't hang; both gone |
-| **Stuck in D state** (real fpcalc on a kernel CIFS mount, server SIGSTOPped; this happens only in the test, since production never gives fpcalc a share path) | Kill issued; slot `Unresolved` with `/proc` state `D`; the next run starts **no** process and finishes on time with tags only; after SIGCONT the process exits, the next run frees the slot |
-| Lidarr restart while `Unresolved` | The persisted PID is still alive, so nothing is spawned; once it's gone, the slot clears |
+| **Simulated unresolved process** (ordinary CI) | A test-only `IProcessHost` stub reports `Kill` issued but `HasExited` false forever, with `/proc` state `D`. Expected: slot `Unresolved`; the next run starts **no** process (launch counter 0) and finishes on time with tags only; when the stub reports exit, the next run frees the slot |
+| Persisted slot recovery (ordinary CI, `/proc` readers stubbed) | Each row of the §2.4 table: different boot ID clears; different PID namespace stays `Unresolved`; absent PID clears; reused PID (other start time or `exe`) clears; same identity stays `Unresolved` |
+| Lidarr restart while `Unresolved` (real daemon lane, simulated) | A fake fpcalc that ignores SIGKILL can't be made in user space, so the persisted record of a still-running `sleep` process is used instead: nothing is spawned until it ends |
 | Wrong hash, writable location, symlink, network AppData | Unavailable, with the reason; zero process launches (counted) |
+
+**Real D-state test: special isolated environment only.** A real fpcalc stuck in kernel CIFS I/O can leave an unkillable process and a hung mount behind. That test runs only in a dedicated, manually dispatched workflow on a fresh disposable VM runner (`workflow_dispatch`, never on pull requests). It asserts the `Unresolved` behaviour and `D` state, then the VM is discarded; it is never run on shared or long-lived runners. Production never gives fpcalc a share path, so this test exists only to prove the slot latch against a real kernel stall.
 
 **Staging lanes:** a kernel-CIFS freeze **during staging** latches the storage worker, so fpcalc never starts and there's no contradiction. A size change during staging gives `ChangedDuringInspection`.
 
@@ -275,13 +324,12 @@ This is a small, separate fix that goes first.
 - **If this fails,** the bands move, or `Supports` stays display-only permanently.
 - **CI without your data:** a public, freely licensed set (for example Internet Archive concert recordings of the same song across several shows, re-encoded) covers the live and encode categories.
 
-## 8. Decisions requested
+## 8. Decisions (review of 2026-12-04)
 
-1. **Staging versus direct fpcalc on the share.** §3 makes fpcalc read only local staged copies, at the cost of up to 256 MiB per file of temporary AppData space, held one at a time. Approve staging as the only mode?
-2. **Allow-list of fpcalc hashes per Lidarr version and architecture** (§2.1.3): an unknown build is unavailable rather than trusted. Acceptable for LSIO arm64 users? Their hash would be added from the official arm64 tarball.
-3. **Defaults:**
-   - 25 fingerprints per run, 2 GiB staged bytes per run;
-   - 30 s per process, 300 s total;
-   - whole-file mode off.
-4. **Experimental effect:** only `Challenges` → review takes effect before §7.3; `Supports` is display-only. Confirm.
-5. **M31b-1.1 (§6)** as a separate small PR before any M31b-2 code.
+1. **Local staging is the only mode.** At most 256 MiB per file, one staged file at a time, local AppData only. Unsupported or oversized files fail closed (§3.2).
+2. **Pinned fpcalc hashes** per supported Lidarr build and architecture, including the official arm64 builds. An unknown binary never executes (§2.1).
+3. **Conservative defaults:** 10 fingerprints and 512 MiB staged per run, configurable up to 25 / 2 GiB for manual scans. 30 s per process, 300 s total, whole-file comparison off. Fingerprinting is **on demand** (a manual command), not part of the daily inventory (§1).
+4. **Experimental effect:** only low similarity (`Challenges`) may send a recording to review; high similarity is display-only; nothing is actionable (§5).
+5. **M31b-1.1 first,** in its own small PR (§6).
+
+Refinements added at review: prefix decode validation (§3.2a), boot-ID and PID-namespace checks on slot recovery (§2.4), simulated unresolved-process tests in ordinary CI with real D-state tests only in an isolated disposable environment (§7.1), and strict accounting of share bytes read (§3.2b).
