@@ -36,15 +36,18 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly string _folder;
         private readonly Func<string, long, int, byte[]> _readChunk;
         private readonly Func<string, LibraryStat?> _stat;
+        private readonly Func<string, string?> _mountIdentity;
 
         /// <param name="worker">The single bounded storage worker (all library I/O).</param>
         /// <param name="slot">The run's slot (its record is the staging ledger).</param>
         /// <param name="fingerprintFolder">Crescendarr's state folder + "/fingerprint".</param>
         /// <param name="readChunkForTests">Test seam: replaces the library read (blocking or slow storage). Null in production.</param>
         /// <param name="statForTests">Test seam: replaces the library stat. Null in production.</param>
+        /// <param name="mountIdentityForTests">Test seam: replaces the /proc/self/mountinfo lookup. Null in production.</param>
         public AudioStager(BoundedProbe worker, FingerprintSlot slot, string fingerprintFolder,
-            Func<string, long, int, byte[]>? readChunkForTests = null, Func<string, LibraryStat?>? statForTests = null)
+            Func<string, long, int, byte[]>? readChunkForTests = null, Func<string, LibraryStat?>? statForTests = null, Func<string, string?>? mountIdentityForTests = null)
         {
+            _mountIdentity = mountIdentityForTests ?? Disk.MountIdentity;
             _worker = worker;
             _slot = slot;
             _folder = Path.Combine(Path.GetFullPath(fingerprintFolder).TrimEnd('/'), FolderName);
@@ -193,7 +196,24 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public static IReadOnlyList<StagingAttempt> ReleaseRetained(SlotRecord record, string fingerprintFolder, IProcView view)
         {
             var folder = Path.Combine(Path.GetFullPath(fingerprintFolder).TrimEnd('/'), FolderName);
+            // Not on the fingerprint folder's own local filesystem: touch nothing (a stall, or a mount hiding the recorded
+            // files, which would then look "already gone" and lose their ledger entries). Everything stays recorded.
+            if (MountProblem(folder, Disk.MountIdentity) != null) return record.Attempts.ToList();
             return record.Attempts.Where(a => !a.Valid || !DeleteIfUnheld(folder, a.FileName, view)).ToList();
+        }
+
+        /// <summary>
+        /// The staging folder must be on a trusted LOCAL filesystem and on the SAME mount as its parent (the fingerprint
+        /// folder, which the slot store already requires to be local), so nothing can be mounted at it. Uses
+        /// /proc/self/mountinfo only: the folder itself is never touched, so this cannot stall on storage.
+        /// </summary>
+        internal static string? MountProblem(string folder, Func<string, string?> mountIdentity)
+        {
+            var mount = mountIdentity(folder);
+            var parent = mountIdentity(Path.GetDirectoryName(folder)!);
+            if (mount == null || !FileSlotStore.LocalFilesystems.Contains(mount.Split('|')[0], StringComparer.Ordinal) || !string.Equals(mount, parent, StringComparison.Ordinal))
+                return $"the staging folder is not on the fingerprint folder's trusted local filesystem ({mount ?? "mount unknown"})";
+            return null;
         }
 
         private static bool DeleteIfUnheld(string folder, string fileName, IProcView view)
@@ -365,6 +385,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 #if CRESCENDARR_AUDIT_BUILD
             AuditBarrier.RequireStatePath(_folder);
 #endif
+            // Before ANY filesystem access to the folder: a mount at it could stall the calling (Lidarr) thread.
+            var mountProblem = MountProblem(_folder, _mountIdentity);
+            if (mountProblem != null) return mountProblem;
             try
             {
                 if (Disk.HasLinkInChain(Path.GetDirectoryName(_folder)!, "/") || Disk.IsLink(_folder)) return "the staging path traverses a symbolic link";

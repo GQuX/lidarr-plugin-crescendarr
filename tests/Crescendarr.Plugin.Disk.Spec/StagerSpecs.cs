@@ -18,6 +18,7 @@ internal static class StagerSpecs
         ("M31b-2b.2 staging: the byte budget is admitted before each read; abandoned and discarded bytes are counted", Budget),
         ("M31b-2b.2 staging: retained space (unknown files included) cannot be exceeded and unknown files are never deleted", RetainedQuota),
         ("M31b-2b.2 staging: a failed ledger write creates no file", LedgerFailure),
+        ("M31b-2b.2 staging: a staging folder that is a separate or non-local mount is refused before it is touched; retained files stay recorded", StagingMount),
         ("M31b-2b.2 cleanup: files held open (this or another process), symlinks and concurrent releases are handled conservatively", Cleanup),
         ("M31b-2b.2 recovery: crashes before/after ownership publication, live or unverifiable owners, reboot, corrupt ledger", Recovery),
         ("M31b-2b.2 unverifiable host: a same-uid process with unreadable descriptors (e.g. systemd's sd-pam) means nothing is deleted", UnverifiableHost),
@@ -57,7 +58,8 @@ internal static class StagerSpecs
         public FingerprintSlot Slot { get; }
         public BoundedProbe Worker { get; } = new(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available);
 
-        public AudioStager Stager(Func<string, long, int, byte[]>? read = null, Func<string, LibraryStat?>? stat = null) => new(Worker, Slot, Fingerprint, read, stat);
+        public AudioStager Stager(Func<string, long, int, byte[]>? read = null, Func<string, LibraryStat?>? stat = null, Func<string, string?>? mount = null) =>
+            new(Worker, Slot, Fingerprint, read, stat, mount);
 
         public Reservation Run()
         {
@@ -343,6 +345,29 @@ internal static class StagerSpecs
         store.Fail = true;
         var result = env.Stager().Stage(run, env.Candidate("t.wav", Wave(30), 30_000), new StagingBudget(StagingPolicy.DefaultRunReadBudget), 0, PerChunk, Forever);
         Check(result.Status == StagingStatus.LedgerFailed && !Directory.EnumerateFiles(env.Staging).Any(), "an attempt that cannot be recorded is never created");
+    }
+
+    private static void StagingMount()
+    {
+        if (!Linux("staging mount")) return;
+        using var env = new Env();
+        var staging = Path.Combine(env.Fingerprint, AudioStager.FolderName);
+        var local = Disk.MountIdentity(env.Fingerprint);
+        Check(AudioStager.MountProblem(staging, Disk.MountIdentity) == null, "this host's real staging folder (same local mount as its parent) is accepted: " + local);
+        foreach (var (mount, why) in new (Func<string, string?>, string)[]
+                 {
+                     (p => p == staging ? "cifs|//nas/music|" + staging : local, "a NAS share mounted AT the staging folder"),
+                     (p => p == staging ? "ext4|/dev/sdb1|" + staging : local, "a different local filesystem mounted at the staging folder"),
+                     (_ => "nfs4|nas:/state|/", "a fingerprint folder on network storage"),
+                     (_ => null, "an unknown mount"),
+                 })
+        {
+            var run = env.Run();
+            var result = env.Stager(mount: mount).Stage(run, env.Candidate("t.wav", Wave(30), 30_000), new StagingBudget(StagingPolicy.DefaultRunReadBudget), 0, PerChunk, Forever);
+            Check(result.Status == StagingStatus.Refused && result.Detail.Contains("trusted local filesystem", StringComparison.Ordinal), $"{why}: refused ({result.Status}: {result.Detail})");
+            Check(!Directory.Exists(staging), $"{why}: the staging folder was never touched or created");
+            env.Slot.Release(run);
+        }
     }
 
     private static void Cleanup()
