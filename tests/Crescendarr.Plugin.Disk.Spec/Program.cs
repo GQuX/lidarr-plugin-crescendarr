@@ -26,6 +26,12 @@ internal static class Program
             ("M31a bounded probe: a frozen call returns within the deadline, latches stuck, never spawns a second thread", BoundedFrozen),
             ("M31a bounded probe: per-run stat budget and total deadline leave the rest NotProbed (unknown)", BoundedBudget),
             ("M31a bounded probe: real files on disk (missing, size mismatch, symlink, available)", BoundedRealFiles),
+            ("M31b inspector: second run answers from the cache after a stat, without reading tags", InspectCacheHit),
+            ("M31b inspector: size or modification-time change invalidates exactly that entry", InspectInvalidation),
+            ("M31b inspector: read budget per run; cached files do not count; the rest stay not inspected", InspectBudget),
+            ("M31b inspector: a frozen read stops inspection within its deadline, latches the worker, never retries", InspectFrozen),
+            ("M31b inspector: corrupt files are cached as unreadable; a vanished file is evicted; reader exceptions are contained", InspectCorruptAndMissing),
+            ("M31b inspector: an interrupted run keeps prior cache entries; a policy change invalidates everything", InspectInterruptedAndPolicy),
         };
         var failed = 0;
         foreach (var (name, test) in specs)
@@ -265,5 +271,131 @@ internal static class Program
         Check(report.Answers[1] == ProbeAnswer.Available && report.Answers[2] == ProbeAnswer.Missing &&
               report.Answers[3] == ProbeAnswer.SizeMismatch && (!report.Answers.ContainsKey(4) || report.Answers[4] == ProbeAnswer.ReachedThroughLink),
             $"real states: {string.Join(",", report.Answers.OrderBy(a => a.Key).Select(a => a.Value))}");
+    }
+
+    // ---------- M31b inspector ----------
+    private static readonly Crescendarr.Core.Recordings.TagReading GoodTags =
+        new(Crescendarr.Core.Recordings.InspectionStatus.Read, "00000001-0000-4000-8000-000000000001", null, "Song", "Band", 200_000, false, null);
+
+    private static (List<InspectionCandidate> Candidates, string Dir) AudioFiles(int count)
+    {
+        var dir = Path.Combine(root, "music");
+        Directory.CreateDirectory(dir);
+        var list = new List<InspectionCandidate>();
+        for (var i = 1; i <= count; i++)
+        {
+            var path = Path.Combine(dir, $"{i:00}.flac");
+            File.WriteAllBytes(path, new byte[100 + i]);
+            list.Add(new InspectionCandidate(i, path, 100 + i));
+        }
+
+        return (list, dir);
+    }
+
+    private static void InspectCacheHit()
+    {
+        var (files, _) = AudioFiles(3);
+        var reads = 0;
+        var inspector = new AudioEvidenceInspector(new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available), _ => { Interlocked.Increment(ref reads); return GoodTags; });
+        var cache = new AudioEvidenceInspector.CacheFile();
+        var first = inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
+        var second = inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
+        Check(first.Reads == 3 && first.CacheHits == 0 && second.Reads == 0 && second.CacheHits == 3 && reads == 3, $"3 reads, then 3 cache hits (reads={reads})");
+        Check(second.Readings.Values.All(r => r.FromCache && r.RecordingId == GoodTags.RecordingId), "cached readings carry the evidence and say they are cached");
+        var reloaded = AudioEvidenceInspector.LoadCache(Path.Combine(root, "none.json"));
+        Check(reloaded.Entries.Count == 0, "a missing cache file starts empty");
+        var path = Path.Combine(root, "cache.json");
+        File.WriteAllText(path, AudioEvidenceInspector.Serialize(cache));
+        Check(AudioEvidenceInspector.LoadCache(path).Entries.Count == 3, "the cache round-trips through its file");
+    }
+
+    private static void InspectInvalidation()
+    {
+        var (files, _) = AudioFiles(3);
+        var reads = 0;
+        var inspector = new AudioEvidenceInspector(new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available), _ => { Interlocked.Increment(ref reads); return GoodTags; });
+        var cache = new AudioEvidenceInspector.CacheFile();
+        inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
+        File.SetLastWriteTimeUtc(files[0].Path, DateTime.UtcNow.AddMinutes(5));       // retagged elsewhere
+        File.WriteAllBytes(files[1].Path, new byte[999]);                               // replaced
+        var again = inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
+        Check(again.Reads == 2 && again.CacheHits == 1 && reads == 5, $"exactly the two changed files are re-read (reads={again.Reads}, hits={again.CacheHits})");
+    }
+
+    private static void InspectBudget()
+    {
+        var (files, _) = AudioFiles(5);
+        var inspector = new AudioEvidenceInspector(new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available), _ => GoodTags);
+        var cache = new AudioEvidenceInspector.CacheFile();
+        var first = inspector.Inspect(files, cache, 2, TimeSpan.FromSeconds(30));
+        Check(first.Reads == 2 && first.BudgetExhausted && first.Readings.Count == 2, "budget 2: two read, three left not inspected");
+        var second = inspector.Inspect(files, cache, 2, TimeSpan.FromSeconds(30));
+        Check(second.CacheHits == 2 && second.Reads == 2 && second.Readings.Count == 4, "next run: 2 cached (free) + 2 new reads");
+    }
+
+    private static void InspectFrozen()
+    {
+        var (files, _) = AudioFiles(4);
+        using var frozen = new ManualResetEventSlim(false);
+        var calls = 0;
+        var worker = new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available);
+        var inspector = new AudioEvidenceInspector(worker, path =>
+        {
+            Interlocked.Increment(ref calls);
+            if (path.EndsWith("02.flac", StringComparison.Ordinal)) frozen.Wait();      // tag read against a SIGSTOPped server
+            return GoodTags;
+        });
+        var cache = new AudioEvidenceInspector.CacheFile();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var report = inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(60));
+        clock.Stop();
+        Check(clock.Elapsed < AudioEvidenceInspector.PerFile + TimeSpan.FromSeconds(3), $"returned within one per-file deadline ({clock.ElapsedMilliseconds} ms)");
+        Check(report.Readings[2].Status == Crescendarr.Core.Recordings.InspectionStatus.StorageUnavailable && report.WorkerStuck && !report.Readings.ContainsKey(3),
+            "the frozen file is 'storage unavailable' and inspection stopped");
+        Check(calls == 2 && !cache.Entries.ContainsKey("2"), "no further reads and nothing cached for the frozen file");
+        var again = inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(60));
+        Check(again.Readings.Count == 0 && calls == 2 && worker.ThreadsCreated == 1, "while stuck, a new run issues no storage call at all");
+        frozen.Set();
+    }
+
+    private static void InspectCorruptAndMissing()
+    {
+        var (files, _) = AudioFiles(3);
+        var reads = 0;
+        var unreadable = new Crescendarr.Core.Recordings.TagReading(Crescendarr.Core.Recordings.InspectionStatus.Unreadable, null, null, null, null, 0, false, "header not found");
+        var inspector = new AudioEvidenceInspector(new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available), path =>
+        {
+            Interlocked.Increment(ref reads);
+            if (path.EndsWith("03.flac", StringComparison.Ordinal)) throw new InvalidDataException("parser bug");
+            return path.EndsWith("01.flac", StringComparison.Ordinal) ? unreadable : GoodTags;
+        });
+        var cache = new AudioEvidenceInspector.CacheFile();
+        var first = inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
+        Check(first.Readings[1].Status == Crescendarr.Core.Recordings.InspectionStatus.Unreadable && cache.Entries.ContainsKey("1"), "corrupt: unreadable and cached");
+        Check(first.Readings[3].Status == Crescendarr.Core.Recordings.InspectionStatus.Unreadable && first.Failures == 2, "a reader exception is contained as unreadable");
+        var second = inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
+        Check(second.Readings[1].FromCache, "the corrupt file is not re-read every run");
+        File.Delete(files[1].Path);
+        var third = inspector.Inspect(files, cache, 100, TimeSpan.FromSeconds(30));
+        Check(third.Readings[2].Status == Crescendarr.Core.Recordings.InspectionStatus.Unreadable && !cache.Entries.ContainsKey("2"), "a vanished file is reported and evicted");
+    }
+
+    private static void InspectInterruptedAndPolicy()
+    {
+        var (files, dir) = AudioFiles(3);
+        var inspector = new AudioEvidenceInspector(new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available), _ => GoodTags);
+        var cache = new AudioEvidenceInspector.CacheFile();
+        inspector.Inspect(files.Take(2).ToList(), cache, 100, TimeSpan.FromSeconds(30));
+        var path = Path.Combine(root, "cache.json");
+        File.WriteAllText(path, AudioEvidenceInspector.Serialize(cache));
+        // A crash mid-run never rewrites the file: the next run starts from the last completed cache.
+        var resumed = AudioEvidenceInspector.LoadCache(path);
+        var next = inspector.Inspect(files, resumed, 100, TimeSpan.FromSeconds(30));
+        Check(next.CacheHits == 2 && next.Reads == 1, "after an interruption only the unfinished file is read");
+        File.WriteAllText(path, AudioEvidenceInspector.Serialize(resumed).Replace(AudioEvidenceInspector.CachePolicy, "embedded-tags-v0", StringComparison.Ordinal));
+        Check(AudioEvidenceInspector.LoadCache(path).Entries.Count == 0, "an older cache policy is discarded");
+        File.WriteAllText(path, "{ not json");
+        Check(AudioEvidenceInspector.LoadCache(path).Entries.Count == 0, "an unreadable cache starts empty");
+        _ = dir;
     }
 }

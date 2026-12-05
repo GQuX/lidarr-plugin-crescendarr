@@ -20,6 +20,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
     public sealed record ProbeReport(IReadOnlyDictionary<int, ProbeAnswer> Answers, IReadOnlyList<string> Notes, bool WorkerStuck, int Performed);
 
+    /// <summary>M31b: outcome of one arbitrary storage job on the shared worker.</summary>
+    public enum WorkStatus { Completed, TimedOut, WorkerBusy, WorkerStuck, Failed }
+
+    public sealed record WorkResult<T>(WorkStatus Status, T Value, string Error);
+
     public sealed class BoundedProbe
     {
         public static readonly BoundedProbe Shared = new BoundedProbe(DefaultRootProbe, DefaultFileProbe);
@@ -113,27 +118,46 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// </summary>
         private ProbeAnswer Execute(Func<ProbeAnswer> probe, TimeSpan timeout, TimeSpan perProbe, out bool completed)
         {
-            completed = false;
+            var result = Run(() => (object)probe(), timeout, latchOnTimeout: timeout >= perProbe);
+            completed = result.Status == WorkStatus.Completed;
+            return result.Status switch
+            {
+                WorkStatus.Completed => (ProbeAnswer)result.Value,
+                WorkStatus.WorkerBusy => ProbeAnswer.NotProbed,
+                WorkStatus.TimedOut when timeout < perProbe => ProbeAnswer.NotProbed,
+                _ => ProbeAnswer.Unavailable,
+            };
+        }
+
+        /// <summary>
+        /// M31b: one storage job (for example a tag read) on the SAME single worker, with the same rules as a probe: queued only
+        /// to an idle worker, waited for at most <paramref name="timeout"/>, and an overrun latches the worker as stuck so no
+        /// further storage call is issued until it returns. Never throws; a job exception is reported as Failed.
+        /// </summary>
+        public WorkResult<T> RunJob<T>(Func<T> work, TimeSpan timeout) where T : class
+        {
+            var result = Run(() => work(), timeout, latchOnTimeout: true);
+            return new WorkResult<T>(result.Status, result.Value as T, result.Error);
+        }
+
+        private WorkResult<object> Run(Func<object> work, TimeSpan timeout, bool latchOnTimeout)
+        {
             Job job;
             lock (_gate)
             {
-                if (_running != null && _running.Overdue) return ProbeAnswer.Unavailable;
-                if (_running != null || _pending != null || _jobs.Count > 0) return ProbeAnswer.NotProbed;
+                if (_running != null && _running.Overdue) return new WorkResult<object>(WorkStatus.WorkerStuck, null, null);
+                if (_running != null || _pending != null || _jobs.Count > 0) return new WorkResult<object>(WorkStatus.WorkerBusy, null, null);
                 EnsureWorker();
-                job = new Job(probe);
+                job = new Job(work);
                 _pending = job;
                 _jobs.Add(job);
             }
 
             if (job.Done.Wait(timeout))
-            {
-                completed = true;
-                return job.Answer;
-            }
+                return job.Error == null ? new WorkResult<object>(WorkStatus.Completed, job.Result, null) : new WorkResult<object>(WorkStatus.Failed, null, job.Error);
 
-            if (timeout < perProbe) return ProbeAnswer.NotProbed;
-            job.MarkOverdue();
-            return ProbeAnswer.Unavailable;
+            if (latchOnTimeout) job.MarkOverdue();
+            return new WorkResult<object>(WorkStatus.TimedOut, null, null);
         }
 
         private void EnsureWorker()
@@ -153,8 +177,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     _running = job;
                     if (ReferenceEquals(_pending, job)) _pending = null;
                 }
-                try { job.Answer = job.Probe(); }
-                catch (Exception) { job.Answer = ProbeAnswer.Unavailable; }
+                try { job.Result = job.Work(); }
+                catch (Exception error) { job.Error = error.GetType().Name + ": " + error.Message; }
                 finally
                 {
                     lock (_gate) _running = null;
@@ -185,13 +209,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             private int _overdue;
 
-            public Job(Func<ProbeAnswer> probe) => Probe = probe;
+            public Job(Func<object> work) => Work = work;
 
-            public Func<ProbeAnswer> Probe { get; }
+            public Func<object> Work { get; }
 
             public ManualResetEventSlim Done { get; } = new ManualResetEventSlim(false);
 
-            public ProbeAnswer Answer { get; set; } = ProbeAnswer.Unavailable;
+            public object Result { get; set; }
+
+            public string Error { get; set; }
 
             public bool Overdue => Volatile.Read(ref _overdue) == 1;
 

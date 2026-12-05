@@ -111,11 +111,25 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             foreach (var (id, answer) in probe.Answers) availability[id] = Enum.Parse<Availability>(answer.ToString());
             var result = RecordingInventory.Build(input with { FileAvailability = availability }, ranking);
 
+            // Phase 3 (M31b, opt-in): embedded-tag evidence for duplicate candidates only, on the same single worker.
+            InspectionReport inspection = null;
+            if (settings.AudioInspection == (int)CrescendarrAudioInspection.EmbeddedTags)
+            {
+                var candidates = RecordingInventory.InspectionCandidates(result)
+                    .Select(c => new InspectionCandidate(c.TrackFileId, Path.GetFullPath(c.Path), c.Size)).ToList();
+                var cachePath = Path.Combine(state, "recordings", "audio-evidence-cache.json");
+                var cache = AudioEvidenceInspector.LoadCache(cachePath);
+                inspection = new AudioEvidenceInspector(BoundedProbe.Shared, StockTagReader.Read).Inspect(candidates, cache, settings.AudioInspectionBudget, AudioEvidenceInspector.Total);
+                Disk.WriteDurable(cachePath, AudioEvidenceInspector.Serialize(cache), replace: true);
+                var identities = Identities(input, result, inspection.Readings);
+                result = RecordingInventory.Build(input with { FileAvailability = availability, FileIdentity = identities }, ranking);
+            }
+
             var notes = new List<string>(probe.Notes);
             if (wanted.Count != requests.Count) notes.Add($"{wanted.Count - requests.Count} cop(ies) lie outside every configured root folder: treated as unknown");
-            WriteReports(state, input, result, paths, notes, probe, dbSeconds, clock.Elapsed.TotalSeconds, message.Reason);
+            WriteReports(state, input, result, paths, notes, probe, dbSeconds, clock.Elapsed.TotalSeconds, message.Reason, settings, inspection);
             AuditLog.Emit(_logger, "AUDIT_RECORDINGS_SUMMARY " + string.Join(" ", result.Counters.Select(c => c.Key + "=" + c.Value)) +
-                $" probed={probe.Performed} workerStuck={probe.WorkerStuck} theoreticalBytes={result.Space.TheoreticalBytes} verifiedActionableBytes={result.Space.VerifiedActionableBytes} seconds={clock.Elapsed.TotalSeconds:0.0}");
+                $" probed={probe.Performed} workerStuck={probe.WorkerStuck} audio={(inspection == null ? "off" : $"candidates:{inspection.Candidates},reads:{inspection.Reads},cacheHits:{inspection.CacheHits},failures:{inspection.Failures}")} theoreticalBytes={result.Space.TheoreticalBytes} verifiedActionableBytes={result.Space.VerifiedActionableBytes} seconds={clock.Elapsed.TotalSeconds:0.0}");
         }
 
         private (InventoryInput, Dictionary<string, QualityProfile>, Dictionary<string, QualityModel>, Dictionary<int, string>) ReadCatalog()
@@ -133,7 +147,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 monitoredRelease.TryGetValue(album.Id, out var release);
                 albums.Add(new CatalogAlbum(album.Id, artist.Id, artist.Name, album.Title, album.ForeignAlbumId, album.AlbumType,
                     (album.SecondaryTypes ?? new List<SecondaryAlbumType>()).Select(s => s.Name).ToImmutableArray(), album.Monitored,
-                    release?.Id ?? 0, release?.ForeignReleaseId, profileKey));
+                    release?.Id ?? 0, release?.ForeignReleaseId, profileKey, artist.Metadata?.Value?.ForeignArtistId));
             }
 
             var releaseToAlbum = monitoredRelease.Values.ToDictionary(r => r.Id, r => r.AlbumId);
@@ -178,8 +192,28 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return (new InventoryInput(albums.ToImmutableArray(), catalogTracks, catalogFiles, new Dictionary<int, Availability>()), profiles, tokens, paths);
         }
 
+        /// <summary>Catalog facts for each inspected copy: its group's recording IDs, its own album's artist, its tracks' titles and length.</summary>
+        private static Dictionary<int, AudioIdentityResult> Identities(InventoryInput input, InventoryResult result, Dictionary<int, TagReading> readings)
+        {
+            var albums = input.Albums.ToDictionary(a => a.AlbumId);
+            var files = input.Files.ToDictionary(f => f.TrackFileId);
+            var tracksByFile = input.Tracks.Where(t => t.TrackFileId > 0).GroupBy(t => t.TrackFileId).ToDictionary(g => g.Key, g => g.ToList());
+            var groupIds = result.Groups.SelectMany(g => g.Copies.Select(c => (c.TrackFileId, g.RecordingIds))).GroupBy(x => x.TrackFileId).ToDictionary(g => g.Key, g => g.First().RecordingIds);
+            var identities = new Dictionary<int, AudioIdentityResult>();
+            foreach (var (fileId, reading) in readings)
+            {
+                if (!files.TryGetValue(fileId, out var file) || !groupIds.TryGetValue(fileId, out var ids)) continue;
+                var linked = tracksByFile.TryGetValue(fileId, out var list) ? list : new List<CatalogTrack>();
+                var facts = new CopyCatalogFacts(ids, albums.TryGetValue(file.AlbumId, out var album) ? album.ArtistForeignId : null,
+                    linked.Select(t => t.Title).Distinct().ToImmutableArray(), linked.Count == 1 ? linked[0].DurationMs : 0);
+                identities[fileId] = AudioIdentity.Assess(reading, facts);
+            }
+
+            return identities;
+        }
+
         private static void WriteReports(string state, InventoryInput input, InventoryResult result, Dictionary<int, string> paths, List<string> notes,
-            ProbeReport probe, double dbSeconds, double totalSeconds, string reason)
+            ProbeReport probe, double dbSeconds, double totalSeconds, string reason, CrescendarrAuditSettings settings, InspectionReport inspection)
         {
             var folder = Path.Combine(state, "recordings");
             var albumTitles = input.Albums.ToDictionary(a => a.AlbumId, a => a.Title);
@@ -196,13 +230,21 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 counters = result.Counters,
                 space = result.Space,
                 probe = new { performed = probe.Performed, workerStuck = probe.WorkerStuck, notes, databaseSeconds = dbSeconds, totalSeconds },
+                audio = inspection == null
+                    ? (object)new { mode = "Off", note = "audio inspection is off: audio identity is NotRead for every copy" }
+                    : new
+                    {
+                        mode = "EmbeddedTags", policy = AudioEvidenceInspector.CachePolicy, candidates = inspection.Candidates, reads = inspection.Reads,
+                        cacheHits = inspection.CacheHits, failures = inspection.Failures, budget = settings.AudioInspectionBudget, budgetExhausted = inspection.BudgetExhausted,
+                        workerStuck = inspection.WorkerStuck, notes = inspection.Notes,
+                    },
                 releases = result.Releases,
                 overlaps = result.Overlaps,
                 neighbours = result.Neighbours,
                 recordings = result.Groups.Where(g => g.Appearances.Select(a => a.AlbumId).Distinct().Count() > 1 || g.Copies.Length > 1),
             };
             Disk.WriteDurable(Path.Combine(folder, "inventory.json"), JsonSerializer.Serialize(report, Json), replace: true);
-            Disk.WriteDurable(Path.Combine(folder, "inventory.md"), Markdown(result, albumTitles, notes), replace: true);
+            Disk.WriteDurable(Path.Combine(folder, "inventory.md"), Markdown(result, albumTitles, inspection == null ? notes : notes.Concat(inspection.Notes).ToList()), replace: true);
             Disk.WriteDurable(Path.Combine(folder, "inventory-redacted.json"), JsonSerializer.Serialize(new
             {
                 schema = 1,
@@ -267,6 +309,25 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 {
                     var (inner, outer) = o.AContainedInB ? (o.AlbumA, o.AlbumB) : (o.AlbumB, o.AlbumA);
                     text.Append("| ").Append(T(inner)).Append(" | ").Append(T(outer)).Append(" | ").Append(o.Shared).Append(" |\n");
+                }
+            }
+
+            var doubtful = result.Groups.SelectMany(g => g.Copies.Where(c => c.IdentityState is AudioIdentityState.Contradicts or AudioIdentityState.Ambiguous or AudioIdentityState.InspectionFailed)
+                .Select(c => (g, c))).Take(200).ToList();
+            if (result.Counters.TryGetValue("copiesInspected", out var inspected) && inspected > 0)
+            {
+                text.Append("\n## Audio evidence (embedded tags; supporting evidence only)\n\n| State | Copies |\n|---|---|\n")
+                    .Append("| Agrees with the catalog | ").Append(result.Counters["copiesVerified"]).Append(" |\n")
+                    .Append("| Tags incomplete (not assumed wrong) | ").Append(result.Counters["copiesIncomplete"]).Append(" |\n")
+                    .Append("| Contradicts the catalog | ").Append(result.Counters["copiesContradicting"]).Append(" |\n")
+                    .Append("| Ambiguous | ").Append(result.Counters["copiesAmbiguous"]).Append(" |\n")
+                    .Append("| Inspection could not be completed | ").Append(result.Counters["copiesInspectionFailed"]).Append(" |\n");
+                if (doubtful.Count > 0)
+                {
+                    text.Append("\nRecordings sent to review by audio evidence:\n\n");
+                    foreach (var (g, c) in doubtful)
+                        text.Append("- ").Append(g.Title.Replace("|", "/", StringComparison.Ordinal)).Append(" — ").Append(T(c.AlbumId)).Append(": ").Append(c.IdentityState)
+                            .Append(" (").Append(c.IdentityReasons.IsDefault ? string.Empty : c.IdentityReasons.LastOrDefault()).Append(")\n");
                 }
             }
 
