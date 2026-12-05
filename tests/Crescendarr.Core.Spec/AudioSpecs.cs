@@ -20,6 +20,8 @@ internal static class AudioSpecs
         ("A10 inventory: verified-actionable needs BOTH the redundant and the preferred copy Verified; still NotEligible", VerifiedNeedsBoth),
         ("A11 inventory: provisional and not-inspected copies keep M31a behaviour; release evidence is the weakest involved", WeakestEvidence),
         ("A12 inspection candidates: only available copies of recordings held more than once (a small fraction)", Candidates),
+        ("A13 report wording is truthful per mode: 'no audio opened' only when off; tags described as metadata, never as audio", Wording),
+        ("A14 tag-verified potential savings are never action-eligible: a separate always-zero action-eligible figure", NeverEligibleFigure),
     };
 
     private const string Rec = "00000001-0000-4000-8000-000000000001";
@@ -147,12 +149,12 @@ internal static class AudioSpecs
     {
         var input = Library((1, 1, "Album", "FLAC"), (2, 2, "Single", "MP3"));
         var onlyRedundant = RecordingInventory.Build(input with { FileIdentity = new Dictionary<int, AudioIdentityResult> { [2] = Id(AudioIdentityState.Agrees, AudioEvidence.Verified) } }, new Ranks());
-        Expect(onlyRedundant.Space.VerifiedActionableCopies == 0, "the preferred copy was not verified");
+        Expect(onlyRedundant.Space.TagVerifiedCandidateCopies == 0, "the preferred copy was not verified");
         var both = RecordingInventory.Build(input with
         {
             FileIdentity = new Dictionary<int, AudioIdentityResult> { [1] = Id(AudioIdentityState.Agrees, AudioEvidence.Verified), [2] = Id(AudioIdentityState.Agrees, AudioEvidence.Verified) },
         }, new Ranks());
-        Expect(both.Space.VerifiedActionableCopies == 1 && both.Space.VerifiedActionableBytes == 100, "both verified -> verified actionable");
+        Expect(both.Space.TagVerifiedCandidateCopies == 1 && both.Space.TagVerifiedCandidateBytes == 100, "both verified -> verified actionable");
         var single = both.Releases.Single(r => r.AlbumId == 2);
         Expect(single.AudioEvidence == AudioEvidence.Verified && single.ActionEligibility == "NotEligible" && both.Counters["actionEligible"] == 0,
             "verified, yet still NotEligible (recommendation only)");
@@ -167,7 +169,7 @@ internal static class AudioSpecs
             FileIdentity = new Dictionary<int, AudioIdentityResult> { [1] = Id(AudioIdentityState.Agrees, AudioEvidence.Verified), [2] = Id(AudioIdentityState.Incomplete, AudioEvidence.Provisional) },
         }, new Ranks());
         Expect(r.Releases.Single(x => x.AlbumId == 2).AudioEvidence == AudioEvidence.Provisional, "weakest involved evidence");
-        Expect(r.Space.VerifiedActionableCopies == 0 && r.Space.TheoreticalCopies == 1, "provisional is not verified");
+        Expect(r.Space.TagVerifiedCandidateCopies == 0 && r.Space.TheoreticalCopies == 1, "provisional is not verified");
         var none = RecordingInventory.Build(input, new Ranks());
         Expect(none.Releases.All(x => x.AudioEvidence == AudioEvidence.NotRead) && none.Counters["copiesInspected"] == 0, "no inspection -> M31a behaviour");
     }
@@ -200,5 +202,33 @@ internal static class AudioSpecs
         var candidates = RecordingInventory.InspectionCandidates(result);
         Expect(candidates.Length == 39, $"19 recordings x 2 available copies + the available half of the 20th = 39 of 1,020 files ({candidates.Length})");
         Expect(candidates.All(c => c.Availability == Availability.Available), "never an unavailable copy");
+    }
+
+    private static void Wording()
+    {
+        var off = InventoryWording.Notice(false);
+        var on = InventoryWording.Notice(true);
+        Expect(off.Contains("no audio file was opened", StringComparison.Ordinal) && off.Contains("NotRead", StringComparison.Ordinal), "off: says nothing was opened");
+        Expect(!on.Contains("no audio file was opened", StringComparison.Ordinal) && !on.Contains("NotRead", StringComparison.Ordinal), "on: never claims nothing was read");
+        Expect(on.Contains("EMBEDDED TAGS", StringComparison.Ordinal) && on.Contains("metadata consistency, not the audio itself", StringComparison.Ordinal), "on: tags are metadata");
+        Expect(InventoryWording.AudioAxis(false).StartsWith("NotRead", StringComparison.Ordinal) && InventoryWording.AudioAxis(true).Contains("metadata", StringComparison.Ordinal), "axis wording");
+        Expect(InventoryWording.MarkdownBanner(false).Contains("no audio file was opened", StringComparison.Ordinal), "off banner");
+        Expect(InventoryWording.MarkdownBanner(true).Contains("not that the audio is identical", StringComparison.Ordinal) &&
+               !InventoryWording.MarkdownBanner(true).Contains("not read", StringComparison.OrdinalIgnoreCase), "on banner");
+        var agrees = AudioIdentity.Assess(Read(), Facts());
+        Expect(agrees.Reasons.Any(r => r.Contains("audio itself is not compared", StringComparison.Ordinal)), "an agreeing copy's reason says metadata, not audio");
+    }
+
+    private static void NeverEligibleFigure()
+    {
+        var input = Library((1, 1, "Album", "FLAC"), (2, 2, "Single", "MP3"));
+        var both = RecordingInventory.Build(input with
+        {
+            FileIdentity = new Dictionary<int, AudioIdentityResult> { [1] = Id(AudioIdentityState.Agrees, AudioEvidence.Verified), [2] = Id(AudioIdentityState.Agrees, AudioEvidence.Verified) },
+        }, new Ranks());
+        Expect(both.Space.TagVerifiedCandidateCopies == 1, "a tag-verified potential saving exists");
+        Expect(both.Space.ActionEligibleCopies == 0 && both.Space.ActionEligibleBytes == 0, "yet nothing is action-eligible");
+        Expect(both.Space.TagVerifiedCandidateNote.Contains("NOT permission to delete", StringComparison.Ordinal) &&
+               both.Space.ActionEligibleNote.Contains("no action is eligible", StringComparison.Ordinal), "both notes say so plainly");
     }
 }

@@ -134,9 +134,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// to an idle worker, waited for at most <paramref name="timeout"/>, and an overrun latches the worker as stuck so no
         /// further storage call is issued until it returns. Never throws; a job exception is reported as Failed.
         /// </summary>
-        public WorkResult<T> RunJob<T>(Func<T> work, TimeSpan timeout) where T : class
+        public WorkResult<T> RunJob<T>(Func<T> work, TimeSpan timeout, bool latchOnTimeout = true) where T : class
         {
-            var result = Run(() => work(), timeout, latchOnTimeout: true);
+            var result = Run(() => work(), timeout, latchOnTimeout);
             return new WorkResult<T>(result.Status, result.Value as T, result.Error);
         }
 

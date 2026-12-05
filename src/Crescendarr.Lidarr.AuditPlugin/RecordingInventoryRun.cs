@@ -129,7 +129,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (wanted.Count != requests.Count) notes.Add($"{wanted.Count - requests.Count} cop(ies) lie outside every configured root folder: treated as unknown");
             WriteReports(state, input, result, paths, notes, probe, dbSeconds, clock.Elapsed.TotalSeconds, message.Reason, settings, inspection);
             AuditLog.Emit(_logger, "AUDIT_RECORDINGS_SUMMARY " + string.Join(" ", result.Counters.Select(c => c.Key + "=" + c.Value)) +
-                $" probed={probe.Performed} workerStuck={probe.WorkerStuck} audio={(inspection == null ? "off" : $"candidates:{inspection.Candidates},reads:{inspection.Reads},cacheHits:{inspection.CacheHits},failures:{inspection.Failures}")} theoreticalBytes={result.Space.TheoreticalBytes} verifiedActionableBytes={result.Space.VerifiedActionableBytes} seconds={clock.Elapsed.TotalSeconds:0.0}");
+                $" probed={probe.Performed} workerStuck={probe.WorkerStuck} audio={(inspection == null ? "off" : $"candidates:{inspection.Candidates},reads:{inspection.Reads},cacheHits:{inspection.CacheHits},failures:{inspection.Failures}")} theoreticalBytes={result.Space.TheoreticalBytes} tagVerifiedCandidateBytes={result.Space.TagVerifiedCandidateBytes} seconds={clock.Elapsed.TotalSeconds:0.0}");
         }
 
         private (InventoryInput, Dictionary<string, QualityProfile>, Dictionary<string, QualityModel>, Dictionary<int, string>) ReadCatalog()
@@ -224,9 +224,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 build = CrescendarrBuild.Flavor,
                 generatedUtc = DateTime.UtcNow,
                 reason,
-                notice = "AUDIT ONLY, CATALOG-LEVEL. Findings come from Lidarr's database (MusicBrainz recording IDs). Audio identity is NOT read (NotRead); " +
-                    "every action is NotEligible. Nothing was unmonitored, deleted, moved, linked, retagged or imported.",
-                axes = new { catalogRedundancy = "Lidarr database", audioIdentity = "NotRead (M31a)", actionEligibility = "NotEligible (recommendations only)" },
+                notice = InventoryWording.Notice(inspection != null),
+                axes = new { catalogRedundancy = "Lidarr database", audioIdentity = InventoryWording.AudioAxis(inspection != null), actionEligibility = "NotEligible (recommendations only)" },
                 counters = result.Counters,
                 space = result.Space,
                 probe = new { performed = probe.Performed, workerStuck = probe.WorkerStuck, notes, databaseSeconds = dbSeconds, totalSeconds },
@@ -244,7 +243,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 recordings = result.Groups.Where(g => g.Appearances.Select(a => a.AlbumId).Distinct().Count() > 1 || g.Copies.Length > 1),
             };
             Disk.WriteDurable(Path.Combine(folder, "inventory.json"), JsonSerializer.Serialize(report, Json), replace: true);
-            Disk.WriteDurable(Path.Combine(folder, "inventory.md"), Markdown(result, albumTitles, inspection == null ? notes : notes.Concat(inspection.Notes).ToList()), replace: true);
+            Disk.WriteDurable(Path.Combine(folder, "inventory.md"), Markdown(result, albumTitles, inspection == null ? notes : notes.Concat(inspection.Notes).ToList(), inspection != null), replace: true);
             Disk.WriteDurable(Path.Combine(folder, "inventory-redacted.json"), JsonSerializer.Serialize(new
             {
                 schema = 1,
@@ -253,8 +252,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 space = new
                 {
                     result.Space.TheoreticalCopies, result.Space.TheoreticalBytes, result.Space.BlockedWhileMonitoredCopies, result.Space.BlockedWhileMonitoredBytes,
-                    result.Space.VerifiedActionableCopies, result.Space.VerifiedActionableBytes, result.Space.UndecidedCopies, result.Space.UndecidedBytes,
+                    result.Space.TagVerifiedCandidateCopies, result.Space.TagVerifiedCandidateBytes, result.Space.UndecidedCopies, result.Space.UndecidedBytes,
+                    result.Space.ActionEligibleCopies, result.Space.ActionEligibleBytes,
                 },
+                audioMode = inspection == null ? "Off" : "EmbeddedTags",
                 verdicts = result.Releases.GroupBy(r => (r.Category, r.Verdict)).Select(g => new { category = g.Key.Category, verdict = g.Key.Verdict, count = g.Count() }),
                 undecidedReasons = result.Groups.Where(g => g.Decision == GroupDecision.Undecided).SelectMany(g => g.Reasons.Take(1))
                     .Select(r => r.Split(':')[0]).GroupBy(r => r).Select(g => new { reason = g.Key, count = g.Count() }),
@@ -262,23 +263,24 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }, Json), replace: true);
         }
 
-        private static string Markdown(InventoryResult result, Dictionary<int, string> titles, List<string> notes)
+        public static string Markdown(InventoryResult result, Dictionary<int, string> titles, List<string> notes, bool tagsInspected)
         {
             string T(int id) => titles.TryGetValue(id, out var t) ? t.Replace("|", "/", StringComparison.Ordinal) : "album " + id;
             static string Size(long bytes) => bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):0.00} GiB" : $"{bytes / (double)(1L << 20):0.0} MiB";
             var text = new StringBuilder();
-            text.Append("# Crescendarr recording inventory (audit only, catalog level)\n\n");
-            text.Append("> **Catalog-level findings, not verified audio.** Matches come from MusicBrainz recording IDs in Lidarr's database. ")
-                .Append("The audio of each file was **not** read, and nothing here is safe to act on automatically. Nothing was changed.\n\n");
+            text.Append(tagsInspected ? "# Crescendarr recording inventory (audit only, catalog level + embedded tags)\n\n" : "# Crescendarr recording inventory (audit only, catalog level)\n\n");
+            text.Append(InventoryWording.MarkdownBanner(tagsInspected));
             text.Append("## Summary\n\n| | |\n|---|---|\n");
             foreach (var (k, v) in result.Counters) text.Append("| ").Append(k).Append(" | ").Append(v).Append(" |\n");
             var s = result.Space;
             text.Append("\n## Space (kept apart, never summed)\n\n| Figure | Copies | Size |\n|---|---|---|\n")
                 .Append($"| Theoretical, if every catalog match is confirmed | {s.TheoreticalCopies} | {Size(s.TheoreticalBytes)} |\n")
                 .Append($"| ...of which blocked while their release stays monitored | {s.BlockedWhileMonitoredCopies} | {Size(s.BlockedWhileMonitoredBytes)} |\n")
-                .Append($"| Verified actionable | {s.VerifiedActionableCopies} | {Size(s.VerifiedActionableBytes)} |\n")
-                .Append($"| Undecided (storage unknown, profiles differ, incomparable quality) | {s.UndecidedCopies} | {Size(s.UndecidedBytes)} |\n\n")
-                .Append("Verified actionable: ").Append(s.VerifiedActionableNote).Append(".\n");
+                .Append($"| Tag-verified potential savings (metadata only, NOT permission to delete) | {s.TagVerifiedCandidateCopies} | {Size(s.TagVerifiedCandidateBytes)} |\n")
+                .Append($"| Undecided (storage unknown, profiles differ, incomparable quality, doubtful audio evidence) | {s.UndecidedCopies} | {Size(s.UndecidedBytes)} |\n")
+                .Append($"| **Action-eligible** | **{s.ActionEligibleCopies}** | **{Size(s.ActionEligibleBytes)}** |\n\n")
+                .Append("Tag-verified potential savings: ").Append(s.TagVerifiedCandidateNote).Append('\n')
+                .Append("\nAction-eligible: ").Append(s.ActionEligibleNote).Append('\n');
             if (notes.Count > 0)
             {
                 text.Append("\n## Storage notes\n\n");

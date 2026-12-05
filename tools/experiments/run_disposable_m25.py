@@ -452,8 +452,11 @@ def check_healthy_inventory(data: dict, label: str, audio: bool = False) -> None
         check(v.get(title) == wanted, f"{label}: {title} -> {wanted} (got {v.get(title)})")
     space = data["space"]
     if audio:
-        check(space["TheoreticalCopies"] == 4 and space["BlockedWhileMonitoredCopies"] == 1 and space["VerifiedActionableCopies"] == 2,
-              f"{label}: theoretical = EP R1/R2, tagless R1, compilation R2 (blocked); verified actionable = the two EP copies (both sides tag-verified) ({space})")
+        check(space["TheoreticalCopies"] == 4 and space["BlockedWhileMonitoredCopies"] == 1 and space["TagVerifiedCandidateCopies"] == 2,
+              f"{label}: theoretical = EP R1/R2, tagless R1, compilation R2 (blocked); tag-verified potential savings = the two EP copies (both sides tag-verified) ({space})")
+        check(space["ActionEligibleCopies"] == 0 and space["ActionEligibleBytes"] == 0, f"{label}: tag-verified potential savings are never action-eligible")
+        check(data["notice"].startswith("AUDIT ONLY.") and "no audio file was opened" not in data["notice"] and "metadata consistency" in data["notice"]
+              and "metadata" in data["axes"]["audioIdentity"], f"{label}: the report says tags were read and that they are metadata, not audio")
         check(all(r["ActionEligibility"] == "NotEligible" for r in data["releases"]), f"{label}: every release is still NotEligible")
         evidence = {r["Title"]: r["AudioEvidence"] for r in data["releases"]}
         check(evidence["Crescendarr Synthetic EP"] == "Verified" and evidence["Synthetic Track 1 (Tagless)"] == "Provisional",
@@ -461,7 +464,9 @@ def check_healthy_inventory(data: dict, label: str, audio: bool = False) -> None
     else:
         check(space["TheoreticalCopies"] == 6 and space["BlockedWhileMonitoredCopies"] == 1,
               f"{label}: theoretical = EP R1/R2, compilation R2 (blocked), tagless R1, conflict R3, corrupt R3; the album's lyric-holding R1 copy excluded ({space})")
-        check(space["VerifiedActionableCopies"] == 0 and space["VerifiedActionableBytes"] == 0, f"{label}: verified actionable is 0 (audio identity not read)")
+        check(space["TagVerifiedCandidateCopies"] == 0 and space["TagVerifiedCandidateBytes"] == 0 and space["ActionEligibleCopies"] == 0,
+              f"{label}: tag-verified potential savings 0 (tags not read); action-eligible 0")
+        check("no audio file was opened" in data["notice"] and data["axes"]["audioIdentity"].startswith("NotRead"), f"{label}: the report says no audio file was opened")
         check(all(r["AudioEvidence"] == "NotRead" and r["ActionEligibility"] == "NotEligible" for r in data["releases"]), f"{label}: every release NotRead / NotEligible")
     check(data["counters"]["actionEligible"] == 0, f"{label}: nothing is action-eligible")
     titles = {r["AlbumId"]: r["Title"] for r in data["releases"]}
@@ -493,7 +498,9 @@ def lane_recordings(lane: Lane, share=None) -> None:
         check_healthy_inventory(data, "healthy storage")
         check("workerStuck=False" in summary and data["probe"]["performed"] > 0, "copies in multi-copy recordings were stat-probed")
         markdown = (state_dir(lane) / "recordings" / "inventory.md").read_text()
-        check("Catalog-level findings, not verified audio" in markdown and "Synthetic Track 1" in markdown, "the readable report states the evidence level")
+        check("Catalog-level findings, not verified audio" in markdown and "no audio file was opened" in markdown and "Synthetic Track 1" in markdown,
+              "the readable report states the evidence level (inspection off)")
+        check("**Action-eligible** | **0**" in markdown and "NOT permission to delete" in markdown, "the readable report shows action-eligible 0 apart from potential savings")
         redacted = (state_dir(lane) / "recordings" / "inventory-redacted.json").read_text()
         check("Synthetic" not in redacted and str(lane.base) not in redacted, "the shareable inventory contains no names or paths")
         check(data["audio"]["mode"] == "Off" and data["counters"]["copiesInspected"] == 0, "audio inspection is off by default: no audio file is read")
@@ -504,6 +511,9 @@ def lane_recordings(lane: Lane, share=None) -> None:
         audio, audio_summary, _ = run_inventory(lane, host)
         note("AUDIO " + json.dumps(audio["audio"]))
         check_healthy_inventory(audio, "embedded tags", audio=True)
+        tag_md = (state_dir(lane) / "recordings" / "inventory.md").read_text()
+        check("checked against embedded tags, not against the audio" in tag_md and "no audio file was opened" not in tag_md and "was **not** read" not in tag_md
+              and "**Action-eligible** | **0**" in tag_md, "the readable report is truthful with tags on: metadata read, audio not compared, nothing eligible")
         counters = audio["counters"]
         check(audio["audio"]["candidates"] == 10 and audio["audio"]["reads"] == 10 and audio["audio"]["cacheHits"] == 0,
               f"only the 10 copies of recordings held more than once were inspected ({audio['audio']})")

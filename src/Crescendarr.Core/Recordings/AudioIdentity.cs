@@ -104,7 +104,7 @@ public static class AudioIdentity
             if (duration.Mismatch)
                 return new(AudioIdentityState.Ambiguous, AudioEvidence.Unverified,
                     Append(reasons, $"embedded recording ID agrees, but the file's length differs from the catalog by {duration.DifferenceMs / 1000.0:0.0} s (possible edit or mis-tag)"));
-            reasons.Add("embedded recording ID equals the catalog recording");
+            reasons.Add("embedded recording ID equals the catalog recording (metadata consistency; the audio itself is not compared)");
             reasons.Add(duration.Agrees ? $"length within {duration.DifferenceMs / 1000.0:0.0} s of the catalog" : "length not compared (" + duration.Why + ")");
             return new(AudioIdentityState.Agrees, AudioEvidence.Verified, reasons.ToImmutableArray());
         }

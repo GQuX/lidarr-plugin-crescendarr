@@ -96,7 +96,15 @@ public sealed record NeighbourVariant(string Key, string Title, int DurationMs, 
 public sealed record VersionNeighbours(int ArtistId, string BaseTitle, ImmutableArray<NeighbourVariant> Variants, bool CatalogReviewHint);
 
 public sealed record SpaceFigures(long TheoreticalBytes, int TheoreticalCopies, long BlockedWhileMonitoredBytes, int BlockedWhileMonitoredCopies,
-    long VerifiedActionableBytes, int VerifiedActionableCopies, string VerifiedActionableNote, long UndecidedBytes, int UndecidedCopies);
+    long TagVerifiedCandidateBytes, int TagVerifiedCandidateCopies, string TagVerifiedCandidateNote, long UndecidedBytes, int UndecidedCopies,
+    long ActionEligibleBytes = 0, int ActionEligibleCopies = 0, string ActionEligibleNote = SpaceWording.NothingEligible);
+
+/// <summary>Space wording kept in one place so every report says the same thing.</summary>
+public static class SpaceWording
+{
+    public const string NothingEligible =
+        "0: no action is eligible in this build. Every figure here is a recommendation; nothing may be deleted, unmonitored or replaced on its basis (write-enabled Crescendarr is NO-GO).";
+}
 
 public sealed record InventoryResult(
     ImmutableArray<RecordingGroup> Groups, ImmutableArray<ReleaseFinding> Releases, ImmutableArray<EditionOverlap> Overlaps,
@@ -217,7 +225,7 @@ public static class RecordingInventory
             {
                 releaseEvidence switch
                 {
-                    AudioEvidence.Verified => "audio identity verified by embedded tags for every copy involved (still a recommendation only)",
+                    AudioEvidence.Verified => "embedded tags agree with the catalog for every copy involved (metadata consistency, not the audio itself; still a recommendation only)",
                     AudioEvidence.Provisional => "audio identity only provisional (tags incomplete; title and length agree)",
                     AudioEvidence.Unverified => "audio evidence contradicts or is ambiguous for a copy involved",
                     _ => "audio identity not read for every copy involved",
@@ -248,8 +256,8 @@ public static class RecordingInventory
         var space = new SpaceFigures(theoretical.Sum(c => c.Size), theoretical.Count, blocked.Sum(c => c.Size), blocked.Count,
             verified.Sum(c => c.Size), verified.Count,
             verified.Count == 0
-                ? "0: no redundant copy and its preferred copy both have Verified audio identity (tags not inspected, incomplete or doubtful); this is not a statement that nothing can be reclaimed"
-                : "both the redundant and the preferred copy carry the catalog's recording ID (embedded tags), the release is catalog-redundant and not blocked. Still a recommendation only",
+                ? "0: no redundant copy and its preferred copy are both tag-verified (tags not inspected, incomplete or doubtful); this is not a statement that nothing can be reclaimed"
+                : "POTENTIAL savings only: both the redundant and the preferred copy carry the catalog's recording ID in their embedded tags (metadata consistency, not the audio waveform), the release is catalog-redundant and not blocked. This is NOT permission to delete anything: no action is eligible.",
             undecided.Sum(c => c.Size), undecided.Count);
 
         // 5. Edition overlaps (same artist) and version neighbours (same artist, same base title, different recordings).

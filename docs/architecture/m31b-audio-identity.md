@@ -1,11 +1,13 @@
 # M31b: opt-in audio identity evidence (technical plan and first increment)
 
-**Status:** first increment (embedded tags) in a draft PR. Fingerprinting is researched here but **not** wired into the plugin yet (decision required, §2). Audit-only, recommendation-only. Write-enabled stays **NO-GO**, and #72 and the other recovery blockers remain open.
+**Status:** M31b-1 (embedded tags) in draft PR #77, corrected after review. M31b-2 (fingerprinting) is approved for planning and disposable implementation only, and starts after M31b-1 is reviewed (§2, §3).
+
+> **Embedded-tag agreement verifies metadata consistency, not the audio waveform.** A tag-verified copy carries the catalog's recording ID in its tags; its audio has not been compared with anything. Audit-only, recommendation-only. Write-enabled stays **NO-GO**, and #72 and the other recovery blockers remain open.
 
 ## Problems found in the M31 plan before coding
 
 1. **Release IDs differ legitimately.** Embedded *release* and *release-track* IDs differ between an album copy and a single copy of the same recording, so only the **recording** ID, and the release-artist ID of the copy's **own** album, can corroborate or contradict. M29's provisional rules compare release IDs and are therefore not reused as-is for library copies.
-2. **A single "Verified" copy says little on its own.** "Verified actionable" space now needs **both** the redundant copy and the preferred copy to be tag-verified.
+2. **A single "Verified" copy says little on its own.** "Tag-verified potential savings" (formerly "verified actionable") need **both** the redundant copy and the preferred copy to be tag-verified. They are **not** action-eligible: a separate *action-eligible* figure is always 0, so no number in the report reads as permission to delete.
 3. **"Missing" vs "unknown".** A tag read that times out on a frozen share must be "inspection could not be completed", never "missing" or "contradicts". It also sends the recording to review, so no recommendation is built on a half-inspected group.
 4. **Duration on short tracks.** As M29 found, one-letter interludes make duration useless for corroboration under 10 s. The same limit applies here.
 5. **What tags cannot see.** Embedded tags cannot detect *different audio wrongly tagged with the same recording ID* unless its length differs. Only fingerprints can, which is why §2 exists.
@@ -24,14 +26,15 @@
 **Behaviour rules:**
 - **No silent merging.** Evidence never merges recordings or changes a catalog verdict upward: different recording IDs are never merged.
 - **Release evidence:** a release's `AudioEvidence` is the weakest evidence among its own copies and the preferred copies it relies on.
-- **Never actionable:** `ActionEligibility` stays `NotEligible`.
+- **Never actionable:** `ActionEligibility` stays `NotEligible`; the action-eligible space figure is always 0.
+- **Truthful reports:** the JSON notice, the audio axis and the Markdown banner depend on the mode. With inspection off they say no audio file was opened; with embedded tags they say tags were read and that tags are metadata, not audio (`InventoryWording`, spec A13).
 
 ## 2. Libraries and runtime dependencies
 
 | Need | Choice | Why |
 |---|---|---|
 | **Tag reading** (implemented) | Stock Lidarr's `AudioTag`, which uses TagLib. | No new dependency. Its constructor only reads (the tag regions and stream header, not the audio). The audit DLL references only its constructor and getters; `audit-scan` would flag a `Write…` call. |
-| **Fingerprinting** (researched, not wired in) | The **`fpcalc` bundled in the official Lidarr 3.1.6.5079 runtime**: a static build with FFmpeg 4.4.1 inside, supporting `-raw`, `-length` and `-json`. It is the same binary stock uses. | No new dependency. **It requires the audit DLL to start an external process.** That capability isn't in the build today. Reviewing it needs your decision, with a fixed path inside Lidarr's own folder, no shell, fixed arguments and a timeout. |
+| **Fingerprinting** (M31b-2, approved for planning and disposable implementation; not started) | The **`fpcalc` bundled in the official Lidarr 3.1.6.5079 runtime**: a static build with FFmpeg 4.4.1 inside, supporting `-raw`, `-length` and `-json`. It is the same binary stock uses. | No new dependency. Explicitly opt-in. Conditions: an exact validated executable path, no shell, fixed arguments, bounded stdout/stderr, a hard timeout, process-tree cleanup, care with processes stuck in kernel CIFS I/O, and **no replacement process while an earlier one is unresolved**. The audit-only DLL scan must allow exactly this capability, not process execution in general. No network requests, no AcoustID. |
 | **AcoustID** | **Not used.** | It needs separate explicit consent (it sends fingerprints to a third party). |
 
 ## 3. Fingerprint limitations and ambiguity
@@ -59,13 +62,13 @@ The research harness `tools/experiments/fingerprint_research.py` runs in CI (`m3
 - **Edits are partly invisible:** an edit whose changes come after the analysed window matches perfectly inside it, and only the whole-file comparison and **length** reveal it. A truncated file matched 1.000 on its first 30 or 60 s. **Reading only the first part proves "same opening", not "same recording".**
 - **Different recordings are clearly lower:** remixes, re-performances and different songs sit near the unrelated level (0.55–0.62).
 
-**Proposed fingerprint rule for M31b-2** (still only evidence, never authority):
+**Provisional fingerprint bands for M31b-2** (starting hypotheses, **not final**; still only evidence, never authority). Before they become operational they must be tested against labelled **real** recordings on a disposable local copy (normal encodes, remasters, alternate takes, edits, remixes, live), never against the production NAS directly. Default window 120 s; opt-in whole-file comparison for ambiguous cases; cache keyed by algorithm, fpcalc version, analysis window and file identity.
 
 | Similarity | Verdict |
 |---|---|
 | **≥ 0.95**, with the same recording ID and agreeing length | **corroborates** |
-| **0.80–0.95** | **uncertain**: the remaster vs alternate-take zone |
-| **< 0.80** for copies sharing one recording ID | **challenges** them, sending the recording to review: a likely mis-link or edit |
+| **0.80–0.95** | **inconclusive**, never a contradiction: the remaster vs alternate-take zone |
+| **< 0.80** for copies sharing one recording ID | **may send the recording to review**; it cannot prove which file is wrong |
 
 Different recording IDs are never merged, whatever the score.
 
@@ -87,7 +90,7 @@ Different recording IDs are never merged, whatever the score.
 - **Opt-in:** Settings > Connect > Crescendarr > *Audio inspection*. Off by default; the alternative is *Embedded tags*. There is also a budget of files read per run (default 100).
 - **Only duplicate candidates:** available, single-recording copies of recordings held more than once (`RecordingInventory.InspectionCandidates`). In a 1,020-file test only 39 qualify. Nothing else is ever opened.
 - **One worker:** every stat and tag read runs on M31a's single storage worker, one at a time, never on Lidarr's command thread.
-  - **Deadlines:** 10 s per file and 120 s per run.
+  - **Deadlines:** 10 s per file and 120 s per run. Each wait is the **smaller** of 10 s and what is left of the run's budget, so a slow share cannot push a run past 120 s. A file cut short by the run budget is *not inspected* (not "storage unavailable"), the worker is not latched, and nothing else is queued behind the unfinished call; a later run starts nothing until it returns.
   - **Stuck latch:** an overrun latches the worker as stuck. The rest of the run and later runs issue **no** storage call until the blocked call returns.
   - **Unknown, not missing:** a frozen share yields `InspectionFailed`, never "missing".
 - **Cache:** `crescendarr-audit/recordings/audio-evidence-cache.json`, stored in Lidarr AppData and never on the share.
@@ -100,8 +103,8 @@ Different recording IDs are never merged, whatever the score.
 
 | Layer | Coverage |
 |---|---|
-| **Core specs** | A01–A12: agree (MP3 and FLAC), merged ID, contradiction, the copy's own release artist (Various Artists on compilations), malformed IDs and length mismatches, untagged files, corrupt files and storage failures, short tracks, review downgrades, verified-both, weakest-evidence propagation, a small candidate fraction |
-| **Disk specs** | The inspector on real files: cache hits, mtime and size invalidation, read budget, a **frozen read** (returns within the deadline, latches stuck, then no further calls), a corrupt or vanished file, a reader exception, an interrupted run, a policy change |
-| **Real stock daemon (M25 lanes)** | Fixture copies with full tags, without tags, with a wrong recording ID and corrupt. Checked: off by default (nothing read); on, the exact states and review downgrades; verified actionable equals the two EP copies; the second run is all cache hits; one changed mtime gives exactly one re-read; library, database and settings are unchanged. On **kernel CIFS** with the server frozen there are no contradictions and the command still completes. |
+| **Core specs** | A01–A14: agree (MP3 and FLAC), merged ID, contradiction, the copy's own release artist (Various Artists on compilations), malformed IDs and length mismatches, untagged files, corrupt files and storage failures, short tracks, review downgrades, verified-both, weakest-evidence propagation, a small candidate fraction; mode-dependent report wording (A13); tag-verified potential savings never action-eligible (A14) |
+| **Disk specs** | The inspector on real files: cache hits, mtime and size invalidation, read budget, a **frozen read** (returns within the deadline, latches stuck, then no further calls), a corrupt or vanished file, a reader exception, an interrupted run, a policy change; **the run's total deadline bounds every wait** (slow share and a read blocking past the budget: no overrun, no latch, nothing new started while unresolved) |
+| **Real stock daemon (M25 lanes)** | Fixture copies with full tags, without tags, with a wrong recording ID and corrupt. Checked: off by default (nothing read); on, the exact states and review downgrades; tag-verified potential savings equal the two EP copies, action-eligible 0, report wording truthful in both modes; the second run is all cache hits; one changed mtime gives exactly one re-read; library, database and settings are unchanged. On **kernel CIFS** with the server frozen there are no contradictions and the command still completes. |
 | **Native Lidarr** | The Core inventory with the new evidence types compiles and runs inside Lidarr's test project |
 | **Research** | `fpcalc` on the synthetic variants (§3) |

@@ -25,6 +25,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public static readonly TimeSpan PerFile = TimeSpan.FromSeconds(10);
         public static readonly TimeSpan Total = TimeSpan.FromSeconds(120);
 
+        /// <summary>No file is started with less than this left of the run's budget.</summary>
+        public static readonly TimeSpan MinimumSlice = TimeSpan.FromMilliseconds(250);
+
         private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true };
         private readonly BoundedProbe _worker;
         private readonly Func<string, TagReading> _readTags;
@@ -81,6 +84,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var clock = System.Diagnostics.Stopwatch.StartNew();
             int reads = 0, hits = 0, failures = 0;
             var exhausted = false;
+            var readBudgetHit = false;
             foreach (var candidate in candidates)
             {
                 if (_worker.Stuck)
@@ -89,7 +93,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     break;
                 }
 
-                if (clock.Elapsed >= total)
+                // The run's TOTAL deadline bounds every wait: a file never gets more than what is left of it (review fix).
+                var remaining = total - clock.Elapsed;
+                if (remaining < MinimumSlice)
                 {
                     exhausted = true;
                     notes.Add($"time budget ({total.TotalSeconds:0} s) reached: remaining candidates not inspected");
@@ -98,9 +104,26 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
                 cache.Entries.TryGetValue(Key(candidate.TrackFileId), out var cached);
                 var allowRead = reads < readBudget;
-                var result = _worker.RunJob(() => Job(candidate, cached, allowRead), PerFile);
+                var wait = remaining < PerFile ? remaining : PerFile;
+                var cutByBudget = wait < PerFile;
+                var result = _worker.RunJob(() => Job(candidate, cached, allowRead), wait, latchOnTimeout: !cutByBudget);
                 if (result.Status != WorkStatus.Completed)
                 {
+                    if (cutByBudget && result.Status is WorkStatus.TimedOut or WorkStatus.WorkerBusy)
+                    {
+                        // Cut short by the run's budget, not by a full per-file overrun: not 'storage unavailable', and the
+                        // worker is not latched. It finishes this call on its own; nothing else is queued behind it.
+                        exhausted = true;
+                        notes.Add($"time budget ({total.TotalSeconds:0} s) reached during file {candidate.TrackFileId}: it and the remaining candidates were not inspected");
+                        break;
+                    }
+
+                    if (result.Status == WorkStatus.WorkerBusy)
+                    {
+                        notes.Add("the storage worker is still finishing an earlier call: remaining candidates were not inspected");
+                        break;
+                    }
+
                     if (result.Status is WorkStatus.TimedOut or WorkStatus.WorkerStuck)
                     {
                         readings[candidate.TrackFileId] = new TagReading(InspectionStatus.StorageUnavailable, null, null, null, null, 0, false, "storage did not answer within " + PerFile.TotalSeconds + " s");
@@ -122,6 +145,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 if (outcome.Skipped)
                 {
                     exhausted = true;
+                    readBudgetHit = true;
                     continue;
                 }
 
@@ -133,7 +157,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 else if (outcome.Evict) cache.Entries.Remove(Key(candidate.TrackFileId));
             }
 
-            if (exhausted) notes.Add($"read budget ({readBudget} files per run) reached: some candidates keep their previous evidence or stay not inspected");
+            if (readBudgetHit) notes.Add($"read budget ({readBudget} files per run) reached: some candidates keep their previous evidence or stay not inspected");
             return new InspectionReport(readings, candidates.Count, reads, hits, failures, exhausted, _worker.Stuck, notes);
         }
 

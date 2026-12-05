@@ -434,8 +434,8 @@ internal static class RecordingSpecs
         var r = l.Build();
         Verdict(r, s, ReleaseVerdict.CatalogRedundantWithCopies);
         Expect(r.Releases.All(x => x.ActionEligibility == "NotEligible" && x.AudioEvidence == AudioEvidence.NotRead), "every release NotEligible, audio NotRead");
-        Expect(r.Counters["actionEligible"] == 0 && r.Space.VerifiedActionableCopies == 0 && r.Space.TheoreticalCopies == 1, "theoretical 1, verified actionable 0");
-        Expect(r.Space.VerifiedActionableNote.Contains("not a statement that nothing can be reclaimed", StringComparison.Ordinal), "the zero is explained");
+        Expect(r.Counters["actionEligible"] == 0 && r.Space.TagVerifiedCandidateCopies == 0 && r.Space.TheoreticalCopies == 1, "theoretical 1, verified actionable 0");
+        Expect(r.Space.TagVerifiedCandidateNote.Contains("not a statement that nothing can be reclaimed", StringComparison.Ordinal), "the zero is explained");
         Expect(Rel(r, s).BlockingReasons.Any(b => b.Contains("audio identity not read", StringComparison.Ordinal)), "blocking reasons name the missing audio evidence");
     }
 
@@ -458,7 +458,7 @@ internal static class RecordingSpecs
         Expect(r.Space.TheoreticalBytes == 30 && r.Space.TheoreticalCopies == 2, $"theoretical = 10 + 20 ({r.Space.TheoreticalBytes})");
         Expect(r.Space.BlockedWhileMonitoredBytes == 20, "single B keeps its exclusive track, so its 20 bytes are blocked");
         Expect(r.Space.UndecidedBytes == 90 && r.Space.UndecidedCopies == 2, "undecided copies kept apart (50 + 40)");
-        Expect(r.Space.VerifiedActionableBytes == 0, "never verified in M31a");
+        Expect(r.Space.TagVerifiedCandidateBytes == 0, "never verified in M31a");
     }
 
     private static void Scale()

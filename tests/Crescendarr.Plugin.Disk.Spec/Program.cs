@@ -32,6 +32,7 @@ internal static class Program
             ("M31b inspector: a frozen read stops inspection within its deadline, latches the worker, never retries", InspectFrozen),
             ("M31b inspector: corrupt files are cached as unreadable; a vanished file is evicted; reader exceptions are contained", InspectCorruptAndMissing),
             ("M31b inspector: an interrupted run keeps prior cache entries; a policy change invalidates everything", InspectInterruptedAndPolicy),
+            ("M31b inspector (review fix): the run's total deadline bounds every wait; a budget cut is not 'storage unavailable' and queues nothing", InspectTotalDeadline),
         };
         var failed = 0;
         foreach (var (name, test) in specs)
@@ -397,5 +398,42 @@ internal static class Program
         File.WriteAllText(path, "{ not json");
         Check(AudioEvidenceInspector.LoadCache(path).Entries.Count == 0, "an unreadable cache starts empty");
         _ = dir;
+    }
+
+    private static void InspectTotalDeadline()
+    {
+        // A slow (not frozen) share: each read takes 600 ms, the run may take 1.5 s, the per-file limit is 10 s.
+        var (files, _) = AudioFiles(6);
+        var slowWorker = new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available);
+        var slow = new AudioEvidenceInspector(slowWorker, _ => { Thread.Sleep(600); return GoodTags; });
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var report = slow.Inspect(files, new AudioEvidenceInspector.CacheFile(), 100, TimeSpan.FromMilliseconds(1500));
+        clock.Stop();
+        Check(clock.Elapsed < TimeSpan.FromMilliseconds(1500) + TimeSpan.FromMilliseconds(400), $"the run respects its total deadline ({clock.ElapsedMilliseconds} ms, per-file limit 10 s)");
+        Check(report.Readings.Values.All(r => r.Status == Crescendarr.Core.Recordings.InspectionStatus.Read) && report.BudgetExhausted && !report.WorkerStuck,
+            $"files cut by the time budget are 'not inspected', never 'storage unavailable'; the worker is not latched ({report.Readings.Count} read)");
+
+        // A single read that blocks past the run's budget (but has not overrun the 10 s per-file limit).
+        using var hold = new ManualResetEventSlim(false);
+        var calls = 0;
+        var worker = new BoundedProbe(_ => ProbeAnswer.Available, _ => ProbeAnswer.Available);
+        var blocked = new AudioEvidenceInspector(worker, _ => { Interlocked.Increment(ref calls); hold.Wait(); return GoodTags; });
+        clock.Restart();
+        var cut = blocked.Inspect(files, new AudioEvidenceInspector.CacheFile(), 100, TimeSpan.FromSeconds(1));
+        clock.Stop();
+        Check(clock.Elapsed < TimeSpan.FromMilliseconds(1600), $"a blocking read cannot hold the run past its total deadline ({clock.ElapsedMilliseconds} ms, not 10 s)");
+        Check(cut.Readings.Count == 0 && cut.BudgetExhausted && calls == 1, "nothing is reported for the cut file and nothing else was started");
+        var meanwhile = blocked.Inspect(files, new AudioEvidenceInspector.CacheFile(), 100, TimeSpan.FromSeconds(1));
+        Check(meanwhile.Readings.Count == 0 && calls == 1 && worker.ThreadsCreated == 1, "while that call is unresolved, a new run issues no storage call and starts no thread");
+        hold.Set();
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (waited.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            var again = blocked.Inspect(files.Take(1).ToList(), new AudioEvidenceInspector.CacheFile(), 100, TimeSpan.FromSeconds(5));
+            if (again.Readings.Count == 1) break;
+            Thread.Sleep(50);
+        }
+
+        Check(calls >= 2 && worker.ThreadsCreated == 1, "once the call returns, the same single worker resumes");
     }
 }
