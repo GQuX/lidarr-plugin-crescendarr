@@ -16,6 +16,12 @@
 | x64 SHA-256 | `085a1adf67b4a71a2e57b7b05bc425c1ea21b371b2b43049fc8ba37b53cb472b`, the pinned, calibrated build. The same file ships in the official glibc and musl tarballs and in the LSIO image |
 | arm64 and arm | Different binaries (`bfcdd59a…`, `480b716d…`). They are covered by the **static** check only, because they couldn't be executed on the x64 test host |
 
+## Scope of these findings (qualification, 2026-12-05)
+The configuration and the traces establish how the decoder behaves **on ordinary and on the specific malformed inputs tested**.
+- They show what this FFmpeg build **does by design**: no network protocols, only the input file opened, external references not followed, forced formats enforced.
+- They are **not** guarantees against **arbitrary code execution**, or against every possible malformed input.
+- A memory-corruption exploit in a demuxer or decoder runs **outside** those design properties: compiled-out protocols do not stop injected code from making system calls. Nothing here is a sandbox.
+
 ## Findings
 
 ### 1. What FFmpeg is compiled in (embedded configure string, all three pinned binaries checked in CI)
@@ -65,7 +71,10 @@ The CI assertions fail the workflow if any case opens a file besides its input, 
 3. **Keep the static-config gate** for every pinned binary: a new pin is allowed only when its embedded configuration still shows `--disable-network` and only the `file`/`pipe` protocols.
 4. **Uncalibrated binaries** (arm64, arm) stay unavailable for comparisons, as already decided.
 
-## Decision requested
+## Decision (2026-12-05): option C
+Operational fingerprinting stays **blocked** until an acceptable maintained, pinned decoder or a meaningful runtime sandbox is available. A newer decoder reduces known-vulnerability exposure but is not automatically a sandbox. Inactive development continues. The comparison of newer fpcalc builds, a minimal decoder, managed alternatives, a least-privilege worker and LSIO deployment isolation is in [`m31b2-decoder-options.md`](m31b2-decoder-options.md).
+
+## Decision requested (original text, now decided above)
 Whether operational fingerprinting may proceed, after the orchestration and D-state prerequisites, given the **unsandboxed FFmpeg 4.4 memory-safety residual risk**. The options are:
 - **(a)** accept it with mitigations 1–3;
 - **(b)** also require deployment-level isolation guidance;
