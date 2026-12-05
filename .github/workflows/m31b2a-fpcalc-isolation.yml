@@ -81,7 +81,8 @@ jobs:
             useradd -m t >/dev/null
             mkdir -p /opt/lidarr && cp /lidarr/fpcalc /opt/lidarr/ && chmod 755 /opt/lidarr /opt/lidarr/fpcalc
             mkdir /home/t/src && cd /repo && tar --exclude=./.git --exclude="*/bin" --exclude="*/obj" -cf - . | tar -xf - -C /home/t/src && chown -R t /home/t/src
-            su t -c "cd /home/t/src && CRESCENDARR_REAL_FPCALC_DIR=/opt/lidarr dotnet run --project tests/Crescendarr.Plugin.Disk.Spec/Crescendarr.Plugin.Disk.Spec.csproj -c Release"' | tee "${RUNNER_TEMP}/container-specs.txt"
+            # exec: su becomes PID 1 and never reaps orphans, so killed descendants deterministically stay zombies.
+            exec su t -c "cd /home/t/src && CRESCENDARR_REAL_FPCALC_DIR=/opt/lidarr dotnet run --project tests/Crescendarr.Plugin.Disk.Spec/Crescendarr.Plugin.Disk.Spec.csproj -c Release"' | tee "${RUNNER_TEMP}/container-specs.txt"
           if grep -q 'CLEANUP_UNVERIFIABLE\|skipped here\|Linux CI only\|real fpcalc case runs in' "${RUNNER_TEMP}/container-specs.txt"; then echo "a spec was skipped in the clean container" >&2; exit 1; fi
           grep -q 'DISK SPECS PASSED' "${RUNNER_TEMP}/container-specs.txt"
           grep -E '^(PASS|FAIL) M31b-2b|DISK SPECS' "${RUNNER_TEMP}/container-specs.txt" | sed 's/^/container: /' >> "$GITHUB_STEP_SUMMARY"
