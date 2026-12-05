@@ -96,18 +96,22 @@ jobs:
         run: |
           set -euo pipefail
           commit="$(git rev-parse --short=12 HEAD)"
-          for channel in audit-beta.1 audit-beta.2; do
-            rm -rf src/Crescendarr.Lidarr.AuditPlugin/bin src/Crescendarr.Lidarr.AuditPlugin/obj
-            dotnet build src/Crescendarr.Lidarr.AuditPlugin/Crescendarr.Lidarr.AuditPlugin.csproj -c Release --nologo --output "${RUNNER_TEMP}/audit-$channel" \
-              -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}" -p:CrescendarrCommit="$commit" -p:CrescendarrChannel="$channel"
-          done
+          # Beta 2 RC: the candidate is built from THIS commit; beta 1 is the ACTUAL published release asset (pinned digest).
+          rm -rf src/Crescendarr.Lidarr.AuditPlugin/bin src/Crescendarr.Lidarr.AuditPlugin/obj
+          dotnet build src/Crescendarr.Lidarr.AuditPlugin/Crescendarr.Lidarr.AuditPlugin.csproj -c Release --nologo --output "${RUNNER_TEMP}/audit-beta2" \
+            -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}" -p:CrescendarrCommit="$commit" -p:CrescendarrChannel=audit-beta.2
           dotnet build tools/audit-scan/Crescendarr.AuditScan.csproj -c Release --nologo --output "${RUNNER_TEMP}/scan"
           mkdir -p "${RUNNER_TEMP}/candidate"
-          for channel in audit-beta.1 audit-beta.2; do
-            dotnet "${RUNNER_TEMP}/scan/Crescendarr.AuditScan.dll" "${RUNNER_TEMP}/audit-$channel/Lidarr.Plugin.Crescendarr.dll" | grep -E 'AUDIT_SCAN'
-            python3 tools/package_lidarr_native.py "${RUNNER_TEMP}/audit-$channel/Lidarr.Plugin.Crescendarr.dll" "0.25.0-$channel" "${RUNNER_TEMP}/candidate"
-          done
-          sha256sum "${RUNNER_TEMP}/audit-audit-beta.1/Lidarr.Plugin.Crescendarr.dll" > "${RUNNER_TEMP}/candidate/audit-scan.dll.sha256"
+          dotnet "${RUNNER_TEMP}/scan/Crescendarr.AuditScan.dll" "${RUNNER_TEMP}/audit-beta2/Lidarr.Plugin.Crescendarr.dll" | tee "${RUNNER_TEMP}/beta2-scan.txt" | grep -E 'AUDIT_SCAN|PROCESS_SITE'
+          grep -q '^AUDIT_SCAN_OK' "${RUNNER_TEMP}/beta2-scan.txt" && grep -qx 'PROCESS_SITE none' "${RUNNER_TEMP}/beta2-scan.txt"
+          python3 tools/package_lidarr_native.py "${RUNNER_TEMP}/audit-beta2/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.2 "${RUNNER_TEMP}/candidate"
+          sha256sum "${RUNNER_TEMP}/audit-beta2/Lidarr.Plugin.Crescendarr.dll" > "${RUNNER_TEMP}/candidate/audit-scan.dll.sha256"
+          published="https://github.com/GQuX/lidarr-plugin-crescendarr/releases/download/v0.25.0-audit-beta.1/Crescendarr-v0.25.0-audit-beta.1.net8.0.zip"
+          curl --fail --location --retry 3 --output "${RUNNER_TEMP}/candidate/Crescendarr-v0.25.0-audit-beta.1.net8.0.zip" "$published"
+          curl --fail --location --retry 3 --output "${RUNNER_TEMP}/published-beta1.sha256" "$published.sha256"
+          printf '%s  %s\n' 70063a9e74b002e329e303838da88fa3c10c029f377a94349c2d752f459c83a6 "${RUNNER_TEMP}/candidate/Crescendarr-v0.25.0-audit-beta.1.net8.0.zip" | sha256sum --check
+          grep -q 70063a9e74b002e329e303838da88fa3c10c029f377a94349c2d752f459c83a6 "${RUNNER_TEMP}/published-beta1.sha256"
+          echo "PUBLISHED_BETA1 70063a9e74b002e329e303838da88fa3c10c029f377a94349c2d752f459c83a6 (the actual v0.25.0-audit-beta.1 release asset)" | tee -a "$GITHUB_STEP_SUMMARY"
           ( cd "${RUNNER_TEMP}/candidate" && sha256sum *.zip ) | tee -a "$GITHUB_STEP_SUMMARY"
           dotnet build tools/experiments/m17-seeder/Crescendarr.M17FixtureSeeder.csproj -c Release --nologo --output "${RUNNER_TEMP}/seeder" \
             -p:CrescendarrDisposableHostBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"

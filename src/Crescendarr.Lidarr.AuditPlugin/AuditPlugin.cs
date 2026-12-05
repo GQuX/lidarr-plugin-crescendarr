@@ -87,7 +87,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
     }
 
-    /// <summary>M31b: opt-in audio evidence for the recording inventory. Fingerprinting is not available yet.</summary>
+    /// <summary>Beta 2: the recording inventory is opt-in. Off (default) never runs it, not even when the command is pushed.</summary>
+    public enum CrescendarrRecordingInventory
+    {
+        Off = 0,
+        Daily = 1,
+    }
+
+    /// <summary>M31b: opt-in audio evidence for the recording inventory. Fingerprinting is not available in this build.</summary>
     public enum CrescendarrAudioInspection
     {
         Off = 0,
@@ -109,6 +116,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             RuleFor(c => c.Mode).InclusiveBetween(0, 1).WithMessage("This build is audit-only: choose Disabled or Audit only.");
             RuleFor(c => c.CycleMinutes).InclusiveBetween(1, 1440);
+            RuleFor(c => c.RecordingInventory).InclusiveBetween(0, 1);
             RuleFor(c => c.AudioInspection).InclusiveBetween(0, 1);
             RuleFor(c => c.AudioInspectionBudget).InclusiveBetween(1, 2000);
             RuleFor(c => c.ObservedClients).Must(c => c != null && c.Any()).When(c => c.Mode == (int)CrescendarrAuditMode.AuditOnly)
@@ -129,6 +137,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             CycleMinutes = 5;
             ObservedClients = Array.Empty<int>();
             AllowedDownloadFolders = string.Empty;
+            RecordingInventory = (int)CrescendarrRecordingInventory.Off;
             AudioInspection = (int)CrescendarrAudioInspection.Off;
             AudioInspectionBudget = 100;
         }
@@ -148,12 +157,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         [FieldDefinition(3, Label = "Audit interval (minutes)", Type = FieldType.Number, HelpText = "Minimum time between automatic audit cycles (1-1440).")]
         public int CycleMinutes { get; set; }
 
-        [FieldDefinition(4, Label = "Audio inspection (recording inventory)", Type = FieldType.Select, SelectOptions = typeof(CrescendarrAudioInspection),
-            HelpText = "Off (default) reads no audio files. Embedded tags reads the tags of duplicate candidates only (copies of recordings held more than once), one file at a time, cached. Nothing is ever changed.")]
+        [FieldDefinition(4, Label = "Recording inventory", Type = FieldType.Select, SelectOptions = typeof(CrescendarrRecordingInventory),
+            HelpText = "Off (default) never runs it. Daily writes a catalog-level duplicate report to crescendarr-audit/recordings about 10 minutes after Lidarr starts and then once a day. It reads Lidarr's database and checks at most 2,000 files' availability per run (rotating through your library across runs). Large libraries use noticeable memory while it runs (about 0.5 GB per 100,000 tracks). It never changes anything.")]
+        public int RecordingInventory { get; set; }
+
+        [FieldDefinition(5, Label = "Audio inspection (recording inventory)", Type = FieldType.Select, SelectOptions = typeof(CrescendarrAudioInspection),
+            HelpText = "Only used when the recording inventory is Daily. Off (default) reads no audio files. Embedded tags reads the tags of duplicate candidates only, one file at a time, cached. Tags show metadata consistency, not that the audio is the same. Nothing is ever changed.")]
         public int AudioInspection { get; set; }
 
-        [FieldDefinition(5, Label = "Audio inspection budget (files per run)", Type = FieldType.Number,
-            HelpText = "Maximum number of files whose tags are read in one inventory run (1-2000). Cached, unchanged files do not count.")]
+        [FieldDefinition(6, Label = "Audio inspection budget (files per run)", Type = FieldType.Number,
+            HelpText = "Maximum number of files whose tags are read in one inventory run (1-2000). Cached, unchanged files are not read again (each is still checked with one file-status call).")]
         public int AudioInspectionBudget { get; set; }
 
         public static List<string> ParseFolders(string value) => (value ?? string.Empty)
@@ -305,7 +318,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 }
 
                 _queue.Push(new CrescendarrAuditCycleCommand { Reason = reason });
-                ConsiderInventory();
+                if (settings.RecordingInventory == (int)CrescendarrRecordingInventory.Daily) ConsiderInventory();
             }
             catch (Exception error)
             {

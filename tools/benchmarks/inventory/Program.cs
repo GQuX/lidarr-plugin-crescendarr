@@ -66,10 +66,13 @@ internal static class Program
         results["build1Seconds"] = sw.Elapsed.TotalSeconds;
         results["groups"] = preliminary.Groups.Length;
 
-        // Phase 2: stat-only probe of copies a verdict depends on, through the real bounded worker.
-        var wanted = preliminary.Groups.Where(g => g.Copies.Length > 1 || (g.Copies.Length == 1 && g.Appearances.Select(a => a.AlbumId).Distinct().Count() > 1))
-            .SelectMany(g => g.Copies).Select(c => c.TrackFileId).Distinct().OrderBy(i => i).ToList();
+        // Phase 2: stat-only probe of copies a verdict depends on, through the real bounded worker, with beta 2's ROTATING
+        // coverage (AvailabilityRotation, exactly as RecordingInventoryRun wires it). Run 1 is timed with the simulated
+        // stat latency; the coverage curve over the following daily runs uses the same planner without sleeping.
+        var dependent = preliminary.Groups.Where(g => g.Copies.Length > 1 || (g.Copies.Length == 1 && g.Appearances.Select(a => a.AlbumId).Distinct().Count() > 1)).ToList();
         var fileById = input.Files.ToDictionary(f => f.TrackFileId);
+        var eligible = AvailabilityRotation.Normalize(dependent.Select(g => new RotationGroup(g.Key,
+            g.Copies.Select(c => new RotationCopy(c.TrackFileId, fileById[c.TrackFileId].Path, fileById[c.TrackFileId].Size)).GroupBy(c => c.TrackFileId).Select(c => c.First()).ToImmutableArray())));
         var stats = 0;
         var probe = new BoundedProbe(_ => ProbeAnswer.Available, r =>
         {
@@ -77,21 +80,44 @@ internal static class Program
             if (statMs > 0) Thread.Sleep(TimeSpan.FromMilliseconds(statMs));
             return ProbeAnswer.Available;
         });
+        var day0 = new DateTime(2026, 12, 1, 3, 0, 0, DateTimeKind.Utc);
+        var state = new AvailabilityRotationState();
         sw.Restart();
-        var report = probe.Run(wanted.Select(id => new ProbeRequest(id, fileById[id].Path, fileById[id].Size, "/music")).ToList(), PerProbe, ProbeTotal, ProbeBudget);
-        results["probeWanted"] = wanted.Count;
+        var plan = AvailabilityRotation.Plan(eligible, state, ProbeBudget);
+        var report = probe.Run(plan.Requests.Select(c => new ProbeRequest(c.TrackFileId, c.Path, c.Size, "/music")).ToList(), PerProbe, ProbeTotal, ProbeBudget);
+        var rotation = AvailabilityRotation.Apply(plan, eligible, state, report.Answers.ToDictionary(k => k.Key, k => Enum.Parse<Availability>(k.Value.ToString())), day0);
+        results["probeWanted"] = plan.EligibleFiles;
         results["probePerformed"] = report.Performed;
-        results["probeNotProbed"] = report.Answers.Count(a => a.Value == ProbeAnswer.NotProbed);
         results["probeSeconds"] = sw.Elapsed.TotalSeconds;
-        var availability = report.Answers.ToDictionary(k => k.Key, k => Enum.Parse<Availability>(k.Value.ToString()));
+        results["eligibleGroups"] = plan.EligibleGroups;
 
-        // Phase 3 (pure): final build with availability.
+        // Phase 3 (pure): final build of run 1.
         sw.Restart();
-        var result = RecordingInventory.Build(input with { FileAvailability = availability }, ranking);
+        var result = RecordingInventory.Build(input with { FileAvailability = rotation.Availability, AvailabilityObservedUtc = rotation.ObservedUtc, ObservationRunUtc = day0 }, ranking);
         results["build2Seconds"] = sw.Elapsed.TotalSeconds;
         results["undecidedRecordings"] = result.Counters.TryGetValue("undecidedRecordings", out var u) ? u : -1;
         results["recordingsWithSeveralCopies"] = result.Counters.TryGetValue("recordingsWithSeveralCopies", out var m) ? m : -1;
 
+        // Coverage over successive daily runs (the probe answers every request; storage is healthy here).
+        var runsToFull = 1;
+        var curve = new List<int> { rotation.Counters["neverObserved"] };
+        var stateNow = rotation.State;
+        var outcome = rotation;
+        while (outcome.Counters["neverObserved"] > 0 && runsToFull < 100)
+        {
+            runsToFull++;
+            var next = AvailabilityRotation.Plan(eligible, stateNow, ProbeBudget);
+            outcome = AvailabilityRotation.Apply(next, eligible, stateNow, next.Requests.ToDictionary(c => c.TrackFileId, _ => Availability.Available), day0.AddDays(runsToFull - 1));
+            stateNow = outcome.State;
+            curve.Add(outcome.Counters["neverObserved"]);
+        }
+
+        results["runsToFullCoverage"] = runsToFull;
+        results["neverObservedByRun"] = string.Join(",", curve.Count <= 12 ? curve : curve.Take(6).Concat(curve.Skip(curve.Count - 3)));
+        var steady = RecordingInventory.Build(input with { FileAvailability = outcome.Availability, AvailabilityObservedUtc = outcome.ObservedUtc, ObservationRunUtc = day0.AddDays(runsToFull - 1) }, ranking);
+        results["undecidedRecordingsAfterFullCoverage"] = steady.Counters.TryGetValue("undecidedRecordings", out var us) ? us : -1;
+        results["copiesFromEarlierRunsAfterFullCoverage"] = steady.Counters.TryGetValue("copiesAvailabilityFromEarlierRuns", out var ce) ? ce : -1;
+        results["rotationStateBytes"] = AvailabilityRotation.Serialize(outcome.State).Length;
         // Phase 4 (opt-in): tag inspection over real sparse files, cold cache then warm cache.
         if (tags)
         {
