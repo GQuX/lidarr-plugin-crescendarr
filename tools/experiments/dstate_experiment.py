@@ -64,6 +64,36 @@ def driver(dll: str, *args: str, env: dict | None = None, timeout: float = 120) 
     return {"error": "no result"}
 
 
+def read_result(proc: subprocess.Popen, seconds: float) -> dict:
+    import selectors
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not sel.select(timeout=max(0.1, deadline - time.monotonic())):
+            continue
+        line = proc.stdout.readline()
+        if not line:
+            break
+        print("  driver:", line.rstrip()[:600], flush=True)
+        if line.startswith("RESULT "):
+            return json.loads(line[len("RESULT "):])
+    return {}
+
+
+def dump(pid: int, label: str) -> None:
+    for task in sorted(Path(f"/proc/{pid}/task").glob("*")) if Path(f"/proc/{pid}/task").exists() else []:
+        tid = task.name
+        def read(name: str) -> str:
+            r = subprocess.run(["sudo", "-n", "cat", f"/proc/{pid}/task/{tid}/{name}"], capture_output=True, text=True)
+            return (r.stdout or r.stderr).strip().replace(chr(10), " <- ")
+        comm, wchan, stat = read("comm"), read("wchan"), read("stat")
+        state = stat[stat.rfind(")") + 2] if ")" in stat else "?"
+        stack = read("stack")
+        if state != "S" or "futex" not in stack:
+            print(f"DUMP {label} pid {pid} tid {tid} comm={comm} state={state} wchan={wchan} stack={stack[:600]}", flush=True)
+
+
 def proc_state(pid: int) -> str | None:
     try:
         text = Path(f"/proc/{pid}/stat").read_text()
@@ -118,12 +148,22 @@ def main() -> int:
                 break
             time.sleep(0.05)
         check(pid is not None, "the real fpcalc started on the frozen share")
-        result = {}
-        for line in proc.stdout:
-            print("  driver:", line.rstrip()[:600], flush=True)
-            if line.startswith("RESULT "):
-                result = json.loads(line[len("RESULT "):])
-        proc.wait(timeout=60)
+        result = read_result(proc, 40)
+        if not result:
+            # The runner did not return within its own bounds: record exactly where every thread is blocked.
+            print("RUNNER_DID_NOT_RETURN within 40 s; kernel state of the driver and fpcalc follows", flush=True)
+            dump(proc.pid, "driver")
+            if pid:
+                dump(pid, "fpcalc")
+            share.signal_server(signal.SIGCONT)
+            print("SMB server resumed (SIGCONT) to release the driver", flush=True)
+            result = read_result(proc, 60)
+            check(False, f"the runner returned within its deadline while the share was frozen (it returned only after resume: {result.get('Status')})")
+            failures_summary = True
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
         state = proc_state(pid) if pid else None
         print(f"fpcalc pid {pid} state after the runner returned: {state}", flush=True)
         check(result.get("seconds", 99) < 8 + 4 + 3, f"the runner returned within the timeout plus the shared cleanup allowance ({result.get('seconds')} s)")
