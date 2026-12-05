@@ -29,11 +29,21 @@ internal static class DStateExperiment
 
     private static (FileSlotStore Store, ValidatedExecutable Exe, FpcalcLocator Locator) Setup(string fpcalcDir, string storeDir)
     {
-        var (store, refusal) = FileSlotStore.Open(storeDir);
-        if (store == null) throw new InvalidOperationException("store: " + refusal);
+        var store = OpenOrInitialize(storeDir);
         var locator = new FpcalcLocator(fpcalcDir, FpcalcPins.Official);
         var exe = locator.Locate().Executable ?? throw new InvalidOperationException("fpcalc not validated: " + locator.Locate().Unavailable);
         return (store, exe, locator);
+    }
+
+    /// <summary>
+    /// The first process of an experiment initializes the store in an existing state folder; every later process (a
+    /// "restart") REOPENS it, as a restarted Lidarr would (#81: reopening never creates).
+    /// </summary>
+    private static FileSlotStore OpenOrInitialize(string storeDir)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(storeDir).TrimEnd('/'))!);
+        var (store, refusal) = Directory.Exists(storeDir) ? FileSlotStore.Open(storeDir, null) : FileSlotStore.Initialize(storeDir);
+        return store ?? throw new InvalidOperationException("store: " + refusal);
     }
 
     /// <summary>Run the REAL runner on a staged file that lives on the CIFS mount (whole file, so the read lasts).</summary>
@@ -41,7 +51,7 @@ internal static class DStateExperiment
     {
         var (store, exe, locator) = Setup(fpcalcDir, storeDir);
         var runner = new FpcalcRunner(locator, cifsStaging, new FingerprintSlot(store, LinuxProcView.Instance), LinuxProcView.Instance,
-            new FpcalcLimits(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(4), 512 * 1024, 16 * 1024));
+            new FpcalcLimits(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(4), 512 * 1024, 16 * 1024)) { AllowNetworkStagingForExperiment = true };
         // After every pre-launch check (which touches the share), hand over to the experiment so it can freeze the server
         // BEFORE fpcalc opens the file: its first read then blocks in the kernel deterministically.
         runner.BeforeStartForTests = () =>
@@ -74,8 +84,7 @@ internal static class DStateExperiment
     private static int Stage(string cifsFile, string stateDir)
     {
         var fingerprint = Path.Combine(stateDir, "fingerprint");
-        var (store, refusal) = FileSlotStore.Open(fingerprint);
-        if (store == null) throw new InvalidOperationException("store: " + refusal);
+        var store = OpenOrInitialize(fingerprint);
         var slot = new FingerprintSlot(store, LinuxProcView.Instance);
         var run = slot.TryBeginRun(new ValidatedExecutable("/opt/x/fpcalc", new string('a', 64), new FpcalcPin("experiment", false))).Reservation
                   ?? throw new InvalidOperationException("no run reservation");
