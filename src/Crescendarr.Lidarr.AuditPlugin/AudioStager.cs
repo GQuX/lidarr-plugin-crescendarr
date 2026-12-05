@@ -37,6 +37,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly Func<string, long, int, byte[]> _readChunk;
         private readonly Func<string, LibraryStat?> _stat;
 
+        /// <param name="worker">The single bounded storage worker (all library I/O).</param>
+        /// <param name="slot">The run's slot (its record is the staging ledger).</param>
+        /// <param name="fingerprintFolder">Crescendarr's state folder + "/fingerprint".</param>
         /// <param name="readChunkForTests">Test seam: replaces the library read (blocking or slow storage). Null in production.</param>
         /// <param name="statForTests">Test seam: replaces the library stat. Null in production.</param>
         public AudioStager(BoundedProbe worker, FingerprintSlot slot, string fingerprintFolder,
@@ -225,8 +228,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 try
                 {
                     var uidLine = File.ReadLines(Path.Combine(dir, "status")).FirstOrDefault(l => l.StartsWith("Uid:", StringComparison.Ordinal));
+                    // Uid: real, effective, saved, filesystem. Files are opened with the FILESYSTEM uid, so only processes
+                    // acting as our user can open our 0600 files. A process whose real uid is ours but which acts as root
+                    // (sudo and other setuid programs) is in the trusted-root case; its descriptors are unreadable to us anyway.
                     var parts = uidLine?.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                    if (parts == null || parts.Length < 2 || parts[1] != visibility.Value.Uid.ToString(CultureInfo.InvariantCulture)) continue;
+                    if (parts == null || parts.Length < 5) return -1;
+                    if (parts[4] != visibility.Value.Uid.ToString(CultureInfo.InvariantCulture)) continue;
                     foreach (var fd in Directory.EnumerateFileSystemEntries(Path.Combine(dir, "fd")))
                         if (string.Equals(new FileInfo(fd).LinkTarget, path, StringComparison.Ordinal)) holders++;
                 }

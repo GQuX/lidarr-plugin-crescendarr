@@ -662,6 +662,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         private readonly Func<SlotRecord, IReadOnlyList<StagingAttempt>>? _releaseRetained;
 
+        /// <param name="store">The atomic slot store (the production store is the persistent FileSlotStore).</param>
+        /// <param name="view">Read-only process identity view.</param>
         /// <param name="releaseRetained">
         /// Called before a proven-finished record with retained staging files is cleared; returns the attempts it could NOT
         /// release. Null: such a record is never cleared (fail closed).
