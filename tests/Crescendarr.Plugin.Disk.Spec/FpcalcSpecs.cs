@@ -724,13 +724,13 @@ internal static class FpcalcSpecs
         using var box = new Sandbox();
         box.Fake("echo 'fpcalc version 1.5.1'");
         var runner = box.Runner();
-        for (var i = 0; i < 50; i++)
+        for (var i = 0; i < 200; i++)
         {
             var result = runner.Version(box.Validated());
             Check(result.Status == FpcalcStatus.Completed && box.SlotText == null, $"run {i}: an instantly exiting process completes and frees the slot ({result.Status}: {result.Detail})");
         }
 
-        Check(runner.Launches == 50 && FpcalcRunner.ActiveDrains == 0, "fifty launches, nothing left behind");
+        Check(runner.Launches == 200 && FpcalcRunner.ActiveDrains == 0, "two hundred launches, nothing left behind");
     }
 
     private static void InterruptedLifecycle()

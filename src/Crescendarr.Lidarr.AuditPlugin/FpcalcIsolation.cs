@@ -238,7 +238,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 // Absent only if /proc itself is answering (our own entry is readable).
                 return File.Exists("/proc/self/stat") ? ProcRead<ProcStat>.Absent($"no /proc/{pid}") : ProcRead<ProcStat>.Unverifiable("/proc is not available");
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            catch (IOException error)
+            {
+                // A process being reaped while its stat is read fails with ESRCH (an IOException). Only if its /proc entry
+                // has then verifiably disappeared, while /proc itself still answers, is that a CONFIRMED absence.
+                var gone = !Directory.Exists($"/proc/{pid}") && File.Exists("/proc/self/stat");
+                return gone ? ProcRead<ProcStat>.Absent($"/proc/{pid} vanished while being read")
+                    : ProcRead<ProcStat>.Unverifiable($"/proc/{pid}/stat unreadable: {error.GetType().Name}");
+            }
+            catch (UnauthorizedAccessException error)
             {
                 return ProcRead<ProcStat>.Unverifiable($"/proc/{pid}/stat unreadable: {error.GetType().Name}");
             }
