@@ -29,7 +29,8 @@ public enum TrackCoverage { Exclusive, CoveredByCopy, CoveredCatalogOnly, HoldsP
 
 public sealed record CatalogAlbum(
     int AlbumId, int ArtistId, string ArtistName, string Title, string ForeignAlbumId, string PrimaryType,
-    ImmutableArray<string> SecondaryTypes, bool Monitored, int MonitoredReleaseId, string? MonitoredReleaseForeignId, string ProfileKey)
+    ImmutableArray<string> SecondaryTypes, bool Monitored, int MonitoredReleaseId, string? MonitoredReleaseForeignId, string ProfileKey,
+    string? ArtistForeignId = null)
 {
     public ReleaseCategory Category => Categorize(PrimaryType, SecondaryTypes);
 
@@ -67,11 +68,13 @@ public sealed record InventoryInput(
     ImmutableArray<CatalogTrack> Tracks,
     ImmutableArray<CatalogFile> Files,
     IReadOnlyDictionary<int, Availability> FileAvailability,
-    IReadOnlyDictionary<int, AudioEvidence>? FileEvidence = null);
+    IReadOnlyDictionary<int, AudioEvidence>? FileEvidence = null,
+    IReadOnlyDictionary<int, AudioIdentityResult>? FileIdentity = null);
 
 public sealed record CopyView(
     int TrackFileId, int AlbumId, string Path, long Size, string QualityName, ReleaseCategory Category, bool AlbumMonitored,
-    Availability Availability, AudioEvidence Evidence, int LinkedTracks, bool MultiRecordingFile, bool HasLyric, string Role, string? Note);
+    Availability Availability, AudioEvidence Evidence, int LinkedTracks, bool MultiRecordingFile, bool HasLyric, string Role, string? Note,
+    AudioIdentityState IdentityState = AudioIdentityState.NotInspected, ImmutableArray<string> IdentityReasons = default);
 
 public sealed record AppearanceView(int TrackId, int AlbumId, ReleaseCategory Category, bool AlbumMonitored, bool OnMonitoredRelease, int Medium, int Position, string Title, int DurationMs, int TrackFileId);
 
@@ -93,7 +96,15 @@ public sealed record NeighbourVariant(string Key, string Title, int DurationMs, 
 public sealed record VersionNeighbours(int ArtistId, string BaseTitle, ImmutableArray<NeighbourVariant> Variants, bool CatalogReviewHint);
 
 public sealed record SpaceFigures(long TheoreticalBytes, int TheoreticalCopies, long BlockedWhileMonitoredBytes, int BlockedWhileMonitoredCopies,
-    long VerifiedActionableBytes, int VerifiedActionableCopies, string VerifiedActionableNote, long UndecidedBytes, int UndecidedCopies);
+    long TagVerifiedCandidateBytes, int TagVerifiedCandidateCopies, string TagVerifiedCandidateNote, long UndecidedBytes, int UndecidedCopies,
+    long ActionEligibleBytes = 0, int ActionEligibleCopies = 0, string ActionEligibleNote = SpaceWording.NothingEligible);
+
+/// <summary>Space wording kept in one place so every report says the same thing.</summary>
+public static class SpaceWording
+{
+    public const string NothingEligible =
+        "0: no action is eligible in this build. Every figure here is a recommendation; nothing may be deleted, unmonitored or replaced on its basis (write-enabled Crescendarr is NO-GO).";
+}
 
 public sealed record InventoryResult(
     ImmutableArray<RecordingGroup> Groups, ImmutableArray<ReleaseFinding> Releases, ImmutableArray<EditionOverlap> Overlaps,
@@ -114,7 +125,9 @@ public static class RecordingInventory
         var albums = (input.Albums.IsDefault ? ImmutableArray<CatalogAlbum>.Empty : input.Albums).ToDictionary(a => a.AlbumId);
         var tracks = input.Tracks.IsDefault ? ImmutableArray<CatalogTrack>.Empty : input.Tracks;
         var files = (input.Files.IsDefault ? ImmutableArray<CatalogFile>.Empty : input.Files).ToDictionary(f => f.TrackFileId);
-        var evidence = input.FileEvidence ?? new Dictionary<int, AudioEvidence>();
+        var identity = input.FileIdentity ?? new Dictionary<int, AudioIdentityResult>();
+        var evidence = new Dictionary<int, AudioEvidence>(input.FileEvidence ?? new Dictionary<int, AudioEvidence>());
+        foreach (var (file, result) in identity) evidence[file] = result.Evidence;   // M31b: the file's own evidence wins
 
         // 1. Recording keys: union-find over current + merged (old) IDs, Guid-normalised.
         var keys = new UnionFind();
@@ -137,6 +150,7 @@ public static class RecordingInventory
         var groups = new List<RecordingGroup>();
         var preferredByKey = new Dictionary<string, (GroupDecision Decision, CatalogFile? Preferred)>(StringComparer.Ordinal);
         var copyRoles = new Dictionary<int, CopyView>();
+        var preferredOf = new Dictionary<int, int>();
         foreach (var g in byKey)
         {
             var ids = g.SelectMany(t => new[] { t.RecordingId }.Concat(t.OldRecordingIds.IsDefault ? ImmutableArray<string>.Empty : t.OldRecordingIds))
@@ -146,7 +160,7 @@ public static class RecordingInventory
                     t.OnMonitoredRelease, t.Medium, t.Position, t.Title, t.DurationMs, t.TrackFileId)).ToImmutableArray();
             var copyFiles = g.Where(t => t.TrackFileId > 0).Select(t => t.TrackFileId).Distinct().Where(files.ContainsKey).Select(id => files[id]).OrderBy(f => f.TrackFileId).ToList();
             var onlyRelease = g.Select(t => t.AlbumId).Distinct().Count() == 1;
-            var (decision, preferred, reasons, lyricOnly) = Choose(copyFiles, albums, input.FileAvailability, evidence, fileKeys, quality, onlyRelease);
+            var (decision, preferred, reasons, lyricOnly) = Choose(copyFiles, albums, input.FileAvailability, evidence, fileKeys, quality, onlyRelease, identity);
             preferredByKey[g.Key] = (decision, preferred);
 
             var copies = copyFiles.Select(f =>
@@ -159,9 +173,11 @@ public static class RecordingInventory
                 if (role == "Redundant" && lyricOnly.Contains(f.TrackFileId)) note = "LyricOnlyOnThisCopy: the only lyric of this recording is on this copy";
                 else if (role == "Redundant" && linkedCount > 1) note = "SharedTrackFile: this file serves several tracks; not counted as reclaimable";
                 else if (role == "Redundant" && availability != Availability.Available) note = $"not usable ({availability})";
+                var id = identity.TryGetValue(f.TrackFileId, out var found) ? found : AudioIdentityResult.NotInspected;
                 var view = new CopyView(f.TrackFileId, f.AlbumId, f.Path, f.Size, f.QualityName, Category(albums, f.AlbumId),
                     albums.TryGetValue(f.AlbumId, out var al) && al.Monitored, availability, evidence.TryGetValue(f.TrackFileId, out var ev) ? ev : AudioEvidence.NotRead,
-                    linkedCount, multi, f.HasLyric, role, note);
+                    linkedCount, multi, f.HasLyric, role, note, id.State, id.Reasons);
+                if (preferred != null) preferredOf[f.TrackFileId] = preferred.TrackFileId;
                 copyRoles[f.TrackFileId] = view;
                 return view;
             }).ToImmutableArray();
@@ -204,7 +220,18 @@ public static class RecordingInventory
                 : ReleaseVerdict.CatalogRedundantCatalogOnly;
             verdictByAlbum[album.AlbumId] = verdict;
 
-            var blocking = new List<string> { "audio identity not read (M31a is catalog-only)", "write-enabled Crescendarr is NO-GO; recommendations only" };
+            var releaseEvidence = ReleaseEvidence(album.AlbumId, findings, copyRoles, preferredByKey);
+            var blocking = new List<string>
+            {
+                releaseEvidence switch
+                {
+                    AudioEvidence.Verified => "embedded tags agree with the catalog for every copy involved (metadata consistency, not the audio itself; still a recommendation only)",
+                    AudioEvidence.Provisional => "audio identity only provisional (tags incomplete; title and length agree)",
+                    AudioEvidence.Unverified => "audio evidence contradicts or is ambiguous for a copy involved",
+                    _ => "audio identity not read for every copy involved",
+                },
+                "write-enabled Crescendarr is NO-GO; recommendations only",
+            };
             if (verdict == ReleaseVerdict.ContainsExclusive) blocking.Insert(0, "contains recordings found on no other release: the whole release must stay monitored");
             if (verdict == ReleaseVerdict.CatalogUnknown) blocking.Insert(0, "at least one recording is undecided or has no valid ID");
             if (verdict == ReleaseVerdict.HoldsPreferredCopy) blocking.Insert(0, "this release holds the preferred copy of at least one recording");
@@ -212,7 +239,7 @@ public static class RecordingInventory
             var redundantBytes = redundantBytesByAlbum.TryGetValue(album.AlbumId, out var bytes) ? bytes : 0;
             releaseFindings.Add(new ReleaseFinding(album.AlbumId, album.ArtistId, album.ArtistName, album.Title, album.Category,
                 album.SecondaryTypes.IsDefault ? ImmutableArray<string>.Empty : album.SecondaryTypes, album.Monitored, album.MonitoredReleaseId,
-                album.MonitoredReleaseForeignId, verdict, AudioEvidence.NotRead, "NotEligible", blocking.ToImmutableArray(), findings.ToImmutableArray(),
+                album.MonitoredReleaseForeignId, verdict, releaseEvidence, "NotEligible", blocking.ToImmutableArray(), findings.ToImmutableArray(),
                 internalDuplicates, redundantBytes));
         }
 
@@ -222,12 +249,15 @@ public static class RecordingInventory
         bool Blocked(CopyView c) => c.AlbumMonitored && verdictByAlbum.TryGetValue(c.AlbumId, out var v) &&
             v is ReleaseVerdict.ContainsExclusive or ReleaseVerdict.HoldsPreferredCopy or ReleaseVerdict.CatalogUnknown;
         var blocked = theoretical.Where(Blocked).ToList();
-        var verified = theoretical.Where(c => c.Evidence == AudioEvidence.Verified && !Blocked(c) &&
+        bool PreferredVerified(CopyView c) => preferredOf.TryGetValue(c.TrackFileId, out var p) && copyRoles.TryGetValue(p, out var pv) && pv.Evidence == AudioEvidence.Verified;
+        var verified = theoretical.Where(c => c.Evidence == AudioEvidence.Verified && PreferredVerified(c) && !Blocked(c) &&
             verdictByAlbum.TryGetValue(c.AlbumId, out var v) && v == ReleaseVerdict.CatalogRedundantWithCopies).ToList();
         var undecided = groups.Where(g => g.Decision == GroupDecision.Undecided).SelectMany(g => g.Copies).GroupBy(c => c.TrackFileId).Select(c => c.First()).ToList();
         var space = new SpaceFigures(theoretical.Sum(c => c.Size), theoretical.Count, blocked.Sum(c => c.Size), blocked.Count,
             verified.Sum(c => c.Size), verified.Count,
-            verified.Count == 0 ? "0: no copy has Verified audio identity (M31a reads no audio); this is not a statement that nothing can be reclaimed" : "audio-verified, catalog-redundant, not blocked",
+            verified.Count == 0
+                ? "0: no redundant copy and its preferred copy are both tag-verified (tags not inspected, incomplete or doubtful); this is not a statement that nothing can be reclaimed"
+                : "POTENTIAL savings only: both the redundant and the preferred copy carry the catalog's recording ID in their embedded tags (metadata consistency, not the audio waveform), the release is catalog-redundant and not blocked. This is NOT permission to delete anything: no action is eligible.",
             undecided.Sum(c => c.Size), undecided.Count);
 
         // 5. Edition overlaps (same artist) and version neighbours (same artist, same base title, different recordings).
@@ -277,6 +307,12 @@ public static class RecordingInventory
             ["fullyContainedEditions"] = overlaps.Count(o => o.AContainedInB || o.BContainedInA),
             ["versionNeighbourSets"] = neighbours.Count,
             ["actionEligible"] = 0,
+            ["copiesInspected"] = copyRoles.Values.Count(c => c.IdentityState != AudioIdentityState.NotInspected),
+            ["copiesVerified"] = copyRoles.Values.Count(c => c.IdentityState == AudioIdentityState.Agrees),
+            ["copiesIncomplete"] = copyRoles.Values.Count(c => c.IdentityState == AudioIdentityState.Incomplete),
+            ["copiesContradicting"] = copyRoles.Values.Count(c => c.IdentityState == AudioIdentityState.Contradicts),
+            ["copiesAmbiguous"] = copyRoles.Values.Count(c => c.IdentityState == AudioIdentityState.Ambiguous),
+            ["copiesInspectionFailed"] = copyRoles.Values.Count(c => c.IdentityState == AudioIdentityState.InspectionFailed),
         };
 
         return new InventoryResult(groups.ToImmutableArray(), releaseFindings.ToImmutableArray(),
@@ -287,13 +323,20 @@ public static class RecordingInventory
     /// <summary>Design §6, in order. Returns the decision, the preferred file and copies holding the only lyric.</summary>
     private static (GroupDecision, CatalogFile?, ImmutableArray<string>, HashSet<int>) Choose(List<CatalogFile> copies, Dictionary<int, CatalogAlbum> albums,
         IReadOnlyDictionary<int, Availability> availability, IReadOnlyDictionary<int, AudioEvidence> evidence, Dictionary<int, List<string?>> fileKeys,
-        IRecordingQualityComparer quality, bool onlyRelease)
+        IRecordingQualityComparer quality, bool onlyRelease, IReadOnlyDictionary<int, AudioIdentityResult> identity)
     {
         var none = new HashSet<int>();
         ImmutableArray<string> R(params string[] reasons) => reasons.ToImmutableArray();
         if (copies.Count == 0) return (GroupDecision.NoCopy, null, R("no file in the library for this recording"), none);
         if (copies.Any(c => fileKeys.TryGetValue(c.TrackFileId, out var k) && k.Count > 1))
             return (GroupDecision.Undecided, null, R("a file is linked to tracks of different recordings (multi-recording file)"), none);
+
+        // M31b: a copy whose own audio evidence contradicts the catalog, is ambiguous, or could not be inspected sends the
+        // recording to review. Evidence may downgrade a recommendation; it never upgrades one past the catalog rules.
+        var doubtful = copies.Select(c => identity.TryGetValue(c.TrackFileId, out var r) ? (c, r) : (c, null)).Where(x => x.Item2 is { RequiresReview: true }).ToList();
+        if (doubtful.Count > 0)
+            return (GroupDecision.Undecided, null, R($"audio evidence requires review ({doubtful.Count} cop{(doubtful.Count == 1 ? "y" : "ies")}): " +
+                string.Join("; ", doubtful.Select(d => $"file {d.Item1.TrackFileId} {d.Item2!.State}: {d.Item2.Reasons.LastOrDefault()}"))), none);
 
         // One copy, and the recording appears on no other release: no deduplication decision depends on it, so storage is
         // not checked. Nothing is ever redundant or reclaimable in such a group.
@@ -343,6 +386,27 @@ public static class RecordingInventory
         var lyricOnly = preferred.HasLyric ? none : copies.Where(c => c.HasLyric && c.TrackFileId != preferred.TrackFileId).Select(c => c.TrackFileId).ToHashSet();
         if (lyricOnly.Count > 0) reasons.Add("a lyric exists only on a non-preferred copy: that copy is never counted as reclaimable");
         return (GroupDecision.Decided, preferred, reasons.ToImmutableArray(), lyricOnly);
+    }
+
+    /// <summary>
+    /// M31b: the ONLY copies whose audio may be inspected: available, single-recording copies of recordings held more than
+    /// once (deduplication candidates). Everything else is never opened.
+    /// </summary>
+    public static ImmutableArray<CopyView> InspectionCandidates(InventoryResult result) =>
+        result.Groups.Where(g => g.Copies.Length > 1)
+            .SelectMany(g => g.Copies.Where(c => c.Availability == Availability.Available && !c.MultiRecordingFile))
+            .GroupBy(c => c.TrackFileId).Select(c => c.First()).OrderBy(c => c.TrackFileId).ToImmutableArray();
+
+    /// <summary>Weakest evidence among this album's own copies and the preferred copies its tracks rely on.</summary>
+    private static AudioEvidence ReleaseEvidence(int albumId, List<TrackFinding> findings, Dictionary<int, CopyView> copies,
+        Dictionary<string, (GroupDecision Decision, CatalogFile? Preferred)> preferredByKey)
+    {
+        static int Rank(AudioEvidence e) => e switch { AudioEvidence.Verified => 3, AudioEvidence.Provisional => 2, AudioEvidence.NotRead => 1, _ => 0 };
+        var involved = copies.Values.Where(c => c.AlbumId == albumId).Select(c => c.Evidence).ToList();
+        foreach (var f in findings.Where(f => f.RecordingKey != null && f.Coverage is TrackCoverage.CoveredByCopy or TrackCoverage.HoldsPreferred))
+            if (preferredByKey.TryGetValue(f.RecordingKey!, out var p) && p.Preferred != null && copies.TryGetValue(p.Preferred.TrackFileId, out var view))
+                involved.Add(view.Evidence);
+        return involved.Count == 0 ? AudioEvidence.NotRead : involved.OrderBy(Rank).First();
     }
 
     public static string BaseTitle(string? title)

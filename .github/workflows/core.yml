@@ -27,7 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pattern='Crescendarr\.Core\.Preview|ProvisionalFacts|ProvisionalProjection|ProvisionalIdentity|TentativeComparison|IdentityAssessment|IdentityTier|Crescendarr\.Core\.Recordings|RecordingInventory|BoundedProbe|ProfileRanking'
+          pattern='Crescendarr\.Core\.Preview|ProvisionalFacts|ProvisionalProjection|ProvisionalIdentity|TentativeComparison|IdentityAssessment|IdentityTier|Crescendarr\.Core\.Recordings|RecordingInventory|BoundedProbe|ProfileRanking|AudioEvidenceInspector|StockTagReader|AudioIdentity'
           if grep -rnE "$pattern" --include=*.cs src/Crescendarr.Lidarr.Plugin src/Crescendarr.RecoveryLab src/Crescendarr.Core/Planning src/Crescendarr.Core/Journal src/Crescendarr.Core/Registry src/Crescendarr.Core/Domain src/Crescendarr.Core/Inventory src/Crescendarr.Core/Policies; then
             echo "::error::the provisional preview must stay audit-only"; exit 1
           fi

@@ -417,7 +417,9 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
         private object SeedRecordings(Artist artist, ArtistMetadata metadata, QualityProfile profile)
         {
             var created = new List<object>();
-            void Album(string key, string title, string type, string[] secondary, (int Recording, string Title, double Seconds, Quality File, bool Lyric)[] tracks)
+            // M31b: how a copy's audio is tagged. "full" = all MusicBrainz IDs (default); "tagless" = title/artist/album only;
+            // "conflict" = a WRONG recording ID; "corrupt" = bytes no tag reader can parse.
+            void Album(string key, string title, string type, string[] secondary, (int Recording, string Title, double Seconds, Quality File, bool Lyric)[] tracks, string tagging = "full")
             {
                 var album = _albums.Insert(new Album
                 {
@@ -456,8 +458,19 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
                     var ext = flac ? ".flac" : ".mp3";
                     var path = _fileNames.BuildTrackFilePath(new List<Track> { track }, artist, album, new TrackFile { Path = Path.Combine(artist.Path, $"{key}-{n + 1:00} - {spec.Title}{ext}") }, ext);
                     Directory.CreateDirectory(Path.GetDirectoryName(path));
-                    File.WriteAllBytes(path, flac ? SyntheticFlac(spec.Seconds, out _) : SilentMp3(192, spec.Seconds, out _));
-                    Tag(path, spec.Recording, release.ForeignReleaseId, track.ForeignTrackId);
+                    if (tagging == "corrupt")
+                    {
+                        File.WriteAllBytes(path, Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat("CRESCENDARR M31B NOT AUDIO ", 400))));
+                    }
+                    else
+                    {
+                        File.WriteAllBytes(path, flac ? SyntheticFlac(spec.Seconds, out _) : SilentMp3(192, spec.Seconds, out _));
+                        if (tagging == "tagless")
+                            new AudioTag { Title = spec.Title, Performers = new[] { ArtistName }, AlbumArtists = new[] { ArtistName }, Album = title, Track = 1, Disc = 1, DiscCount = 1, Year = 2021 }.Write(path);
+                        else
+                            Tag(path, tagging == "conflict" ? 99 : spec.Recording, release.ForeignReleaseId, track.ForeignTrackId);
+                    }
+
                     var tag = new AudioTag(path);
                     var info = new FileInfo(path);
                     info.LastWriteTimeUtc = StableMtime(info);
@@ -493,6 +506,9 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
             Album("ep", "Crescendarr Synthetic EP", "EP", Array.Empty<string>(), new[] { (1, "Synthetic Track 1", Seconds(1), Quality.MP3_192, false), (2, "Synthetic Track 2", Seconds(2), Quality.MP3_192, false) });
             Album("comp", "Crescendarr Synthetic Hits", "Album", new[] { "Compilation" }, new[] { (1, "Synthetic Track 1", Seconds(1), Quality.FLAC, false), (2, "Synthetic Track 2", Seconds(2), Quality.MP3_192, false) });
             Album("live", "Crescendarr Synthetic Live", "Album", new[] { "Live" }, new[] { (501, "Synthetic Track 1 (Live)", 40.0, none, false) });
+            Album("tagless", "Synthetic Track 1 (Tagless)", "Single", Array.Empty<string>(), new[] { (1, "Synthetic Track 1", Seconds(1), Quality.MP3_192, false) }, "tagless");
+            Album("conflict", "Synthetic Track 3 (Conflict)", "Single", Array.Empty<string>(), new[] { (3, "Synthetic Track 3", Seconds(3), Quality.MP3_192, false) }, "conflict");
+            Album("corrupt", "Synthetic Track 3 (Corrupt Copy)", "Single", Array.Empty<string>(), new[] { (3, "Synthetic Track 3", Seconds(3), Quality.MP3_192, false) }, "corrupt");
             Album("dlx", "Crescendarr Synthetic Album (Deluxe)", "Album", Array.Empty<string>(), new[] { (1, "Synthetic Track 1", Seconds(1), none, false), (2, "Synthetic Track 2", Seconds(2), none, false), (3, "Synthetic Track 3", Seconds(3), none, false), (4, "Synthetic Bonus", 25.0, none, false) });
             return created;
         }

@@ -122,7 +122,7 @@ namespace NzbDrone.Core.Test.MediaFiles
             Assert.That(result.Releases.Single(r => r.AlbumId == 2).Verdict, Is.EqualTo(ReleaseVerdict.CatalogRedundantWithCopies));
             Assert.That(result.Groups.Single().PreferredFileId, Is.EqualTo(101));
             Assert.That(result.Space.TheoreticalBytes, Is.EqualTo(10));
-            Assert.That(result.Space.VerifiedActionableBytes, Is.EqualTo(0));
+            Assert.That(result.Space.TagVerifiedCandidateBytes, Is.EqualTo(0));
         }
     }
 }

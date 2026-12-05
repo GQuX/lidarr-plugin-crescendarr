@@ -87,6 +87,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
     }
 
+    /// <summary>M31b: opt-in audio evidence for the recording inventory. Fingerprinting is not available yet.</summary>
+    public enum CrescendarrAudioInspection
+    {
+        Off = 0,
+        EmbeddedTags = 1,
+    }
+
     public enum CrescendarrAuditMode
     {
         /// <summary>Default after install: nothing is observed.</summary>
@@ -102,6 +109,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             RuleFor(c => c.Mode).InclusiveBetween(0, 1).WithMessage("This build is audit-only: choose Disabled or Audit only.");
             RuleFor(c => c.CycleMinutes).InclusiveBetween(1, 1440);
+            RuleFor(c => c.AudioInspection).InclusiveBetween(0, 1);
+            RuleFor(c => c.AudioInspectionBudget).InclusiveBetween(1, 2000);
             RuleFor(c => c.ObservedClients).Must(c => c != null && c.Any()).When(c => c.Mode == (int)CrescendarrAuditMode.AuditOnly)
                 .WithMessage("Select at least one download client to observe.");
             RuleFor(c => c.AllowedDownloadFolders).Must(v => CrescendarrAuditSettings.ParseFolders(v).Count > 0 && CrescendarrAuditSettings.ParseFolders(v).All(Path.IsPathFullyQualified))
@@ -120,6 +129,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             CycleMinutes = 5;
             ObservedClients = Array.Empty<int>();
             AllowedDownloadFolders = string.Empty;
+            AudioInspection = (int)CrescendarrAudioInspection.Off;
+            AudioInspectionBudget = 100;
         }
 
         [FieldDefinition(0, Label = "Mode", Type = FieldType.Select, SelectOptions = typeof(CrescendarrAuditMode),
@@ -136,6 +147,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         [FieldDefinition(3, Label = "Audit interval (minutes)", Type = FieldType.Number, HelpText = "Minimum time between automatic audit cycles (1-1440).")]
         public int CycleMinutes { get; set; }
+
+        [FieldDefinition(4, Label = "Audio inspection (recording inventory)", Type = FieldType.Select, SelectOptions = typeof(CrescendarrAudioInspection),
+            HelpText = "Off (default) reads no audio files. Embedded tags reads the tags of duplicate candidates only (copies of recordings held more than once), one file at a time, cached. Nothing is ever changed.")]
+        public int AudioInspection { get; set; }
+
+        [FieldDefinition(5, Label = "Audio inspection budget (files per run)", Type = FieldType.Number,
+            HelpText = "Maximum number of files whose tags are read in one inventory run (1-2000). Cached, unchanged files do not count.")]
+        public int AudioInspectionBudget { get; set; }
 
         public static List<string> ParseFolders(string value) => (value ?? string.Empty)
             .Split(new[] { ';', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
