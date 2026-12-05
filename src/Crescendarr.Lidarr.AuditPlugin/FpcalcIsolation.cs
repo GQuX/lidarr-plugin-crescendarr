@@ -240,10 +240,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
             catch (IOException error)
             {
-                // A process being reaped while its stat is read fails with ESRCH (an IOException). Only if its /proc entry
-                // has then verifiably disappeared, while /proc itself still answers, is that a CONFIRMED absence.
-                var gone = !Directory.Exists($"/proc/{pid}") && File.Exists("/proc/self/stat");
-                return gone ? ProcRead<ProcStat>.Absent($"/proc/{pid} vanished while being read")
+                // A process being reaped while its stat is read fails with ESRCH (an IOException). Only a TYPED "not found"
+                // for /proc/<pid> itself, while /proc still answers, is a CONFIRMED absence; Directory.Exists would also
+                // say false for a permission failure, so it is not used.
+                return EntryAbsent(pid) ? ProcRead<ProcStat>.Absent($"/proc/{pid} vanished while being read")
                     : ProcRead<ProcStat>.Unverifiable($"/proc/{pid}/stat unreadable: {error.GetType().Name}");
             }
             catch (UnauthorizedAccessException error)
@@ -252,6 +252,23 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             return ParseStat(text);
+        }
+
+        private static bool EntryAbsent(int pid)
+        {
+            try
+            {
+                File.GetAttributes($"/proc/{pid}");
+                return false;
+            }
+            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return File.Exists("/proc/self/stat");
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
         }
 
         /// <summary>Fields after the ")" closing the command name (which may contain spaces or parentheses).</summary>
@@ -294,6 +311,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 }
 
                 if (options == null) return ProcRead<ProcVisibility>.Unverifiable("no proc filesystem mounted at /proc");
+                // The procfs must belong to OUR PID namespace: /proc/self must name this very process.
+                var self = SelfPid();
+                if (self.Presence != ProcPresence.Present || self.Value != Environment.ProcessId)
+                    return ProcRead<ProcVisibility>.Unverifiable("/proc belongs to another PID namespace (/proc/self does not name this process)");
                 var uidLine = File.ReadLines("/proc/self/status").FirstOrDefault(l => l.StartsWith("Uid:", StringComparison.Ordinal));
                 var parts = uidLine?.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
                 if (parts == null || parts.Length < 2 || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var uid))
@@ -455,11 +476,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return (Liveness.Unverifiable, $"recorded in another PID namespace ({r.PidNamespace}); its processes cannot be checked from here");
             if (r.UnknownDescendant) return (Liveness.Unverifiable, "an unidentified descendant may survive; only a reboot or a confirmed manual recovery clears it");
 
-            // Procfs visibility (supported assumptions, design §9): absence is genuine when /proc shows every process
-            // (no hidepid), or when it may hide other users' processes but the recorded processes ran as OUR user.
+            // Procfs visibility (supported configuration, design §9, M31b-2b.1): absence is trusted ONLY when /proc is
+            // mounted without hidepid. Every hidepid mode (1/2/4, noaccess/invisible/ptraceable) gates visibility on
+            // ptrace_may_access, which also depends on dumpability and LSM policy, so even a same-UID process can be
+            // hidden; matching UIDs are therefore not enough. Unsupported configurations fail closed.
             var visibility = view.Visibility();
             if (visibility.Presence != ProcPresence.Present) return (Liveness.Unverifiable, "procfs visibility cannot be established: " + visibility.Why);
-            var trusted = !visibility.Value.Restricted || visibility.Value.Uid == r.Uid;
+            var trusted = !visibility.Value.Restricted;
             var owner = Probe(r.Owner!, view, trusted);
             if (r.Fpcalc == null)
             {

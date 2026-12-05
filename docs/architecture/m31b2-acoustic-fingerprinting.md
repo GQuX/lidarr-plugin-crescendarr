@@ -150,8 +150,8 @@
 
 **Atomic persistence contract (`ISlotStore`):**
 - **Operations:** `Read`, `TryCreate` (create-if-absent), and `TryReplace` / `TryDelete` (compare-and-swap on a version). Writes return their new version atomically and never re-read it.
-- **Reference store:** `InMemorySlotStore` gives exclusion inside one process only.
-- **Blocking prerequisite for M31b-2b:** a local AppData file store with the same guarantees **across processes**. It needs a new, reviewed, barrier-protected write site. Until it exists, operational fingerprinting must not be enabled.
+- **Test reference only:** `InMemorySlotStore` gives exclusion inside one process. It is never a production fallback.
+- **Production:** `FileSlotStore`, the persistent cross-process store, implemented in M31b-2b.1 (§10).
 
 **Record (schema 3):**
 - `State`: one of `Launching`, `Running` or `Unresolved`;
@@ -176,13 +176,14 @@ A `Launching` or `Running` record whose owner is gone is an **interrupted lifecy
 1. a **verified different boot**; or
 2. a **finalized `Unresolved` record** on the same boot and PID namespace, whose fpcalc and every recorded descendant are **confirmed absent or verified reused** (same PID, different start time).
 
-**Procfs visibility (supported assumptions):**
-- *Confirmed absent* is trusted only when `/proc` can show the recorded processes:
-  - `/proc` is mounted **without `hidepid`** (the LSIO and Docker default, and tarball installs on a default host); or
-  - `hidepid` is set (for example systemd `ProtectProc=invisible`), but the recorded processes ran as **the current user**, whose processes are always visible to it. This holds for LSIO with a constant `PUID` and for a systemd service user.
-- **Otherwise absence cannot be established, so the record stays and fails closed:** a different UID under `hidepid` (for example a changed `PUID`), an unknown mount, or an unreadable UID.
+**Procfs visibility (supported configuration, narrowed in M31b-2b.1):**
+- *Confirmed absent* is trusted **only** when `/proc`:
+  - is a procfs mounted **without `hidepid`**, which is the LSIO, Docker and default-host case (LSIO verified, §10.5); and
+  - belongs to **our own PID namespace**: `/proc/self` must name this process.
+- **Every `hidepid` mode is unsupported** (1/`noaccess`, 2/`invisible`, 4/`ptraceable`). In the kernel's `has_pid_permissions()`, visibility depends on `ptrace_may_access(PTRACE_MODE_READ)`, which also depends on dumpability and LSM policy. So even a **same-UID** process can be hidden, and matching UIDs are not proof. The M31b-2a same-UID exception is removed. Under `hidepid`, absence fails closed, and recovery is by reboot or the manual procedure.
+- A permission failure is never read as absence: an ESRCH-style read error counts as absence only on a typed *not found* for `/proc/<pid>` itself (not `Directory.Exists`).
 - Verified PID reuse (the PID visibly belongs to another process) remains valid evidence.
-- **Tested** under a real `hidepid=2` mount, as a non-root user, in a disposable container.
+- The owner's UID is still recorded, for reports.
 
 **Everything else blocks:**
 - an unverifiable answer;
@@ -532,3 +533,76 @@ The M31b-2b integration must call the runner on a dedicated worker with a caller
 - **File metadata:** the owner and link-count limits are accepted for this inactive foundation, keeping the installation trust assumptions and pinned hashes.
 - **Genuine D-state testing** is mandatory before operational approval, and only in a fresh disposable environment.
 - **Open M31b-2b requirement:** investigate whether the pinned fpcalc (with FFmpeg 4.4 inside) can follow external references or attempt network access for malformed or misleadingly named local inputs (for example playlists or reference containers). A local input path alone is not proof of local-only decoder I/O.
+
+## 10. M31b-2b.1: persistent reservation store and recovery (implemented, inactive)
+
+### 10.1 Research findings (Linux, .NET 8)
+
+| Question | Finding | Consequence |
+|---|---|---|
+| What does `FileShare.None` do on Linux? | .NET takes `flock(LOCK_EX\|LOCK_NB)` on the **open file description** | It conflicts with every other descriptor, including another `FileStream` in the **same** process and other processes |
+| `FileStream.Lock` | POSIX `fcntl` record locks: process-associated, and released when **any** descriptor of the file in the process closes | Not used |
+| Process death, including SIGKILL | The kernel closes the descriptors and releases the `flock` | Tested with an independent process |
+| Inheritance by children | .NET opens files `O_CLOEXEC`, so the lock is not inherited | The lock is also never held while a process starts |
+| `DOTNET_SYSTEM_IO_DISABLEFILELOCKING` / `System.IO.DisableFileLocking` | Turns the lock into a no-op | Refused. A runtime self-test (a second exclusive open must fail) independently catches ineffective locking (mutation-tested) |
+| Atomic replace | `File.Move(overwrite: true)` is `rename(2)`: atomic for observers, and a process crash keeps either the old or the new file | Used |
+| Durability | Files are `fsync`ed. The **parent directory cannot be `fsync`ed from managed code** | After a **power loss** a previous record may reappear. That is safe: power loss implies a reboot, and a different boot ID proves every recorded process gone. A process crash cannot lose a completed rename |
+| Network filesystems | `flock` on CIFS and NFS is emulated or advisory per client and unreliable across hosts | Refused by an allow-list of local filesystem types: ext2/3/4, xfs, btrfs, zfs, f2fs, bcachefs, jfs, overlay, tmpfs |
+| Bind mounts | `mountinfo` reports the backing filesystem type | A Docker named volume shows `ext4` (accepted). A Docker Desktop Windows bind shows `9p` (refused). Unknown types are refused |
+| Inode identity without P/Invoke | `/proc/self/fd/<fd>` names the locked inode's path, or "(deleted)" | Checked after locking and immediately before each mutation, so a replaced lock file aborts the operation |
+
+### 10.2 Design (`FileSlotStore`, `SlotRecovery`)
+
+- **Location:** `<AppData>/crescendarr-audit/fingerprint/`, holding `slot.lock` and `slot.json`.
+- **Opening refuses:** non-Linux; a symlink anywhere on the path; a non-local or unknown filesystem; disabled locking; a failing self-test.
+- **Lock file:** created once, by `Open` only, and never deleted or replaced. Every later operation requires the folder and lock file to **already exist** and the **mount identity to be unchanged**, so a vanished mount (and the empty directory under it) is never mistaken for "no reservation".
+- **Locking order:** a per-path `SemaphoreSlim` (threads), then the `flock` (descriptors and processes), with a bounded 2 s wait. A busy lock makes reads *unreadable* and writes *failed*, never *empty*.
+- **Record envelope:** `{Schema, Version, PayloadSha256, Payload}`.
+  - `Version` is a random 128-bit value for every write, so a version never recurs (no ABA).
+  - The record is at most 64 KiB.
+  - Corrupt, truncated, oversized, symlinked, checksum-mismatched or unknown-schema records are **unreadable** (never absent), and no write proceeds over them.
+- **Mutations** happen only in four barrier sites: `OpenLock`, `WriteRecord`, `DeleteRecord` and `RemoveAbandonedPartials`. Each calls `AuditBarrier.RequireStatePath`, and the scan enforces it with positive and negative fixtures.
+- **Abandoned temp files** (`slot.json.partial-<hex>`) are removed under the lock, by exact name only.
+- **Recovery (two-phase):**
+  - `SlotRecovery.Inspect` is read-only. It reports the token, version, state, every identity with its current liveness, and whether host evidence is required.
+  - `SlotRecovery.RecoverOffline` clears only the exact token **and** version, and only if no recorded process is visibly alive and the confirmation phrase lists the inspected identities.
+  - Interrupted, unidentified, invalid or unreadable lifecycles also need written host-level evidence. An unreadable store is never cleared.
+  - It never kills a process or deletes a staging file, and there is no force-clear.
+  - `tools/fingerprint-recovery` is the offline operator tool. It is not part of the plugin.
+
+### 10.3 Tests (Linux; independent processes via the spec program's helper mode)
+
+| Area | Coverage |
+|---|---|
+| Opening | Refusals: symlinks, cifs/smb3/nfs4/fuse/9p/unknown, disabled locking in a separate process |
+| Semantics | Create, compare-and-swap, stale versions, ABA, 200 writes with unique versions |
+| Bad records | Corrupt, truncated, empty, oversized, checksum mismatch, unknown schema, symlink |
+| Unavailability | Permission failures; a vanished store, which is never recreated |
+| Exclusion | 12 processes racing create (3 rounds, exactly one winner); 6 processes × 30 compare-and-swap increments (no lost update, 181 unique versions); 16 threads |
+| Lock holder | A SIGKILLed lock holder (others blocked with a bounded wait, then released) |
+| Crashes | `Environment.FailFast` at every transition (lock acquired, temp written, renamed, before and after delete), each leaving exactly the old or new state and a working store |
+| Lock file | Replaced while held: the operation is aborted |
+| Recovery | Wrong token, version, phrase or evidence; alive processes; stale confirmation after a newer write; finalized versus interrupted; unpublished launch; unreadable store; staging files untouched |
+
+**Mutation tests:**
+- Breaking exclusion (`FileShare.ReadWrite`) is caught by the self-test.
+- Removing the environment check is still caught by the self-test.
+- Breaking exclusion **and** the self-test **and** the thread gate makes the process and thread race specs fail: 12 of 12 "won", increments were lost, and 5 of 16 threads won.
+
+### 10.4 Limits
+- **Directory durability:** no directory `fsync` is available. This is safe by the reboot argument in §10.1.
+- **Inode check:** the lock-file inode check uses the `/proc/self/fd` path, not the inode number. Only external tampering could defeat it, since nothing in Crescendarr replaces the lock file.
+- **Local storage only:** the store must be on local storage, and other storage is refused.
+- **Bounded waits:** a process stuck holding the lock (for example in local-disk D-state) makes others fail after 2 s, never proceed.
+
+### 10.5 LSIO characterization (image pinned by digest in M27, inspected read-only in a disposable container)
+- **`/proc`:** a procfs without `hidepid`, so supported.
+- **Lidarr:** runs as `abc` (`s6-setuidgid abc /app/lidarr/bin/Lidarr -data=/config`).
+- **`/config`:**
+  - a Docker named volume is `ext4`, and the store accepts it;
+  - a Docker Desktop Windows bind mount is `9p`, and the store refuses it;
+  - a Linux host bind mount shows the host's filesystem type.
+- **`/app/lidarr/bin/fpcalc`:**
+  - its SHA-256 is **`085a1adf…`**, the pinned and calibrated x64 build;
+  - the folders `/`, `/app`, `/app/lidarr` and `/app/lidarr/bin` are root-owned with mode 755;
+  - the file is owned by UID 1001 with mode 755. Only a container started with `PUID=1001` could modify it in place, and the pre-launch hash recheck covers that.

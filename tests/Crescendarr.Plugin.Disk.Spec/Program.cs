@@ -8,8 +8,9 @@ internal static class Program
 {
     private static string root = string.Empty;
 
-    public static int Main()
+    public static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "slot-store-helper") return SlotStoreSpecs.Helper(args);
         var specs = new (string Name, Action Test)[]
         {
             ("Streaming Sha equals whole-buffer SHA-256 on a multi-chunk file", StreamingSha),
@@ -36,7 +37,7 @@ internal static class Program
             ("M31b-1.1: a file changed, grown, retouched or deleted WHILE being read keeps no evidence and is not cached", InspectChangedDuringRead),
             ("M31b-1.1 (review fix): only a CONFIRMED absence is Missing; unreachable, empty or erroring folders are unknown storage", InspectMissingVersusUnknown),
             ("M31b inspector (review fix): the run's total deadline bounds every wait; a budget cut is not 'storage unavailable' and queues nothing", InspectTotalDeadline),
-        }.Concat(FpcalcSpecs.All).ToArray();
+        }.Concat(FpcalcSpecs.All).Concat(SlotStoreSpecs.All).ToArray();
         var failed = 0;
         foreach (var (name, test) in specs)
         {

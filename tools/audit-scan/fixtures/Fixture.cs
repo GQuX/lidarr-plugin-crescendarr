@@ -188,6 +188,34 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     }
 #endif
 
+    public static class AuditBarrier
+    {
+        public static void RequireStatePath(string path)
+        {
+        }
+    }
+
+    // M31b-2b.1: the persistent slot store's barrier-protected mutation sites.
+    public sealed class FileSlotStore
+    {
+        private readonly string _record = "/config/crescendarr-audit/fingerprint/slot.json";
+
+        public void Write(byte[] bytes) => WriteRecord(bytes);
+
+        private void WriteRecord(byte[] bytes)
+        {
+#if !STORE_BARRIER_MISSING
+            AuditBarrier.RequireStatePath(_record);
+#endif
+            System.IO.File.WriteAllBytes(_record + ".partial", bytes);
+            System.IO.File.Move(_record + ".partial", _record, true);
+        }
+
+#if STORE_MUTATOR_OUTSIDE
+        public void Read() => System.IO.File.Delete(_record);
+#endif
+    }
+
 #if CALLER_INVENTORY
     // The scheduled inventory must never start fingerprinting (design §2.5).
     public sealed class CrescendarrRecordingInventoryRun

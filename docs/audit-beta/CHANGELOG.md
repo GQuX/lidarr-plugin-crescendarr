@@ -2,6 +2,8 @@
 
 ## Unreleased (M31b, not published)
 
+- **M31b-2b.1 (inactive):** a persistent, crash-safe, cross-process fingerprint reservation store in Crescendarr's local AppData folder (refused on network or unknown storage), and an offline two-phase recovery tool bound to the exact reservation. Process absence is now trusted only on a procfs without `hidepid`. Nothing calls it yet.
+
 - **M31b-2a (foundation, inactive):** a strictly isolated runner for Lidarr's own bundled fpcalc (pinned hashes, no shell, cleared environment, bounded output and time, process-tree kill, never a second process while one is unresolved). Nothing calls it yet; no fingerprinting happens in this build.
 
 - **M31b-1.1:** a file whose size no longer matches Lidarr's record, or that changes, grows or disappears while its tags are being read, keeps no tag evidence or cache entry, loses its "available" status and sends its recording to review.

@@ -8,6 +8,9 @@ on:
   pull_request:
     paths:
       - 'src/Crescendarr.Lidarr.AuditPlugin/Fpcalc*.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/FileSlotStore.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/SlotRecovery.cs'
+      - 'tools/fingerprint-recovery/**'
       - 'tests/Crescendarr.Plugin.Disk.Spec/**'
       - 'tools/audit-scan/**'
       - '.github/workflows/m31b2a-fpcalc-isolation.yml'
@@ -63,9 +66,10 @@ jobs:
         run: |
           set -euo pipefail
           test "$(id -u)" != 0
+          dotnet build tools/fingerprint-recovery/Crescendarr.FingerprintRecovery.csproj -c Release --nologo -v q
           dotnet run --project tests/Crescendarr.Plugin.Disk.Spec/Crescendarr.Plugin.Disk.Spec.csproj --configuration Release | tee "${RUNNER_TEMP}/specs.txt"
           if grep -q 'Linux CI only\|real fpcalc case runs in' "${RUNNER_TEMP}/specs.txt"; then echo "a Linux or real-fpcalc case was skipped" >&2; exit 1; fi
-          grep -E '^(PASS|FAIL) M31b-2a|DISK SPECS' "${RUNNER_TEMP}/specs.txt" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^(PASS|FAIL) M31b-2|DISK SPECS' "${RUNNER_TEMP}/specs.txt" >> "$GITHUB_STEP_SUMMARY"
       - name: No fake or real fpcalc process survives the specs
         shell: bash
         run: |
