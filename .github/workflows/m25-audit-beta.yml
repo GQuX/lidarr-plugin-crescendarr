@@ -83,6 +83,12 @@ jobs:
           grep -qx 'PROCESS_SITE NzbDrone.Core.Plugins.Crescendarr.FpcalcRunner::Launch (the only allowed process site: fpcalc)' "${RUNNER_TEMP}/audit-scan.txt"
           grep -qx 'FPCALC_CALLERS 0' "${RUNNER_TEMP}/audit-scan.txt"
           grep -qx 'FPCALC_REACHABLE_FROM 0' "${RUNNER_TEMP}/audit-scan.txt"
+          # #87: the D-state experiment hooks are compiled only into the spec program (CRESCENDARR_TEST_HOOKS), never
+          # into the plugin: their member names must not appear anywhere in the plugin DLL's metadata.
+          for hook in BeforeStartForTests AllowNetworkStagingForExperiment; do
+            if grep -aq "$hook" "${RUNNER_TEMP}/audit-a/Lidarr.Plugin.Crescendarr.dll"; then echo "experiment hook $hook is in the plugin DLL" >&2; exit 1; fi
+          done
+          echo "TEST_HOOKS_ABSENT_FROM_PLUGIN BeforeStartForTests AllowNetworkStagingForExperiment" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Package twice and require byte-identical candidate zips
         shell: bash
         run: |

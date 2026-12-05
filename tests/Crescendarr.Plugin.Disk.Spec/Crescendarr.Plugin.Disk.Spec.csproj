@@ -7,6 +7,9 @@
     <Nullable>disable</Nullable>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);CA1031;CA1303;CA1305;CA1307;CA1310;CA1822;CA1849;CA2201;CA5394</NoWarn>
+    <!-- #87 experiment branch only: compiles the runner's experiment hooks into THIS test program. The plugin projects
+         never define it, so the hooks are absent from every plugin build (checked by the D-state workflow). -->
+    <DefineConstants>$(DefineConstants);CRESCENDARR_TEST_HOOKS</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/Disk.cs" Link="Plugin/Disk.cs" />
