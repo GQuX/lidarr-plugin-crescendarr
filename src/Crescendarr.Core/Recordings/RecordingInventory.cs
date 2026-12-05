@@ -69,7 +69,8 @@ public sealed record InventoryInput(
     ImmutableArray<CatalogFile> Files,
     IReadOnlyDictionary<int, Availability> FileAvailability,
     IReadOnlyDictionary<int, AudioEvidence>? FileEvidence = null,
-    IReadOnlyDictionary<int, AudioIdentityResult>? FileIdentity = null);
+    IReadOnlyDictionary<int, AudioIdentityResult>? FileIdentity = null,
+    IReadOnlyDictionary<int, AcousticComparison>? AcousticFindings = null);
 
 public sealed record CopyView(
     int TrackFileId, int AlbumId, string Path, long Size, string QualityName, ReleaseCategory Category, bool AlbumMonitored,
@@ -160,7 +161,8 @@ public static class RecordingInventory
                     t.OnMonitoredRelease, t.Medium, t.Position, t.Title, t.DurationMs, t.TrackFileId)).ToImmutableArray();
             var copyFiles = g.Where(t => t.TrackFileId > 0).Select(t => t.TrackFileId).Distinct().Where(files.ContainsKey).Select(id => files[id]).OrderBy(f => f.TrackFileId).ToList();
             var onlyRelease = g.Select(t => t.AlbumId).Distinct().Count() == 1;
-            var (decision, preferred, reasons, lyricOnly) = Choose(copyFiles, albums, input.FileAvailability, evidence, fileKeys, quality, onlyRelease, identity);
+            var (decision, preferred, reasons, lyricOnly) = Choose(copyFiles, albums, input.FileAvailability, evidence, fileKeys, quality, onlyRelease, identity,
+                input.AcousticFindings ?? new Dictionary<int, AcousticComparison>());
             preferredByKey[g.Key] = (decision, preferred);
 
             var copies = copyFiles.Select(f =>
@@ -326,7 +328,8 @@ public static class RecordingInventory
     /// <summary>Design §6, in order. Returns the decision, the preferred file and copies holding the only lyric.</summary>
     private static (GroupDecision, CatalogFile?, ImmutableArray<string>, HashSet<int>) Choose(List<CatalogFile> copies, Dictionary<int, CatalogAlbum> albums,
         IReadOnlyDictionary<int, Availability> availability, IReadOnlyDictionary<int, AudioEvidence> evidence, Dictionary<int, List<string?>> fileKeys,
-        IRecordingQualityComparer quality, bool onlyRelease, IReadOnlyDictionary<int, AudioIdentityResult> identity)
+        IRecordingQualityComparer quality, bool onlyRelease, IReadOnlyDictionary<int, AudioIdentityResult> identity,
+        IReadOnlyDictionary<int, AcousticComparison> acoustic)
     {
         var none = new HashSet<int>();
         ImmutableArray<string> R(params string[] reasons) => reasons.ToImmutableArray();
@@ -340,6 +343,13 @@ public static class RecordingInventory
         if (doubtful.Count > 0)
             return (GroupDecision.Undecided, null, R($"audio evidence requires review ({doubtful.Count} cop{(doubtful.Count == 1 ? "y" : "ies")}): " +
                 string.Join("; ", doubtful.Select(d => $"file {d.Item1.TrackFileId} {d.Item2!.State}: {d.Item2.Reasons.LastOrDefault()}"))), none);
+
+        // M31b-2c: EXPERIMENTAL acoustic evidence may only send a recording to review (Challenges). Supports is never read
+        // here: it cannot make anything redundant, preferred, verified or actionable.
+        var challenged = copies.Where(c => acoustic.TryGetValue(c.TrackFileId, out var a) && AcousticEvidencePolicy.SendsToReview(a.Verdict)).ToList();
+        if (challenged.Count > 0)
+            return (GroupDecision.Undecided, null, R($"experimental acoustic evidence requires review ({challenged.Count} cop{(challenged.Count == 1 ? "y" : "ies")}): " +
+                string.Join("; ", challenged.Select(c => $"file {c.TrackFileId}: {acoustic[c.TrackFileId].Reason}"))), none);
 
         // One copy, and the recording appears on no other release: no deduplication decision depends on it, so storage is
         // not checked. Nothing is ever redundant or reclaimable in such a group.
