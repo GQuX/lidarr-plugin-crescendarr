@@ -537,8 +537,9 @@ def lane_recordings(lane: Lane, share=None) -> None:
 
         # M31b-1.1: the disposable synthetic EP copy grows behind Lidarr's back (Lidarr's record keeps the old size). The copy
         # must lose 'Available', give no tag evidence, claim no space, and its recording must not be decided on it.
-        original = ep_copy.read_bytes()
-        with ep_copy.open("ab") as grow:
+        grown_path = Path(ep_copy)
+        original = grown_path.read_bytes()
+        with grown_path.open("ab") as grow:
             grow.write(bytes(4096))
         try:
             grown, _, _ = run_inventory(lane, host)
@@ -550,7 +551,7 @@ def lane_recordings(lane: Lane, share=None) -> None:
                   f"it is no longer an inspection candidate and nothing becomes eligible ({grown['audio']})")
             check(grown["space"]["TagVerifiedCandidateCopies"] < 2, f"the grown copy no longer counts as tag-verified potential savings ({grown['space']})")
         finally:
-            ep_copy.write_bytes(original)
+            grown_path.write_bytes(original)
             os.utime(ep_copy, (st.st_atime, st.st_mtime))
         restored, _, _ = run_inventory(lane, host)
         check(restored["audio"]["candidates"] == 10 and restored["space"]["TagVerifiedCandidateCopies"] == 2, "restoring the file restores the previous result")
