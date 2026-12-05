@@ -1,7 +1,8 @@
 # Crescendarr audit-only beta: read-only preview for Lidarr
 
-> **Release candidate for review. Not published.** Install it only after the project owner approves a first field
-> test. Even then, try it on a copy of your library first.
+> **Published audit-only pre-release:** [v0.25.0-audit-beta.1](https://github.com/GQuX/lidarr-plugin-crescendarr/releases/tag/v0.25.0-audit-beta.1) (November 24, 2026). It cannot write to your music library. Test cautiously on your supported Lidarr host; stock Completed Download Handling still operates independently.
+>
+> **Release/version distinction:** this guide also documents M29/M30 changes merged into `main` but not yet published. Their tentative previews, schema 2 and Lyrics3 support are **not part of v0.25.0-audit-beta.1**.
 
 ## What it does
 
@@ -43,18 +44,18 @@ prevent any of that.
 
 ## Installation options
 
-**GitHub URL installation (pending release publication):** The native installer-compatible audit-only package is being validated under [M26](../release-gates/m26-native-installer.md). Only **after an approved, published GitHub pre-release** should you use Lidarr's **System > Plugins > Install** with:
+**GitHub URL installation (published audit-only beta):** On the tested Lidarr 3.1.6.5079 Linux host, open **System > Plugins > Install** and enter:
 
 `https://github.com/GQuX/lidarr-plugin-crescendarr`
 
-Lidarr will download the compatible `net8.0.zip` release asset to its plugin folder and ask for a restart. With no published release, the URL **does not install anything**. After restart, verify the audit-only build identity in logs and leave its Connect mode Disabled until you intend to preview.
+Lidarr downloads the published `net8.0.zip` release asset and requests a restart. After restarting, verify `CRESCENDARR AUDIT_BUILD_READY` and `libraryWrites=impossible` in the logs. Leave its Connect mode Disabled until you intend to preview. The published release is frozen; newer features on `main` are not installed by this URL until a newer release is explicitly published.
 
-**Manual install (CI artifact only, for controlled testing):**
+**Manual install (published, checksum-verified asset):**
 
 1. Verify the download:
 
    ```sh
-   sha256sum -c crescendarr-audit-beta-<version>.zip.sha256
+   sha256sum -c Crescendarr-v0.25.0-audit-beta.1.net8.0.zip.sha256
    ```
 
 2. Stop Lidarr.
@@ -88,7 +89,9 @@ Installing changes nothing. Crescendarr does nothing until you configure it.
 - **`<AppData>/crescendarr-audit/report.md`**: a readable table per album with each track's action, current and incoming quality, the reason, and whether its lyric would be kept.
 - **`report.json`**: the same data, machine-readable.
 
-### Recording inventory (M31a, catalog level)
+### Unreleased M31a: Recording inventory (catalog level, not in the published beta)
+
+This section describes M31a on the development branch, not the frozen v0.25.0-audit-beta.1 release.
 
 Once a day, starting about 10 minutes after Lidarr starts, the audit build also writes three files to `<AppData>/crescendarr-audit/recordings/`:
 - `inventory.md`: the readable summary;
@@ -103,7 +106,7 @@ The inventory groups your files by MusicBrainz recording. It lists:
 
 These are **catalog-level findings, not verified audio.** File contents are not read, nothing is ever changed, and every item is marked *NotEligible*. Space figures are kept apart: *theoretical*, *blocked while monitored*, *verified actionable* (0 until audio is verified) and *undecided*. If your NAS is unreachable or frozen, the affected recordings are *undecided*, never "missing" or "redundant".
 
-### Verified vs Tentative (from M29, report schema 2)
+### Unreleased M29: Verified vs Tentative (report schema 2, not in the published beta)
 
 Each track row now has separate columns:
 

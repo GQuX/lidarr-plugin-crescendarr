@@ -14,7 +14,7 @@ This is the guide to the useful documents. The repository also contains detailed
 
 ## Engineering references
 
-- **Design:** [architecture blueprint](architecture/blueprint.md), [stock-Lidarr plugin-only feasibility](architecture/stock-lidarr-plugin-only-feasibility-v0.1.md) and [command-queue serialization decision](architecture/adr-027-stock-command-queue-serialization.md).
+- **Design:** [architecture blueprint](architecture/blueprint.md), [stock-Lidarr plugin-only feasibility](architecture/stock-lidarr-plugin-only-feasibility-v0.1.md) and [command-queue serialization decision](architecture/adr-027-stock-command-queue-serialization.md). Proposed next: [M31 recording-first deduplication](architecture/m31-recording-first-deduplication.md) (design for review).
 - **Release and recovery evidence:** [M24 registry re-evaluation](release-gates/m24-registry-reevaluation.md), [M23 kernel CIFS](release-gates/m23-cifs-durability.md), [M22 real SABnzbd](release-gates/m22-real-sabnzbd-evidence.md) and [M21 compatibility](release-gates/m21-acceptance-matrix.md).
 - **Code quality:** [post-M23 maintainability audit](reviews/post-m23-maintainability-audit.md).
 - **Development lab:** [disposable-host protocol](safety/disposable-host.md) and [Portainer lab](portainer/lidarr-stable-lab.md). These describe isolated development environments, **not** instructions for installing a write-enabled plugin in production.
