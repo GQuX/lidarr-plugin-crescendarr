@@ -11,6 +11,7 @@ internal static class Program
     public static int Main(string[] args)
     {
         if (args.Length > 0 && args[0] == "slot-store-helper") return SlotStoreSpecs.Helper(args);
+        if (args.Length > 0 && args[0] == "dstate") return DStateExperiment.Run(args);
         var specs = new (string Name, Action Test)[]
         {
             ("Streaming Sha equals whole-buffer SHA-256 on a multi-chunk file", StreamingSha),

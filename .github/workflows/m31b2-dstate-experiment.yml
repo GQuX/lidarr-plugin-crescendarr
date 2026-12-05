@@ -1,0 +1,58 @@
+name: M31b-2 genuine kernel D-state experiment (fresh disposable VM only)
+
+# Phase 7: the genuine D-state test required before any operational approval. It runs ONLY on a fresh GitHub-hosted VM
+# that is discarded afterwards (a stuck process or mount cannot outlive the job). A loopback Samba server and a REAL
+# kernel CIFS HARD mount; the real pinned fpcalc is driven by the real runner on a staged file deliberately placed on
+# the share (production never does this) and the server is frozen mid-read. Synthetic audio only; no NAS, no library.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'tools/experiments/dstate_experiment.py'
+      - 'tests/Crescendarr.Plugin.Disk.Spec/DStateExperiment.cs'
+      - '.github/workflows/m31b2-dstate-experiment.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  dstate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Samba, kernel CIFS and the pinned fpcalc (disposable VM)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq samba cifs-utils >/dev/null
+          sudo systemctl stop smbd nmbd samba-ad-dc 2>/dev/null || true
+          if ! sudo modprobe cifs; then
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null || true
+            sudo modprobe cifs
+          fi
+          curl --fail --location --retry 3 --output "${RUNNER_TEMP}/lidarr.tar.gz" https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz
+          printf '%s  %s\n' fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc "${RUNNER_TEMP}/lidarr.tar.gz" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/fp" && tar -xzf "${RUNNER_TEMP}/lidarr.tar.gz" -C "${RUNNER_TEMP}/fp" Lidarr/fpcalc
+          chmod 755 "${RUNNER_TEMP}/fp" "${RUNNER_TEMP}/fp/Lidarr" "${RUNNER_TEMP}/fp/Lidarr/fpcalc"
+          dotnet build tests/Crescendarr.Plugin.Disk.Spec/Crescendarr.Plugin.Disk.Spec.csproj -c Release --nologo -v q --output "${RUNNER_TEMP}/spec"
+          { echo "kernel: $(uname -r)"; echo "cifs.ko: $(modinfo -F version cifs)"; echo "smbd: $(smbd --version)"; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Freeze the server under a real fpcalc and under the stager
+        shell: bash
+        run: |
+          python3 -u tools/experiments/dstate_experiment.py "${RUNNER_TEMP}/fp/Lidarr" "${RUNNER_TEMP}/spec/Crescendarr.Plugin.Disk.Spec.dll" "${RUNNER_TEMP}/dstate" | tee "${RUNNER_TEMP}/dstate.txt"
+          grep -E '^CHECK_|DSTATE_EXPERIMENT|state after|frozen|resumed' "${RUNNER_TEMP}/dstate.txt" >> "$GITHUB_STEP_SUMMARY"
+          grep -q DSTATE_EXPERIMENT_OK "${RUNNER_TEMP}/dstate.txt"
+      - name: Teardown (best effort; the VM is discarded anyway)
+        if: always()
+        shell: bash
+        run: |
+          sudo pkill -CONT smbd || true
+          for m in $(findmnt -rn -t cifs -o TARGET); do sudo umount -l "$m" || true; done
+          sudo pkill -9 smbd || true
