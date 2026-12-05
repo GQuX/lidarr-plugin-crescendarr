@@ -98,6 +98,18 @@ Different recording IDs are never merged, whatever the score.
   - **What is cached:** unreadable files are cached as unreadable; a vanished file is evicted.
   - **Invalidation:** a policy version (`embedded-tags-v1`) invalidates everything when the rules change.
   - **Crashes:** the file is written only at the end of a run, so a crash mid-run keeps the previous cache.
+- **Size and modification-time race safeguards (M31b-1.1):**
+  - **Before reading:** the file's size must equal **Lidarr's recorded size** (the size the inventory and M31a's probe used). If it differs, the tags are not read, the cache is not used, the entry is evicted, and the copy's availability is downgraded from `Available` to `SizeMismatch`.
+  - **Cache hits** also require the cached size to equal Lidarr's record, not just the current stat.
+  - **After reading:** the file is re-stat'ed. If it is confirmed gone (`Missing`), changed size (`SizeMismatch`) or changed modification time at the same size (`Unavailable`, i.e. not confirmed), the reading is discarded and not cached.
+  - **Missing versus unknown:** "file not exists" is not proof of absence; access denied, I/O errors and disconnected or unmounted shares look the same to `FileInfo.Exists`. A file is **confirmed `Missing`** only when the OS reports *not found* for the file itself **and** its folder is reachable, lists without error and still holds other entries. Everything else is **unknown storage**:
+    - a filesystem error or access denied;
+    - an unreachable folder;
+    - an empty folder (possibly an unmounted mount point);
+    - a folder that can't be listed.
+
+    Unknown storage gives `StorageUnavailable` and availability `Unavailable`. The cache entry is kept, the recording goes to review, and the copy claims no space.
+  - **Effect:** the status is `Changed`, which maps to `InspectionFailed`, sending the recording to **review**. The copy claims no space of any kind. Counted as `copiesChangedDuringInspection`.
 
 ## 5. Tests and acceptance
 

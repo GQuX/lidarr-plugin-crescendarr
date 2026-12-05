@@ -313,6 +313,9 @@ public static class RecordingInventory
             ["copiesContradicting"] = copyRoles.Values.Count(c => c.IdentityState == AudioIdentityState.Contradicts),
             ["copiesAmbiguous"] = copyRoles.Values.Count(c => c.IdentityState == AudioIdentityState.Ambiguous),
             ["copiesInspectionFailed"] = copyRoles.Values.Count(c => c.IdentityState == AudioIdentityState.InspectionFailed),
+            ["copiesChangedDuringInspection"] = input.FileIdentity == null ? 0 : copyRoles.Values.Count(c =>
+                c.IdentityState == AudioIdentityState.InspectionFailed && input.FileIdentity.TryGetValue(c.TrackFileId, out var fi) &&
+                fi.Reasons.Any(r => r.StartsWith("the file changed", StringComparison.Ordinal))),
         };
 
         return new InventoryResult(groups.ToImmutableArray(), releaseFindings.ToImmutableArray(),

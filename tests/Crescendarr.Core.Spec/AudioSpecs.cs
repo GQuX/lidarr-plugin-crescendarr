@@ -22,6 +22,8 @@ internal static class AudioSpecs
         ("A12 inspection candidates: only available copies of recordings held more than once (a small fraction)", Candidates),
         ("A13 report wording is truthful per mode: 'no audio opened' only when off; tags described as metadata, never as audio", Wording),
         ("A14 tag-verified potential savings are never action-eligible: a separate always-zero action-eligible figure", NeverEligibleFigure),
+        ("A15 M31b-1.1: a file changed since Lidarr's record or during inspection fails inspection, goes to review and claims no space", ChangedFile),
+        ("A16 M31b-1.1: unknown storage (filesystem error, unreachable folder) is never Missing: review only, zero eligible or verified space", UnknownStorage),
     };
 
     private const string Rec = "00000001-0000-4000-8000-000000000001";
@@ -230,5 +232,46 @@ internal static class AudioSpecs
         Expect(both.Space.ActionEligibleCopies == 0 && both.Space.ActionEligibleBytes == 0, "yet nothing is action-eligible");
         Expect(both.Space.TagVerifiedCandidateNote.Contains("NOT permission to delete", StringComparison.Ordinal) &&
                both.Space.ActionEligibleNote.Contains("no action is eligible", StringComparison.Ordinal), "both notes say so plainly");
+    }
+
+    private static void ChangedFile()
+    {
+        var changed = AudioIdentity.Assess(new TagReading(InspectionStatus.Changed, Rec, null, "Song", null, 200_000, false, "size 120 bytes differs from Lidarr's record of 100 bytes"), Facts());
+        State(changed, AudioIdentityState.InspectionFailed, AudioEvidence.NotRead, "the file changed");
+        Expect(changed.RequiresReview, "a changed file sends its recording to review");
+        Expect(changed.Reasons.Single().Contains("differs from Lidarr's record", StringComparison.Ordinal), "the reason says why");
+
+        var input = Library((1, 1, "Album", "FLAC"), (2, 2, "Single", "MP3"));
+        var baseline = RecordingInventory.Build(input, new Ranks());
+        Expect(baseline.Space.TheoreticalCopies == 1, "baseline: the single's copy is theoretically redundant");
+        var after = RecordingInventory.Build(input with
+        {
+            FileAvailability = new Dictionary<int, Availability> { [1] = Availability.Available, [2] = Availability.SizeMismatch },
+            FileIdentity = new Dictionary<int, AudioIdentityResult> { [1] = Id(AudioIdentityState.Agrees, AudioEvidence.Verified), [2] = changed },
+        }, new Ranks());
+        Expect(after.Space.TheoreticalCopies == 0 && after.Space.TagVerifiedCandidateCopies == 0 && after.Space.ActionEligibleCopies == 0,
+            "the changed copy claims no space of any kind");
+        Expect(after.Groups.Single(g => g.Copies.Length == 2).Decision == GroupDecision.Undecided, "its recording is undecided (review)");
+        Expect(after.Counters["copiesChangedDuringInspection"] == 1 && after.Counters["copiesInspectionFailed"] == 1, "counted separately");
+    }
+
+    private static void UnknownStorage()
+    {
+        var unknown = AudioIdentity.Assess(new TagReading(InspectionStatus.StorageUnavailable, null, null, null, null, 0, false, "filesystem error"), Facts());
+        State(unknown, AudioIdentityState.InspectionFailed, AudioEvidence.NotRead, "unknown storage");
+        Expect(unknown.RequiresReview && unknown.Reasons.Single().Contains("never treated as missing", StringComparison.Ordinal), "review, and says it is not missing");
+
+        var input = Library((1, 1, "Album", "FLAC"), (2, 2, "Single", "MP3"));
+        var r = RecordingInventory.Build(input with
+        {
+            FileAvailability = new Dictionary<int, Availability> { [1] = Availability.Available, [2] = Availability.Unavailable },
+            FileIdentity = new Dictionary<int, AudioIdentityResult> { [1] = Id(AudioIdentityState.Agrees, AudioEvidence.Verified), [2] = unknown },
+        }, new Ranks());
+        var group = r.Groups.Single(g => g.Copies.Length == 2);
+        Expect(group.Decision == GroupDecision.Undecided, "the recording is undecided (review), not redundant");
+        Expect(!group.Copies.Any(c => c.Availability == Availability.Missing), "no copy is reported Missing");
+        Expect(r.Space.TheoreticalCopies == 0 && r.Space.TagVerifiedCandidateCopies == 0 && r.Space.ActionEligibleCopies == 0 && r.Counters["actionEligible"] == 0,
+            "zero theoretical, tag-verified and action-eligible space");
+        Expect(r.Space.UndecidedCopies >= 1, "the space is reported as undecided instead");
     }
 }

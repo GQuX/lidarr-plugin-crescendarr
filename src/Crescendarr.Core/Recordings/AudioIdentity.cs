@@ -21,6 +21,12 @@ public enum InspectionStatus
 
     /// <summary>The storage call did not return in time, or the worker is stuck: UNKNOWN, never "missing".</summary>
     StorageUnavailable,
+
+    /// <summary>
+    /// M31b-1.1: the file no longer matches what the inventory was built on (size differs from Lidarr's record, it vanished,
+    /// or its size/modification time moved while it was being read). Any reading is discarded and not cached.
+    /// </summary>
+    Changed,
 }
 
 /// <summary>What the host read from one file (or took from its cache).</summary>
@@ -76,6 +82,9 @@ public static class AudioIdentity
         if (reading.Status == InspectionStatus.StorageUnavailable)
             return new(AudioIdentityState.InspectionFailed, AudioEvidence.NotRead,
                 ImmutableArray.Create("storage did not answer in time: inspection incomplete (unknown, never treated as missing)"));
+        if (reading.Status == InspectionStatus.Changed)
+            return new(AudioIdentityState.InspectionFailed, AudioEvidence.NotRead,
+                ImmutableArray.Create("the file changed since Lidarr's record or during inspection: no evidence kept, recording needs review" + (reading.Detail == null ? string.Empty : " (" + reading.Detail + ")")));
         if (reading.Status == InspectionStatus.Unreadable)
             return new(AudioIdentityState.InspectionFailed, AudioEvidence.NotRead,
                 ImmutableArray.Create("the file's tags or stream could not be parsed (corrupt or unsupported)" + (reading.Detail == null ? string.Empty : ": " + reading.Detail)));
