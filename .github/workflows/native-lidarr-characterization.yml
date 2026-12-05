@@ -17,6 +17,10 @@ on:
       - 'src/Crescendarr.Core/Preview/ProvisionalIdentity.cs'
       - 'src/Crescendarr.Lidarr.AuditPlugin/ProfileRanking.cs'
       - 'src/Crescendarr.Lidarr.AuditPlugin/Fpcalc*.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/AudioStager.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/BoundedProbe.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/FileSlotStore.cs'
+      - 'src/Crescendarr.Lidarr.Plugin/Disk.cs'
       - '.github/workflows/native-lidarr-characterization.yml'
   workflow_dispatch:
 
@@ -66,6 +70,14 @@ jobs:
             crescendarr/src/Crescendarr.Lidarr.AuditPlugin/ProfileRanking.cs \
             crescendarr/src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs \
             crescendarr/src/Crescendarr.Lidarr.AuditPlugin/FpcalcRunner.cs \
+            upstream-lidarr/src/NzbDrone.Core.Test/MediaFiles/
+          # M31b-2b.2: FpcalcRunner's production constructor takes the AudioStager, so the runner's whole source closure
+          # (stager, bounded worker, slot store, Disk primitives, pure staging policy) is compiled into Core.Test too.
+          cp crescendarr/src/Crescendarr.Lidarr.AuditPlugin/AudioStager.cs \
+            crescendarr/src/Crescendarr.Lidarr.AuditPlugin/BoundedProbe.cs \
+            crescendarr/src/Crescendarr.Lidarr.AuditPlugin/FileSlotStore.cs \
+            crescendarr/src/Crescendarr.Lidarr.Plugin/Disk.cs \
+            crescendarr/src/Crescendarr.Core/Recordings/AudioStaging.cs \
             upstream-lidarr/src/NzbDrone.Core.Test/MediaFiles/
           # Upstream Core.Test relies on a platform assembly loaded via Assembly.Load
           # in AutoMoqer. An isolated test-project-only build does not stage it.
