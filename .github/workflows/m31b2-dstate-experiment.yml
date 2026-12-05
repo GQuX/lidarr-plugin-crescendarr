@@ -47,7 +47,7 @@ jobs:
         shell: bash
         run: |
           python3 -u tools/experiments/dstate_experiment.py "${RUNNER_TEMP}/fp/Lidarr" "${RUNNER_TEMP}/spec/Crescendarr.Plugin.Disk.Spec.dll" "${RUNNER_TEMP}/dstate" | tee "${RUNNER_TEMP}/dstate.txt"
-          grep -E '^CHECK_|DSTATE_EXPERIMENT|state after|frozen|resumed' "${RUNNER_TEMP}/dstate.txt" >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^CHECK_|DSTATE_EXPERIMENT|state after|frozen|resumed|^DUMP|^cifs mounts' "${RUNNER_TEMP}/dstate.txt" >> "$GITHUB_STEP_SUMMARY"
           grep -q DSTATE_EXPERIMENT_OK "${RUNNER_TEMP}/dstate.txt"
       - name: Teardown (best effort; the VM is discarded anyway)
         if: always()

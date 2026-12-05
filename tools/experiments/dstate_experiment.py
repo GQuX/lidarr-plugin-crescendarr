@@ -90,7 +90,7 @@ def dump(pid: int, label: str) -> None:
         comm, wchan, stat = read("comm"), read("wchan"), read("stat")
         state = stat[stat.rfind(")") + 2] if ")" in stat else "?"
         stack = read("stack")
-        if state != "S" or "futex" not in stack:
+        if label.endswith("-in-D") or state != "S" or "futex" not in stack:
             print(f"DUMP {label} pid {pid} tid {tid} comm={comm} state={state} wchan={wchan} stack={stack[:600]}", flush=True)
 
 
@@ -117,7 +117,10 @@ def main() -> int:
         share.configure()
         share.start_server()
         share.mount()
-        check(share.fstype() == "cifs" and "hard" in Path("/proc/mounts").read_text(), "a real kernel CIFS HARD mount")
+        cifs_lines = [l for l in Path("/proc/mounts").read_text().splitlines() if l.split()[2:3] == ["cifs"]]
+        print("cifs mounts: " + " | ".join(cifs_lines), flush=True)
+        check(share.fstype() == "cifs" and len(cifs_lines) == 1 and "hard" in cifs_lines[0].split()[3].split(","),
+              "a real kernel CIFS HARD mount (the 'hard' option on the CIFS mount itself)")
 
         # ---- part 1: fpcalc in D state -----------------------------------------------------------------------------
         name = "0123456789abcdef0123456789abcdef.wav"
@@ -174,6 +177,7 @@ def main() -> int:
             print("OBSERVED_OUTCOME unkillable-wait: fpcalc stayed in the kernel after SIGKILL", flush=True)
             check("did not exit after SIGKILL" in result.get("Detail", ""), f"Unresolved for the right reason ({result.get('Detail')})")
             check(state == "D", f"the killed fpcalc is genuinely in uninterruptible sleep (state {state})")
+            dump(pid, "fpcalc-in-D")             # where in the kernel it is blocked (evidence, not a check)
             record = json.loads(result.get("record") or "{}")
             check(record.get("State") == "Unresolved" and record.get("Fpcalc", {}).get("Pid") == pid, "the reservation records it as Unresolved with its identity")
             restarted = driver(dll, "check", fpcalc_dir, str(store))
