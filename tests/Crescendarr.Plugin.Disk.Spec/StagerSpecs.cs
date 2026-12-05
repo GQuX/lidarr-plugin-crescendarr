@@ -345,9 +345,10 @@ internal static class StagerSpecs
         var run = env.Run();
         var stager = env.Stager();
         var staged = stager.Stage(run, env.Candidate("t.wav", Wave(30), 30_000), new StagingBudget(StagingPolicy.DefaultRunReadBudget), 0, PerChunk, Forever);
+        if (AudioStager.OpenHolders(staged.StagedPath!) != 0) Console.WriteLine("  DIAG " + Diagnose());
         using (File.OpenRead(staged.StagedPath!))
         {
-            Check(AudioStager.OpenHolders(staged.StagedPath!) >= 1, "an open handle in this process is seen");
+            Check(AudioStager.OpenHolders(staged.StagedPath!) >= 1, "an open handle in this process is seen: " + Diagnose());
             Check(!stager.Release(run, staged.AttemptId!, env.View) && File.Exists(staged.StagedPath), "a file still open is never deleted");
         }
 
@@ -371,6 +372,28 @@ internal static class StagerSpecs
         var results = new bool[2];
         Parallel.For(0, 2, i => results[i] = env.Stager().Release(run, staged.AttemptId!, env.View));
         Check(results.Count(r => r) == 1 && !File.Exists(staged.StagedPath), "two concurrent releases: exactly one succeeds, the file is deleted once");
+    }
+
+    /// <summary>Test diagnostics: which same-filesystem-uid processes have unreadable descriptor tables, and why.</summary>
+    private static string Diagnose()
+    {
+        var v = LinuxProcView.Instance.Visibility();
+        var found = new List<string> { $"visibility={v.Presence} {v.Why} restricted={(v.Presence == ProcPresence.Present ? v.Value.Restricted : null)} uid={(v.Presence == ProcPresence.Present ? v.Value.Uid : -1)}" };
+        foreach (var dir in Directory.EnumerateDirectories("/proc"))
+        {
+            if (!int.TryParse(Path.GetFileName(dir), out var pid)) continue;
+            try
+            {
+                var status = File.ReadAllLines(Path.Combine(dir, "status"));
+                var uid = status.FirstOrDefault(l => l.StartsWith("Uid:", StringComparison.Ordinal)) ?? "?";
+                if (uid.Split(new[] { ' ', '	' }, StringSplitOptions.RemoveEmptyEntries).ElementAtOrDefault(4) != v.Value.Uid.ToString()) continue;
+                try { _ = Directory.EnumerateFileSystemEntries(Path.Combine(dir, "fd")).Count(); }
+                catch (Exception e) { found.Add($"pid {pid} {status.FirstOrDefault(l => l.StartsWith("Name:"))?.Trim()} {status.FirstOrDefault(l => l.StartsWith("State:"))?.Trim()} {uid.Trim()} -> {e.GetType().Name}"); }
+            }
+            catch (Exception e) { found.Add($"pid {pid} status -> {e.GetType().Name}"); }
+        }
+
+        return string.Join(" | ", found);
     }
 
     /// <summary>Real /proc, but chosen PIDs are reported absent or unreadable.</summary>
