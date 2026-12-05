@@ -1,6 +1,12 @@
 // Host-independent filesystem primitives shared by the Crescendarr plugin. This file deliberately references no Lidarr
 // type so tests/Crescendarr.Plugin.Disk.Spec can compile it directly and exercise its integrity rules.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace NzbDrone.Core.Plugins.Crescendarr
 {
