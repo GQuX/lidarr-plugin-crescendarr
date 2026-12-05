@@ -94,6 +94,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// <summary>The random id written once by <see cref="Initialize"/>; the caller records it and passes it to <see cref="Open"/>.</summary>
         public string StoreId { get; private set; } = string.Empty;
 
+        /// <summary>The store folder (full path); consumers check it is the fingerprint folder they were given.</summary>
+        public string Folder => _folder;
+
         /// <summary>True for a store opened by <see cref="OpenReadOnly"/>: every mutation fails without touching the disk.</summary>
         public bool IsReadOnly => _readOnly;
 
