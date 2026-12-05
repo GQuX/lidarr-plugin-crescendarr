@@ -193,6 +193,9 @@ public static class RecordingInventory
         var verdictByAlbum = new Dictionary<int, ReleaseVerdict>();
         var tracksByAlbum = tracks.Where(t => t.OnMonitoredRelease).GroupBy(t => t.AlbumId).ToDictionary(g => g.Key, g => g.OrderBy(t => t.Medium).ThenBy(t => t.Position).ToList());
         var redundantBytesByAlbum = copyRoles.Values.Where(c => c.Role == "Redundant").GroupBy(c => c.AlbumId).ToDictionary(g => g.Key, g => g.Sum(c => c.Size));
+        // Per-album copy evidence, built ONCE (in copyRoles order): scanning every copy for every album was quadratic
+        // (about 160 s per build at 250,000 tracks, audit beta 2 scale benchmark).
+        var evidenceByAlbum = copyRoles.Values.GroupBy(c => c.AlbumId).ToDictionary(g => g.Key, g => g.Select(c => c.Evidence).ToList());
         foreach (var album in albums.Values.OrderBy(a => a.ArtistId).ThenBy(a => a.AlbumId))
         {
             var own = tracksByAlbum.TryGetValue(album.AlbumId, out var ownTracks) ? ownTracks : new List<CatalogTrack>();
@@ -220,7 +223,7 @@ public static class RecordingInventory
                 : ReleaseVerdict.CatalogRedundantCatalogOnly;
             verdictByAlbum[album.AlbumId] = verdict;
 
-            var releaseEvidence = ReleaseEvidence(album.AlbumId, findings, copyRoles, preferredByKey);
+            var releaseEvidence = ReleaseEvidence(album.AlbumId, findings, copyRoles, preferredByKey, evidenceByAlbum);
             var blocking = new List<string>
             {
                 releaseEvidence switch
@@ -402,10 +405,10 @@ public static class RecordingInventory
 
     /// <summary>Weakest evidence among this album's own copies and the preferred copies its tracks rely on.</summary>
     private static AudioEvidence ReleaseEvidence(int albumId, List<TrackFinding> findings, Dictionary<int, CopyView> copies,
-        Dictionary<string, (GroupDecision Decision, CatalogFile? Preferred)> preferredByKey)
+        Dictionary<string, (GroupDecision Decision, CatalogFile? Preferred)> preferredByKey, Dictionary<int, List<AudioEvidence>> evidenceByAlbum)
     {
         static int Rank(AudioEvidence e) => e switch { AudioEvidence.Verified => 3, AudioEvidence.Provisional => 2, AudioEvidence.NotRead => 1, _ => 0 };
-        var involved = copies.Values.Where(c => c.AlbumId == albumId).Select(c => c.Evidence).ToList();
+        var involved = evidenceByAlbum.TryGetValue(albumId, out var own) ? new List<AudioEvidence>(own) : new List<AudioEvidence>();
         foreach (var f in findings.Where(f => f.RecordingKey != null && f.Coverage is TrackCoverage.CoveredByCopy or TrackCoverage.HoldsPreferred))
             if (preferredByKey.TryGetValue(f.RecordingKey!, out var p) && p.Preferred != null && copies.TryGetValue(p.Preferred.TrackFileId, out var view))
                 involved.Add(view.Evidence);
