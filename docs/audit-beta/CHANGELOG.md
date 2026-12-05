@@ -13,7 +13,7 @@
 - An *Unknown* current or incoming quality is never compared: no Upgrade or Keep is inferred from it.
 - M30: an MP3 ending in an exactly self-consistent Lyrics3 v2 tag followed by ID3v1 is no longer refused (the real Rocks Off case). The audio before it is still checked frame by frame; any other trailing data is still refused.
 
-## 0.25.0-audit-beta.1 (release candidate, unpublished)
+## 0.25.0-audit-beta.1 (published November 24, 2026)
 
 First **audit-only** build: it previews selective imports and cannot write to the library.
 
