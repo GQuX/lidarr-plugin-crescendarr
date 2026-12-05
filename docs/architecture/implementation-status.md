@@ -1,5 +1,7 @@
 # Crescendarr engineering checkpoint: stock-Lidarr-only route (2026-11-22)
 
+> **Superseded status (2026-12-06):** current state and plans are in [writer-reassessment-2026-12.md](writer-reassessment-2026-12.md) (writer), [../release/v0.25.0-audit-beta.2-plan.md](../release/v0.25.0-audit-beta.2-plan.md) (next audit beta), [../release/full-release-roadmap.md](../release/full-release-roadmap.md) (stages and acceptance criteria) and [../reviews/2026-12-06-final-pr-consolidation.md](../reviews/2026-12-06-final-pr-consolidation.md) (open PRs). This page is kept as the 2026-11-22 checkpoint.
+
 **Production readiness: NO-GO.** Pure-planner and test-only probes exist. No production-ready installer, file-writing importer or verified NAS recovery.
 
 ## Nonnegotiable owner requirements
