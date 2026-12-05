@@ -36,7 +36,38 @@
 
 ## 3. Fingerprint limitations and ambiguity
 
-The research harness `tools/experiments/fingerprint_research.py` runs in CI (`m31b-fingerprint-research.yml`) with the bundled `fpcalc`, on **synthesised** audio only. It compares fingerprints at the best alignment by bit error rate, where unrelated audio scores about 0.5. The results table is filled in from the CI run in the PR description and below.
+The research harness `tools/experiments/fingerprint_research.py` runs in CI (`m31b-fingerprint-research.yml`, run 47465290921) with Lidarr's bundled **fpcalc 1.5.1**, on **synthesised** audio only. It compares fingerprints at the best alignment by bit error rate, where unrelated audio scores about 0.5.
+
+**Measured similarity** (1 − BER):
+
+| Relationship | First 120 s | Whole file |
+|---|---|---|
+| Same audio: FLAC, MP3 320/128, MP3 V5 | **0.995–1.000** | 0.995–1.000 |
+| Same audio with 2 s of silence prepended (alignment) | 0.979 | 0.979 |
+| Remaster, light / heavy (EQ, limiting, loudness) | **0.972 / 0.926** | 0.972 / 0.926 |
+| Alternate take, same arrangement, new performance | **0.869** | 0.864 |
+| Radio edit (40 s removed at 60–100 s) | 0.773 | 0.744 |
+| Shortened intro (first 20 s removed) | 0.701 | 0.705 |
+| Re-performed "live" (timing, timbre, −3% tempo) | 0.621 | 0.588 |
+| Remix (+6% tempo, extra percussion) | 0.593 | 0.566 |
+| Different song | 0.560 | 0.554 |
+| First 60 s / first 30 s only (truncated file) | 1.000 / 1.000 | 1.000 / 1.000 |
+
+**What this shows** (synthetic; real music still needs sampling):
+- **Codecs don't matter:** MP3 and FLAC of the same master are indistinguishable.
+- **Remasters vs alternate takes don't separate cleanly:** remasters stay high but are not separated from an *alternate take with the same arrangement* by a wide margin (0.926 vs 0.869). **Fingerprints cannot tell a heavy remaster from a near-identical alternate take**, so they can never be the deciding evidence there.
+- **Edits are partly invisible:** an edit whose changes come after the analysed window matches perfectly inside it, and only the whole-file comparison and **length** reveal it. A truncated file matched 1.000 on its first 30 or 60 s. **Reading only the first part proves "same opening", not "same recording".**
+- **Different recordings are clearly lower:** remixes, re-performances and different songs sit near the unrelated level (0.55–0.62).
+
+**Proposed fingerprint rule for M31b-2** (still only evidence, never authority):
+
+| Similarity | Verdict |
+|---|---|
+| **≥ 0.95**, with the same recording ID and agreeing length | **corroborates** |
+| **0.80–0.95** | **uncertain**: the remaster vs alternate-take zone |
+| **< 0.80** for copies sharing one recording ID | **challenges** them, sending the recording to review: a likely mis-link or edit |
+
+Different recording IDs are never merged, whatever the score.
 
 **What the design assumes, until those measurements and real-library samples confirm it:**
 - **Encodes:** FLAC and MP3 copies of one master should match very closely.

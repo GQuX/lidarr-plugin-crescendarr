@@ -55,6 +55,9 @@ internal static class AudioSpecs
     {
         var r = AudioIdentity.Assess(Read(rec: Other), Facts());
         State(r, AudioIdentityState.Contradicts, AudioEvidence.Unverified, "another recording");
+        var sharedPrefix = AudioIdentity.Assess(Read(rec: "00000001-0000-4000-8000-000000000099"), Facts());
+        Expect(sharedPrefix.Reasons.Last().Contains("000000000099", StringComparison.Ordinal) && sharedPrefix.Reasons.Last().Contains(Rec, StringComparison.Ordinal),
+            "full IDs are reported, so IDs sharing a prefix never look identical");
         Expect(r.RequiresReview, "a contradiction requires review");
     }
 

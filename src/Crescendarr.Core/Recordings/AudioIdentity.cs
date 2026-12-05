@@ -145,7 +145,8 @@ public static class AudioIdentity
 
     private static string? Id(string? value) => Guid.TryParse(value?.Trim(), out var g) && g != Guid.Empty ? g.ToString("D") : null;
 
-    private static string Short(string id) => id.Length >= 8 ? id[..8] : id;
+    /// <summary>Full IDs: MusicBrainz IDs can share a prefix, so an abbreviated pair could look identical (seen in CI).</summary>
+    private static string Short(string id) => id;
 
     /// <summary>Formats a duration for reports.</summary>
     public static string Seconds(int ms) => (ms / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + " s";
