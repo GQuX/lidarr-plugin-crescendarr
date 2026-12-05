@@ -219,7 +219,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     CreateNoWindow = true,
-                    WorkingDirectory = _stagingRoot,
+                    // "/" (always local), never the staging folder: .NET starts processes with vfork, and the child's chdir
+                    // runs BEFORE exec while the calling thread is suspended. The genuine D-state experiment showed a chdir
+                    // into a frozen CIFS mount freezing the caller indefinitely. fpcalc gets the absolute input path, so any
+                    // storage stall now happens only inside fpcalc's own process, after exec.
+                    WorkingDirectory = "/",
                 };
                 foreach (var argument in arguments) start.ArgumentList.Add(argument);
                 start.Environment.Clear();
