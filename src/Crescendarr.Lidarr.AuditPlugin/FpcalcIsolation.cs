@@ -282,7 +282,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var fields = text[(close + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (fields.Length < 20 || fields[0].Length != 1 || !"RSDZTtWXxKPI".Contains(fields[0][0], StringComparison.Ordinal))
                 return ProcRead<ProcStat>.Unverifiable("malformed stat (fields)");
-            if (!int.TryParse(fields[17], NumberStyles.None, CultureInfo.InvariantCulture, out var threads) || threads < 1)
+            // num_threads is 0 while an exiting thread group is torn down (seen as Z or X during reaping); otherwise it is >= 1.
+            if (!int.TryParse(fields[17], NumberStyles.None, CultureInfo.InvariantCulture, out var threads) || threads < 0 || (threads == 0 && fields[0][0] is not ('Z' or 'X')))
                 return ProcRead<ProcStat>.Unverifiable("malformed stat (thread count)");
             return long.TryParse(fields[19], NumberStyles.None, CultureInfo.InvariantCulture, out var ticks) && ticks > 0
                 ? ProcRead<ProcStat>.Present(new ProcStat(fields[0][0], ticks, threads))
@@ -407,9 +408,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         /// <summary>
         /// Staging: a manual run holds the slot, no fpcalc exists. Launching: an fpcalc may be created (persisted BEFORE
-        /// creation). Running: fpcalc identified. Unresolved: finalized with everything that may survive.
+        /// creation). Running: fpcalc identified. Unresolved: finalized with everything that may survive. Recovered: the
+        /// process latch was cleared by the attested offline recovery, but retained staging files are still recorded here
+        /// (recovery never discards the only ledger of files whose ownership may be uncertain).
         /// </summary>
-        public static readonly string[] States = { "Staging", "Launching", "Running", "Unresolved" };
+        public static readonly string[] States = { "Staging", "Launching", "Running", "Unresolved", "Recovered" };
         public const int MaxAttempts = 64;
 
         public int Schema { get; set; } = CurrentSchema;
@@ -472,7 +475,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 // killed orphans as zombies indefinitely; they are terminated, not alive.)
                 // ...but ONLY when no other thread remains: a thread-group leader that called pthread_exit shows Z while
                 // the process keeps running (and holding files) in its other threads.
-                _ when stat.Value.State is 'Z' or 'X' && stat.Value.Threads == 1 => (Liveness.Gone, $"{id} has exited (zombie, not yet reaped)"),
+                _ when stat.Value.State is 'Z' or 'X' && stat.Value.Threads <= 1 => (Liveness.Gone, $"{id} has exited (zombie, not yet reaped)"),
                 // Same PID and start time: the same process, whatever its executable path now says (exec, rename, deletion).
                 _ => (Liveness.Alive, $"{id} is still running (state {stat.Value.State})"),
             };
@@ -510,6 +513,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var invalid = Validate(record);
             if (invalid != null) return (Liveness.Unverifiable, "invalid slot record: " + invalid);
             var r = record!;
+            // The process latch was cleared by an attested offline recovery. Its retained staging files are NOT thereby
+            // released: they are deleted only where their ownership can be verified (AudioStager.ReleaseRetained).
+            if (r.State == "Recovered") return (Liveness.Gone, "the process latch was cleared by an attested offline recovery");
             var boot = view.BootId();
             if (boot.Presence != ProcPresence.Present) return (Liveness.Unverifiable, "current boot cannot be identified: " + boot.Why);
             if (!string.Equals(boot.Value, r.BootId, StringComparison.Ordinal)) return (Liveness.Gone, "the host has rebooted since");

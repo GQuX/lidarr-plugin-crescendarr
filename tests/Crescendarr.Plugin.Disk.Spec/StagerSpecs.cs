@@ -22,6 +22,8 @@ internal static class StagerSpecs
         ("M31b-2b.2 cleanup: files held open (this or another process), symlinks and concurrent releases are handled conservatively", Cleanup),
         ("M31b-2b.2 recovery: crashes before/after ownership publication, live or unverifiable owners, reboot, corrupt ledger", Recovery),
         ("M31b-2b.2 unverifiable host: a same-uid process with unreadable descriptors (e.g. systemd's sd-pam) means nothing is deleted", UnverifiableHost),
+        ("M31b-2b.2 offline recovery keeps the staging ledger: the latch clears, files are deleted only where their ownership is verifiable", RecoveryKeepsLedger),
+        ("M31b-2b.2 staging: each opened source handle must match Lidarr's size and time; a read that fails part-way counts in full; cleanup never touches a non-local folder; the quota fails closed", HandleAndAccounting),
     };
 
     private static void Check(bool condition, string message)
@@ -479,7 +481,8 @@ internal static class StagerSpecs
         public HashSet<int> Unreadable { get; } = new();
         public string? Boot { get; set; }
         public ProcRead<string> BootId() => Boot != null ? ProcRead<string>.Present(Boot) : LinuxProcView.Instance.BootId();
-        public ProcRead<string> PidNamespace() => LinuxProcView.Instance.PidNamespace();
+        public string? Ns { get; set; }
+        public ProcRead<string> PidNamespace() => Ns != null ? ProcRead<string>.Present(Ns) : LinuxProcView.Instance.PidNamespace();
         public ProcRead<int> SelfPid() => LinuxProcView.Instance.SelfPid();
         public ProcRead<ProcStat> Stat(int pid) => Gone.Contains(pid) ? ProcRead<ProcStat>.Absent("gone") : Unreadable.Contains(pid) ? ProcRead<ProcStat>.Unverifiable("EACCES") : LinuxProcView.Instance.Stat(pid);
         public ProcRead<string> Exe(int pid) => LinuxProcView.Instance.Exe(pid);
@@ -557,5 +560,144 @@ internal static class StagerSpecs
             Check(new FingerprintSlot(store3, reboot, rec => AudioStager.ReleaseRetained(rec, env.Fingerprint, reboot)).TryBeginRun(Exe).MayLaunch && !File.Exists(staged.StagedPath),
                 "after a verified reboot the retained file is released");
         }
+    }
+
+    private static void RecoveryKeepsLedger()
+    {
+        if (!Verifiable()) return;
+        if (!Linux("recovery keeps the ledger")) return;
+        const string attestation = "old container removed; host ps shows no fpcalc and no old Lidarr";
+
+        // 1. A finalized run recorded in ANOTHER PID namespace of this boot (the container was recreated while its fpcalc
+        //    may linger) with a retained staged file. Offline recovery clears the latch but keeps the ledger.
+        var store = new InMemorySlotStore();
+        using (var env = new Env(store))
+        {
+            var run = env.Run();
+            var staged = env.Stager().Stage(run, env.Candidate("t.wav", Wave(30), 30_000), new StagingBudget(StagingPolicy.DefaultRunReadBudget), 0, PerChunk, Forever);
+            Check(staged.Status == StagingStatus.Staged, "staged: " + staged.Detail);
+            var read = store.Read();
+            var record = FingerprintSlot.Deserialize(read.Text!)!;
+            record.State = "Unresolved";
+            record.Fpcalc = new ProcessId { Pid = 999_999, StartTicks = 1 };
+            record.PidNamespace = "pid:[1]";
+            Check(store.TryReplace(read.Version!, FingerprintSlot.Serialize(record)).Outcome == StoreOutcome.Ok, "record moved to another namespace");
+
+            var view = new OwnerView();
+            var inspection = SlotRecovery.Inspect(store, view);
+            Check(inspection.Assessment == Liveness.Unverifiable && inspection.RequiresHostAttestation, "another namespace: unverifiable, attestation required");
+            var (cleared, why) = SlotRecovery.RecoverOffline(store, view, record.Reservation, inspection.Version!, inspection.ConfirmationPhrase!, attestation, true);
+            Check(cleared && why.Contains("stay recorded", StringComparison.Ordinal), "recovery clears the latch: " + why);
+            var after = FingerprintSlot.Deserialize(store.Read().Text!)!;
+            Check(after.State == "Recovered" && after.Attempts.Count == 1 && after.Attempts[0].Id == staged.AttemptId && after.Reason!.Contains("attestation", StringComparison.Ordinal),
+                "the record survives as Recovered with every staging attempt and the attestation");
+            Check(File.Exists(staged.StagedPath), "recovery deletes no staged file");
+
+            FingerprintSlot NewInstance(IProcView v) => new(store, v, rec => AudioStager.ReleaseRetained(rec, env.Fingerprint, v));
+            var blocked = NewInstance(view).TryBeginRun(Exe);
+            Check(!blocked.MayLaunch && blocked.Reason.Contains("retained staging", StringComparison.Ordinal) && File.Exists(staged.StagedPath),
+                "the cleared latch does NOT authorize deleting a file whose holders cannot be seen from here: kept, and the slot stays taken: " + blocked.Reason);
+            Check(FingerprintSlot.Deserialize(store.Read().Text!)!.Attempts.Count == 1, "and it stays in the ledger (never forgotten)");
+
+            var reboot = new OwnerView { Boot = "00000000-0000-4000-8000-000000000000" };
+            var next = NewInstance(reboot).TryBeginRun(Exe);
+            Check(next.MayLaunch && !File.Exists(staged.StagedPath), "after a verified reboot the retained file is released and a new run starts: " + next.Reason);
+        }
+
+        // 2. An interrupted run in THIS namespace, recovered with an attestation: the file is still deleted only when the
+        //    open-file scan shows nobody holds it.
+        var store2 = new InMemorySlotStore();
+        using (var env = new Env(store2))
+        {
+            var run = env.Run();
+            var staged = env.Stager().Stage(run, env.Candidate("t.wav", Wave(30), 30_000), new StagingBudget(StagingPolicy.DefaultRunReadBudget), 0, PerChunk, Forever);
+            using (var old = OldOwner(store2))
+            {
+                var read = store2.Read();
+                var record = FingerprintSlot.Deserialize(read.Text!)!;
+                record.State = "Running";
+                record.Fpcalc = new ProcessId { Pid = 999_999, StartTicks = 1 };
+                store2.TryReplace(read.Version!, FingerprintSlot.Serialize(record));
+                old.Kill();
+                old.WaitForExit();
+            }
+
+            var view = new OwnerView();
+            var inspection = SlotRecovery.Inspect(store2, view);
+            Check(inspection.RequiresHostAttestation, "an interrupted run needs an attestation");
+            Check(SlotRecovery.RecoverOffline(store2, view, inspection.Token!, inspection.Version!, inspection.ConfirmationPhrase!, attestation, true).Cleared, "recovered");
+            FingerprintSlot NewInstance() => new(store2, view, rec => AudioStager.ReleaseRetained(rec, env.Fingerprint, view));
+            using (var holder = File.OpenRead(staged.StagedPath!))
+            {
+                Check(!NewInstance().TryBeginRun(Exe).MayLaunch && File.Exists(staged.StagedPath), "a staged file still held open is kept even after recovery");
+            }
+
+            var next = NewInstance().TryBeginRun(Exe);
+            Check(next.MayLaunch && !File.Exists(staged.StagedPath), "once nobody holds it, it is released by its recorded name: " + next.Reason);
+        }
+
+        // 3. An invalid record that lists staging files is never cleared (that would lose their only ledger).
+        var store3 = new InMemorySlotStore();
+        using (var env = new Env(store3))
+        {
+            var run = env.Run();
+            Check(env.Slot.AddAttempt(run, new StagingAttempt { Id = new string('b', 32), FileName = new string('b', 32) + ".flac" }), "ledger entry");
+            var read = store3.Read();
+            var record = FingerprintSlot.Deserialize(read.Text!)!;
+            record.ExecutableSha256 = "not-a-hash";
+            store3.TryReplace(read.Version!, FingerprintSlot.Serialize(record));
+            var view = new OwnerView();
+            var inspection = SlotRecovery.Inspect(store3, view);
+            var (cleared, why) = SlotRecovery.RecoverOffline(store3, view, inspection.Token!, inspection.Version!, inspection.ConfirmationPhrase!, attestation, true);
+            Check(!cleared && why.Contains("only ledger", StringComparison.Ordinal) && store3.Read().Version == inspection.Version, "an invalid record listing staging files is kept: " + why);
+        }
+    }
+
+    private static void HandleAndAccounting()
+    {
+        if (!Verifiable()) return;
+        if (!Linux("handle checks and accounting")) return;
+        using var env = new Env();
+        var run = env.Run();
+
+        // The PATH looks unchanged (the stat seam reports Lidarr's values) but the opened file's own time differs.
+        var candidate = env.Candidate("h.wav", Wave(30), 30_000);
+        File.SetLastWriteTimeUtc(candidate.LibraryPath, new DateTime(candidate.ExpectedModifiedTicks, DateTimeKind.Utc).AddMinutes(-5));
+        var lying = new LibraryStat(candidate.ExpectedSize, candidate.ExpectedModifiedTicks);
+        var budget = new StagingBudget(StagingPolicy.DefaultRunReadBudget);
+        var changed = env.Stager(stat: _ => lying).Stage(run, candidate, budget, 0, PerChunk, Forever);
+        Check(changed.Status == StagingStatus.Changed && changed.Detail.Contains("opened library file", StringComparison.Ordinal), $"a handle whose time differs is refused ({changed.Status}: {changed.Detail})");
+        Check(budget.Abandoned > 0 && (!Directory.Exists(env.Staging) || !Directory.EnumerateFiles(env.Staging).Any()), "its request is counted and nothing is staged");
+        File.WriteAllBytes(candidate.LibraryPath, File.ReadAllBytes(candidate.LibraryPath).Append((byte)0).ToArray());
+        File.SetLastWriteTimeUtc(candidate.LibraryPath, new DateTime(candidate.ExpectedModifiedTicks, DateTimeKind.Utc));
+        var grown = env.Stager(stat: _ => lying).Stage(run, candidate, new StagingBudget(StagingPolicy.DefaultRunReadBudget), 0, PerChunk, Forever);
+        Check(grown.Status == StagingStatus.Changed, $"a handle whose size differs is refused ({grown.Status}: {grown.Detail})");
+
+        // A read that returns some bytes and then throws: its whole request counts (bytes may have been transferred).
+        var source = env.Candidate("p.wav", Wave(60), 60_000);
+        var calls = 0;
+        var partial = new StagingBudget(StagingPolicy.DefaultRunReadBudget);
+        var failed = env.Stager((p, o, l) =>
+        {
+            if (Interlocked.Increment(ref calls) > 1) throw new IOException("connection reset after a partial read");
+            return File.ReadAllBytes(p).Skip((int)o).Take(l).ToArray();
+        }).Stage(run, source, partial, 0, PerChunk, Forever);
+        Check(failed.Status == StagingStatus.StorageUnavailable, $"the failing read ends staging ({failed.Status}: {failed.Detail})");
+        Check(partial.Read == StagingPolicy.ChunkBytes && partial.Abandoned == StagingPolicy.ChunkBytes && partial.Remaining == partial.Limit - 2 * StagingPolicy.ChunkBytes,
+            $"the completed chunk is read, the failed one counted in full (read {partial.Read}, abandoned {partial.Abandoned})");
+
+        // Release of our own attempt never touches a staging folder that is now on another mount.
+        var good = env.Stager().Stage(run, env.Candidate("r.wav", Wave(30), 30_000), new StagingBudget(StagingPolicy.DefaultRunReadBudget), 0, PerChunk, Forever);
+        Check(good.Status == StagingStatus.Staged, "staged: " + good.Detail);
+        var cifs = env.Stager(mount: p => "cifs|//nas/x|" + p);
+        Check(!cifs.Release(run, good.AttemptId!, env.View) && File.Exists(good.StagedPath) && run.Record.Attempts.Any(a => a.Id == good.AttemptId),
+            "a release on a non-local mount deletes nothing and keeps the attempt recorded");
+        Check(env.Stager().Release(run, good.AttemptId!, env.View) && !File.Exists(good.StagedPath), "on the local mount it is released");
+
+        // The quota fails closed when the folder holds anything it cannot measure (a subfolder could hide bytes).
+        Directory.CreateDirectory(Path.Combine(env.Staging, "hidden"));
+        var hidden = env.Stager().Stage(run, env.Candidate("q.wav", Wave(30), 30_000), new StagingBudget(StagingPolicy.DefaultRunReadBudget), 0, PerChunk, Forever);
+        Check(hidden.Status == StagingStatus.Refused && hidden.Detail.Contains("cannot be measured", StringComparison.Ordinal), $"a subfolder in staging stops staging ({hidden.Status}: {hidden.Detail})");
+        Directory.Delete(Path.Combine(env.Staging, "hidden"));
     }
 }

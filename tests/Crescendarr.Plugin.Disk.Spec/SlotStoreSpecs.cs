@@ -9,7 +9,11 @@ internal static class SlotStoreSpecs
 {
     public static (string Name, Action Test)[] All => new (string, Action)[]
     {
-        ("M31b-2b.1 store: refuses symlinked paths, non-local or unknown filesystems, and disabled .NET file locking", Refusals),
+        ("M31b-2b.1 store: refuses symlinked paths, non-persistent, non-local or unknown filesystems, separate mounts and disabled .NET file locking", Refusals),
+        ("M31b-2b.1 store: first-time initialization and reopening are distinct; a lost or substituted store is never re-initialized by a new instance", Lifecycle),
+        ("M31b-2b.1 store: a mount replaced or a marker changed under an open instance stops every operation", StorageReplaced),
+        ("M31b-2b.1 store: read-only inspection never creates, locks or changes anything", ReadOnly),
+        ("M31b-2b.1 recovery: identities are probed only in their own boot, PID namespace and visibility context; unverifiable ownership needs an attestation", RecoveryContexts),
         ("M31b-2b.1 store: create-if-absent, compare-and-swap, stale versions and ABA, distinct absent/present/unreadable", Semantics),
         ("M31b-2b.1 store: corrupt, truncated, oversized, checksum-mismatched and symlinked records are unreadable, never absent", BadRecords),
         ("M31b-2b.1 store: permission failures and a vanished store are failures, never 'no reservation'", Unavailability),
@@ -47,10 +51,15 @@ internal static class SlotStoreSpecs
         public string Path_ { get; }
         public string Record => Path.Combine(Path_, FileSlotStore.RecordName);
 
+        /// <summary>The store id recorded at initialization (what the plugin keeps in its own configuration).</summary>
+        public string? Id { get; private set; }
+
+        /// <summary>First call initializes; later calls reopen the established store by its recorded id.</summary>
         public FileSlotStore Open()
         {
-            var (store, refusal) = FileSlotStore.Open(Path_);
+            var (store, refusal) = Id == null ? FileSlotStore.Initialize(Path_) : FileSlotStore.Open(Path_, Id);
             Check(store != null, "the store should open here: " + refusal);
+            Id ??= store!.StoreId;
             return store!;
         }
 
@@ -74,7 +83,8 @@ internal static class SlotStoreSpecs
     {
         var op = args[1];
         var folder = args[2];
-        var (store, refusal) = FileSlotStore.Open(folder);
+        // An independent process REOPENS the established store (as a restarted Lidarr would); it never initializes one.
+        var (store, refusal) = FileSlotStore.Open(folder, expectedStoreId: null);
         if (store == null)
         {
             Console.WriteLine("REFUSED " + refusal);
@@ -181,17 +191,31 @@ internal static class SlotStoreSpecs
     {
         if (!Linux("store refusals")) return;
         using var folder = new Folder();
-        foreach (var identity in new[] { "cifs|//nas/music|/mnt/nas", "smb3|//nas/x|/mnt", "nfs4|nas:/x|/mnt", "fuse.sshfs|host:|/mnt", "9p|x|/mnt", null })
+        foreach (var identity in new[]
+                 {
+                     "cifs|//nas/music|/mnt/nas|40|0:50", "smb3|//nas/x|/mnt|40|0:50", "nfs4|nas:/x|/mnt|40|0:50", "fuse.sshfs|host:|/mnt|40|0:50", "9p|x|/mnt|40|0:50",
+                     "tmpfs|tmpfs|/config|40|0:50", "overlay|overlay|/|40|0:50", null,
+                 })
         {
-            var (store, refusal) = FileSlotStore.Open(folder.Path_, _ => identity);
-            Check(store == null && refusal!.Contains("trusted local filesystem", StringComparison.Ordinal), $"{identity ?? "unknown mount"}: refused ({refusal})");
+            var (store, refusal) = FileSlotStore.Initialize(folder.Path_, _ => identity);
+            Check(store == null && refusal!.Contains("trusted persistent local filesystem", StringComparison.Ordinal), $"{identity ?? "unknown mount"}: refused ({refusal})");
+            Check(!Directory.Exists(folder.Path_), $"{identity ?? "unknown mount"}: and nothing was created");
         }
 
-        Check(FileSlotStore.Open(folder.Path_, _ => "ext4|/dev/sda1|/").Store != null, "ext4 is accepted");
+        // A separate mount AT the store folder (it could vanish on its own and leave an empty directory behind).
+        Directory.CreateDirectory(folder.Path_);   // the mountpoint directory
+        var (separate, apart) = FileSlotStore.Initialize(folder.Path_, p => p.EndsWith("/fingerprint", StringComparison.Ordinal) ? "ext4|/dev/sdb1|" + p + "|41|8:17" : "ext4|/dev/sda1|/|40|8:1");
+        Check(separate == null && apart!.Contains("separate mount", StringComparison.Ordinal), "a separate mount at the store folder is refused: " + apart);
+        Check(!Directory.EnumerateFileSystemEntries(folder.Path_).Any(), "and nothing was created in it");
+        Directory.Delete(folder.Path_);
+
+        Check(FileSlotStore.Initialize(folder.Path_, _ => "ext4|/dev/sda1|/|40|8:1").Store != null, "ext4 is accepted");
         var linked = Path.Combine(folder.Root, "linked");
         Directory.CreateSymbolicLink(linked, folder.Root);
-        var (viaLink, why) = FileSlotStore.Open(Path.Combine(linked, "fingerprint"));
+        var (viaLink, why) = FileSlotStore.Open(Path.Combine(linked, "fingerprint"), null);
         Check(viaLink == null && why!.Contains("symbolic link", StringComparison.Ordinal), "a path through a symlink is refused: " + why);
+        var (initLink, whyInit) = FileSlotStore.Initialize(Path.Combine(linked, "other"));
+        Check(initLink == null && whyInit!.Contains("symbolic link", StringComparison.Ordinal), "initialization through a symlink is refused: " + whyInit);
 
         var disabled = StartHelper(new Dictionary<string, string> { ["DOTNET_SYSTEM_IO_DISABLEFILELOCKING"] = "1" }, "create", folder.Path_, "/nonexistent-go", "x");
         var said = Finish(disabled);
@@ -421,18 +445,219 @@ internal static class SlotStoreSpecs
             "an operation whose locked inode is no longer the lock path aborts without writing");
     }
 
+    private static string[] Listing(string folder) =>
+        Directory.EnumerateFileSystemEntries(folder).Select(p => $"{Path.GetFileName(p)}:{File.GetLastWriteTimeUtc(p).Ticks}:{(File.Exists(p) ? new FileInfo(p).Length : -1)}").OrderBy(s => s, StringComparer.Ordinal).ToArray();
+
+    private static void Lifecycle()
+    {
+        if (!Linux("store lifecycle")) return;
+        using var folder = new Folder();
+
+        // Reopening something that was never initialized creates nothing (a new Lidarr instance on an empty AppData).
+        var (none, noneWhy) = FileSlotStore.Open(folder.Path_, null);
+        Check(none == null && noneWhy!.Contains("no established slot store", StringComparison.Ordinal) && !Directory.Exists(folder.Path_),
+            "reopening a missing store is refused and creates nothing: " + noneWhy);
+        var missingParent = Path.Combine(folder.Root, "appdata-gone", "fingerprint");
+        var (orphan, orphanWhy) = FileSlotStore.Initialize(missingParent);
+        Check(orphan == null && orphanWhy!.Contains("parent folder does not exist", StringComparison.Ordinal) && !Directory.Exists(Path.GetDirectoryName(missingParent)),
+            "initialization never recreates a missing AppData chain: " + orphanWhy);
+
+        var store = folder.Open();
+        var id = folder.Id!;
+        Check(id.Length == 32 && File.Exists(Path.Combine(folder.Path_, FileSlotStore.MarkerName)), "initialization writes a marker with a fresh store id");
+        var (again, againWhy) = FileSlotStore.Initialize(folder.Path_);
+        Check(again == null && againWhy!.Contains("already initialized", StringComparison.Ordinal), "an established store is never re-initialized: " + againWhy);
+        var v = store.TryCreate("reserved");
+        Check(FileSlotStore.Open(folder.Path_, id).Store!.Read().Version == v.Version, "a new instance with the recorded id sees the reservation");
+        var (wrong, wrongWhy) = FileSlotStore.Open(folder.Path_, new string('0', 32));
+        Check(wrong == null && wrongWhy!.Contains("different slot store", StringComparison.Ordinal), "a different expected id is refused: " + wrongWhy);
+
+        // The storage is lost between instances: the AppData mount vanishes and leaves an empty directory (or nothing).
+        Directory.Delete(folder.Path_, recursive: true);
+        Directory.CreateDirectory(folder.Path_);
+        var (empty, emptyWhy) = FileSlotStore.Open(folder.Path_, id);
+        Check(empty == null && emptyWhy!.Contains("no lock file", StringComparison.Ordinal) && !Directory.EnumerateFileSystemEntries(folder.Path_).Any(),
+            "a new instance on an empty replacement folder refuses and creates nothing: " + emptyWhy);
+        Directory.Delete(folder.Path_);
+        var helper = StartHelper("create", folder.Path_, "/nonexistent-go", "x");
+        var said = Finish(helper);
+        Check(said.StartsWith("REFUSED", StringComparison.Ordinal) && !Directory.Exists(folder.Path_),
+            "an independent new process (a restarted Lidarr) refuses a vanished store and does not recreate it: " + said);
+
+        // Someone (or a bug) initializes a fresh store in its place: the recorded id no longer matches, so the lost
+        // reservation is never silently replaced by an empty store.
+        var (substitute, _) = FileSlotStore.Initialize(folder.Path_);
+        Check(substitute != null && substitute.StoreId != id, "a substitute store gets a different id");
+        var (bound, boundWhy) = FileSlotStore.Open(folder.Path_, id);
+        Check(bound == null && boundWhy!.Contains("lost or replaced", StringComparison.Ordinal), "the instance bound to the lost store refuses the substitute: " + boundWhy);
+
+        // An initialization that died after creating the lock but before the marker can be completed; anything else cannot.
+        using var other = new Folder();
+        Directory.CreateDirectory(other.Path_);
+        File.WriteAllText(Path.Combine(other.Path_, FileSlotStore.LockName), "");
+        Check(FileSlotStore.Open(other.Path_, null).Store == null, "a folder without a marker is not an established store");
+        Check(FileSlotStore.Initialize(other.Path_).Store != null, "an unfinished initialization (lock only) can be completed");
+        using var stray = new Folder();
+        Directory.CreateDirectory(stray.Path_);
+        File.WriteAllText(Path.Combine(stray.Path_, FileSlotStore.RecordName), "{}");
+        var (strayStore, strayWhy) = FileSlotStore.Initialize(stray.Path_);
+        Check(strayStore == null && strayWhy!.Contains("something other than an unfinished initialization", StringComparison.Ordinal),
+            "a folder holding a record but no marker is never initialized over: " + strayWhy);
+    }
+
+    private static void StorageReplaced()
+    {
+        if (!Linux("storage replaced")) return;
+        using var folder = new Folder();
+        var mountId = "40";
+        string? Mount(string _) => $"ext4|/dev/sda1|/|{mountId}|8:1";
+        var (store, why) = FileSlotStore.Initialize(folder.Path_, Mount);
+        Check(store != null, "initializes: " + why);
+        var v = store!.TryCreate("reserved");
+        Check(v.Outcome == StoreOutcome.Ok, "writes while the mount is the one opened");
+
+        mountId = "77";   // unmounted and mounted again at the same place, same source
+        Check(store.Read().Status == StoreReadStatus.Unreadable, "a replaced mount (new mount ID) is unreadable, never 'no reservation'");
+        Check(store.TryReplace(v.Version!, "x").Outcome == StoreOutcome.Failed && store.TryDelete(v.Version!) == StoreOutcome.Failed, "and nothing is written to it");
+        mountId = "40";
+        Check(store.Read().Version == v.Version, "the original mount answers again");
+
+        // The marker changes under the open instance (the folder's contents were swapped for another store's).
+        var marker = Path.Combine(folder.Path_, FileSlotStore.MarkerName);
+        var original = File.ReadAllText(marker);
+        File.WriteAllText(marker, original.Replace(store.StoreId, new string('1', 32), StringComparison.Ordinal));
+        Check(store.Read().Status == StoreReadStatus.Unreadable && store.TryDelete(v.Version!) == StoreOutcome.Failed, "a changed marker stops every operation");
+        File.WriteAllText(marker, original);
+        Check(store.TryDelete(v.Version!) == StoreOutcome.Ok, "and the restored marker is accepted again");
+    }
+
+    private static void ReadOnly()
+    {
+        if (!Linux("read-only inspection")) return;
+        using var folder = new Folder();
+        var (missing, missingWhy) = FileSlotStore.OpenReadOnly(folder.Path_);
+        Check(missing == null && !Directory.Exists(folder.Path_), "inspecting a missing store refuses and creates nothing: " + missingWhy);
+        Directory.CreateDirectory(folder.Path_);
+        Check(FileSlotStore.OpenReadOnly(folder.Path_).Store == null && !Directory.EnumerateFileSystemEntries(folder.Path_).Any(),
+            "inspecting an empty folder creates no lock file or marker");
+        Directory.Delete(folder.Path_);
+
+        var store = folder.Open();
+        var v = store.TryCreate("reserved");
+        File.WriteAllText(Path.Combine(folder.Path_, FileSlotStore.RecordName + ".partial-" + new string('a', 32)), "abandoned");
+        var before = Listing(folder.Path_);
+
+        // Another process holds the lock: read-only inspection must neither wait for it nor take it.
+        var ready = Path.Combine(folder.Root, "locked");
+        var holder = StartHelper("hold", folder.Path_, ready);
+        var clock = Stopwatch.StartNew();
+        while (!File.Exists(ready) && clock.Elapsed < TimeSpan.FromSeconds(20)) Thread.Sleep(10);
+        Check(File.Exists(ready), "the helper holds the lock");
+        var (reader, readerWhy) = FileSlotStore.OpenReadOnly(folder.Path_);
+        Check(reader != null && reader.IsReadOnly && reader.StoreId == folder.Id, "an established store opens read-only: " + readerWhy);
+        clock.Restart();
+        var read = reader!.Read();
+        Check(read.Status == StoreReadStatus.Present && read.Version == v.Version && clock.Elapsed < TimeSpan.FromSeconds(1), "it reads the record without the lock");
+        var inspection = SlotRecovery.Inspect(reader, new FixedView());
+        Check(inspection.Status == StoreReadStatus.Present, "recovery inspection works on the read-only store");
+        Check(reader.TryCreate("x").Outcome == StoreOutcome.Failed && reader.TryReplace(v.Version!, "x").Outcome == StoreOutcome.Failed && reader.TryDelete(v.Version!) == StoreOutcome.Failed,
+            "every mutation through it fails");
+        holder.Kill();
+        holder.WaitForExit();
+        Check(Listing(folder.Path_).SequenceEqual(before), "nothing in the store folder changed (not even the abandoned temp file was removed)");
+    }
+
+    private static void RecoveryContexts()
+    {
+        if (!Linux("recovery contexts")) return;
+        using var folder = new Folder();
+        var store = folder.Open();
+        const string attestation = "host checked with ps on the host: no fpcalc, old Lidarr container removed";
+
+        // Another PID namespace: the recorded PIDs are NOT probed (PID 20 here is an unrelated live process).
+        var view = new FixedView { Ns = "pid:[4026532999]" };
+        view.Alive[20] = 200;
+        view.Alive[10] = 100;
+        var finalized = store.TryCreate(FingerprintSlot.Serialize(Rec("Unresolved")));
+        var foreign = SlotRecovery.Inspect(store, view);
+        Check(foreign.Assessment == Liveness.Unverifiable && foreign.RequiresHostAttestation, "a finalized record from another namespace is unverifiable and needs an attestation");
+        Check(foreign.Identities.All(i => i.Liveness == Liveness.Unverifiable && i.Why.Contains("not probed", StringComparison.Ordinal)),
+            "no identity is probed across namespaces: " + string.Join(" | ", foreign.Identities.Select(i => i.Why)));
+        view.Alive.Clear();   // even if nothing with those PIDs is visible here
+        foreign = SlotRecovery.Inspect(store, view);
+        Check(foreign.Identities.All(i => i.Liveness == Liveness.Unverifiable), "absence in this namespace proves nothing about another one");
+        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Unresolved", finalized.Version!, foreign.ConfirmationPhrase!, null, true).Cleared,
+            "nothing visibly alive is NOT enough: a finalized but unverifiable reservation is kept without an attestation");
+        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Unresolved", finalized.Version!, foreign.ConfirmationPhrase!, "too short", true).Cleared, "a token attestation is refused");
+        Check(SlotRecovery.RecoverOffline(store, view, "tok-Unresolved", finalized.Version!, foreign.ConfirmationPhrase!, attestation, true).Cleared,
+            "with the phrase and a written attestation it clears");
+
+        // Restricted procfs (hidepid): an absence cannot be trusted.
+        view = new FixedView { Restricted = true };
+        finalized = store.TryCreate(FingerprintSlot.Serialize(Rec("Unresolved")));
+        var hidden = SlotRecovery.Inspect(store, view);
+        Check(hidden.Assessment == Liveness.Unverifiable && hidden.RequiresHostAttestation && hidden.Identities.All(i => i.Liveness == Liveness.Unverifiable),
+            "under hidepid absent identities are unverifiable and need an attestation");
+        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Unresolved", finalized.Version!, hidden.ConfirmationPhrase!, null, true).Cleared, "and are kept without one");
+        view.Alive[20] = 200;
+        hidden = SlotRecovery.Inspect(store, view);
+        Check(hidden.Identities.Single(i => i.Role == "fpcalc").Liveness == Liveness.Alive, "a visible live process is still reported alive under hidepid");
+        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Unresolved", finalized.Version!, hidden.ConfirmationPhrase!, attestation, true).Cleared,
+            "and no attestation overrides a live recorded process");
+        Check(SlotRecovery.RecoverOffline(store, new FixedView { Restricted = true }, "tok-Unresolved", finalized.Version!, SlotRecovery.Inspect(store, new FixedView { Restricted = true }).ConfirmationPhrase!, attestation, true).Cleared,
+            "once it is gone, the attested recovery clears it");
+
+        // An active owner: the run may still be in progress, whatever is attested.
+        view = new FixedView();
+        view.Alive[10] = 100;
+        var running = store.TryCreate(FingerprintSlot.Serialize(Rec("Running")));
+        var active = SlotRecovery.Inspect(store, view);
+        Check(active.Assessment == Liveness.Alive, "an active owner makes the reservation alive");
+        var kept = SlotRecovery.RecoverOffline(store, view, "tok-Running", running.Version!, active.ConfirmationPhrase!, attestation, true);
+        Check(!kept.Cleared && kept.Why.Contains("still running", StringComparison.Ordinal), "an active owner is never cleared: " + kept.Why);
+
+        // A PID reused by another process (different start time) is gone, not alive.
+        view.Alive[10] = 999;
+        var reused = SlotRecovery.Inspect(store, view);
+        Check(reused.Identities.Single(i => i.Role == "owner").Liveness == Liveness.Gone, "a reused owner PID is reported gone");
+
+        // A stale confirmation: the phrase from before the reservation changed (same token) is refused.
+        var stalePhrase = reused.ConfirmationPhrase!;
+        var newer = store.TryReplace(running.Version!, FingerprintSlot.Serialize(Rec("Running")));
+        var stale = SlotRecovery.RecoverOffline(store, view, "tok-Running", newer.Version!, stalePhrase, attestation, true);
+        Check(!stale.Cleared && stale.Why.Contains("confirmation phrase", StringComparison.Ordinal) && store.Read().Version == newer.Version,
+            "a phrase inspected against an older version cannot clear the newer one: " + stale.Why);
+
+        // A different boot: every recorded process is proven gone without probing a PID; no attestation is needed.
+        view = new FixedView { Boot = "0a0b0c0d-1111-4222-8333-444455556666" };
+        view.Alive[10] = 100;
+        view.Alive[20] = 200;
+        var rebooted = SlotRecovery.Inspect(store, view);
+        Check(rebooted.Assessment == Liveness.Gone && !rebooted.RequiresHostAttestation && rebooted.Identities.All(i => i.Liveness == Liveness.Gone),
+            "after a reboot the identities are gone (their PIDs are not probed in the new boot)");
+        Check(SlotRecovery.RecoverOffline(store, view, "tok-Running", newer.Version!, rebooted.ConfirmationPhrase!, null, true).Cleared, "and recovery needs no attestation");
+
+        // An unknown boot or namespace (unreadable /proc) is unverifiable.
+        var unknown = store.TryCreate(FingerprintSlot.Serialize(Rec("Unresolved")));
+        var blind = SlotRecovery.Inspect(store, new FixedView { Boot = "" });
+        Check(blind.Assessment == Liveness.Unverifiable && blind.RequiresHostAttestation && blind.Identities.All(i => i.Liveness == Liveness.Unverifiable),
+            "an unknown current boot makes every identity unverifiable");
+        Check(store.Read().Version == unknown.Version, "and inspection changed nothing");
+    }
+
     private sealed class FixedView : IProcView
     {
         public string Boot { get; set; } = "6f1b2c3d-1111-4222-8333-444455556666";
         public string Ns { get; set; } = "pid:[4026531836]";
+        public bool Restricted { get; set; }
         public Dictionary<int, long> Alive { get; } = new();
-        public ProcRead<string> BootId() => ProcRead<string>.Present(Boot);
+        public ProcRead<string> BootId() => Boot.Length > 0 ? ProcRead<string>.Present(Boot) : ProcRead<string>.Unverifiable("boot id unreadable");
         public ProcRead<string> PidNamespace() => ProcRead<string>.Present(Ns);
         public ProcRead<int> SelfPid() => ProcRead<int>.Present(1);
         public ProcRead<ProcStat> Stat(int pid) => Alive.TryGetValue(pid, out var t) ? ProcRead<ProcStat>.Present(new ProcStat('S', t)) : ProcRead<ProcStat>.Absent("gone");
         public ProcRead<string> Exe(int pid) => ProcRead<string>.Unverifiable("n/a");
         public ProcRead<IReadOnlyList<int>> Children(int pid) => ProcRead<IReadOnlyList<int>>.Present(Array.Empty<int>());
-        public ProcRead<ProcVisibility> Visibility() => ProcRead<ProcVisibility>.Present(new ProcVisibility(false, 1000, "rw"));
+        public ProcRead<ProcVisibility> Visibility() => ProcRead<ProcVisibility>.Present(new ProcVisibility(Restricted, 1000, Restricted ? "rw,hidepid=invisible" : "rw"));
     }
 
     private static SlotRecord Rec(string state, bool withFpcalc = true) => new()
@@ -454,44 +679,46 @@ internal static class SlotStoreSpecs
         // Interrupted lifecycle (Running, owner gone): needs exact binding, the phrase and host evidence.
         var created = store.TryCreate(FingerprintSlot.Serialize(Rec("Running")));
         var inspection = SlotRecovery.Inspect(store, view);
-        Check(inspection.Status == StoreReadStatus.Present && inspection.Version == created.Version && inspection.Token == "tok-Running" && inspection.RequiresHostEvidence,
+        Check(inspection.Status == StoreReadStatus.Present && inspection.Version == created.Version && inspection.Token == "tok-Running" && inspection.RequiresHostAttestation,
             "inspection reports the exact token, version and that host evidence is needed");
         Check(inspection.Identities.Select(i => i.Role).SequenceEqual(new[] { "owner", "fpcalc" }), "inspection lists every recorded identity");
         Check(store.Read().Version == created.Version, "inspection is read-only");
         var phrase = inspection.ConfirmationPhrase!;
         var evidence = "host rebooted at 03:12 and ps shows no fpcalc or old Lidarr";
-        Check(!SlotRecovery.RecoverOffline(store, view, "tok-other", created.Version!, phrase, evidence).Cleared, "a wrong token is refused");
-        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Running", new string('0', 32), phrase, evidence).Cleared, "a wrong version is refused");
-        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Running", created.Version!, phrase + "x", evidence).Cleared, "a wrong confirmation phrase is refused");
-        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Running", created.Version!, phrase, null).Cleared, "no host evidence for an interrupted lifecycle: refused");
+        Check(!SlotRecovery.RecoverOffline(store, view, "tok-other", created.Version!, phrase, evidence, true).Cleared, "a wrong token is refused");
+        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Running", new string('0', 32), phrase, evidence, true).Cleared, "a wrong version is refused");
+        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Running", created.Version!, phrase + "x", evidence, true).Cleared, "a wrong confirmation phrase is refused");
+        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Running", created.Version!, phrase, null, true).Cleared, "no host evidence for an interrupted lifecycle: refused");
         view.Alive[20] = 200;
-        var alive = SlotRecovery.RecoverOffline(store, view, "tok-Running", created.Version!, phrase, evidence);
+        var alive = SlotRecovery.RecoverOffline(store, view, "tok-Running", created.Version!, phrase, evidence, true);
         Check(!alive.Cleared && alive.Why.Contains("still running", StringComparison.Ordinal), "a recorded process still alive: refused");
         view.Alive.Clear();
 
         // A stale confirmation must never clear a newer reservation.
         var newer = store.TryReplace(created.Version!, FingerprintSlot.Serialize(Rec("Running")));
-        var stale = SlotRecovery.RecoverOffline(store, view, "tok-Running", created.Version!, phrase, evidence);
+        var stale = SlotRecovery.RecoverOffline(store, view, "tok-Running", created.Version!, phrase, evidence, true);
         Check(!stale.Cleared && stale.Why.Contains("stale confirmation", StringComparison.Ordinal) && store.Read().Version == newer.Version, "a stale confirmation leaves the newer reservation intact");
 
         var fresh = SlotRecovery.Inspect(store, view);
-        var done = SlotRecovery.RecoverOffline(store, view, fresh.Token!, fresh.Version!, fresh.ConfirmationPhrase!, evidence);
+        var done = SlotRecovery.RecoverOffline(store, view, fresh.Token!, fresh.Version!, fresh.ConfirmationPhrase!, evidence, true);
         Check(done.Cleared && store.Read().Status == StoreReadStatus.Empty, "the exact token, version, phrase and evidence clear it");
         Check(File.Exists(staging) && File.ReadAllText(staging) == "retained staging file", "recovery never touches staging files");
 
         // A finalized lifecycle whose processes are confirmed gone clears without operator evidence (still version-bound).
         var finalized = store.TryCreate(FingerprintSlot.Serialize(Rec("Unresolved")));
         var gone = SlotRecovery.Inspect(store, view);
-        Check(gone.Assessment == Liveness.Gone && !gone.RequiresHostEvidence, "a finalized, confirmed-gone record needs no host evidence");
-        Check(SlotRecovery.RecoverOffline(store, view, "tok-Unresolved", finalized.Version!, "", null).Cleared, "and recovers when bound to its token and version");
+        Check(gone.Assessment == Liveness.Gone && !gone.RequiresHostAttestation, "a finalized, confirmed-gone record needs no host evidence");
+        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Unresolved", finalized.Version!, "", null, true).Cleared, "but even then the exact confirmation phrase is required");
+        Check(!SlotRecovery.RecoverOffline(store, view, "tok-Unresolved", finalized.Version!, gone.ConfirmationPhrase!, null, false).Cleared, "and the operator must attest that Lidarr is stopped");
+        Check(SlotRecovery.RecoverOffline(store, view, "tok-Unresolved", finalized.Version!, gone.ConfirmationPhrase!, null, true).Cleared, "then it recovers, bound to its token and version");
 
         // An unpublished launch, a corrupt record, and an unreadable store.
         var launching = store.TryCreate(FingerprintSlot.Serialize(Rec("Launching", withFpcalc: false)));
         var unpublished = SlotRecovery.Inspect(store, view);
-        Check(unpublished.RequiresHostEvidence, "an unpublished launch requires host evidence");
-        Check(SlotRecovery.RecoverOffline(store, view, "tok-Launching", launching.Version!, unpublished.ConfirmationPhrase!, evidence).Cleared, "and is recovered only with it");
+        Check(unpublished.RequiresHostAttestation, "an unpublished launch requires host evidence");
+        Check(SlotRecovery.RecoverOffline(store, view, "tok-Launching", launching.Version!, unpublished.ConfirmationPhrase!, evidence, true).Cleared, "and is recovered only with it");
         File.WriteAllText(folder.Record, "{ corrupt");
-        var broken = SlotRecovery.RecoverOffline(store, view, "unreadable", "x", "x", evidence);
+        var broken = SlotRecovery.RecoverOffline(store, view, "unreadable", "x", "x", evidence, true);
         Check(!broken.Cleared && File.ReadAllText(folder.Record) == "{ corrupt", "an unreadable store is never cleared by recovery");
     }
 }

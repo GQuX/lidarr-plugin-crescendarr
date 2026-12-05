@@ -547,15 +547,20 @@ The M31b-2b integration must call the runner on a dedicated worker with a caller
 | `DOTNET_SYSTEM_IO_DISABLEFILELOCKING` / `System.IO.DisableFileLocking` | Turns the lock into a no-op | Refused. A runtime self-test (a second exclusive open must fail) independently catches ineffective locking (mutation-tested) |
 | Atomic replace | `File.Move(overwrite: true)` is `rename(2)`: atomic for observers, and a process crash keeps either the old or the new file | Used |
 | Durability | Files are `fsync`ed. The **parent directory cannot be `fsync`ed from managed code** | After a **power loss** a previous record may reappear. That is safe: power loss implies a reboot, and a different boot ID proves every recorded process gone. A process crash cannot lose a completed rename |
-| Network filesystems | `flock` on CIFS and NFS is emulated or advisory per client and unreliable across hosts | Refused by an allow-list of local filesystem types: ext2/3/4, xfs, btrfs, zfs, f2fs, bcachefs, jfs, overlay, tmpfs |
+| Network filesystems | `flock` on CIFS and NFS is emulated or advisory per client and unreliable across hosts | Refused by an allow-list of **persistent** local filesystem types: ext2/3/4, xfs, btrfs, zfs, f2fs, bcachefs, jfs. **tmpfs and overlay are refused for the store** (corrective review): both can vanish (container recreated, tmpfs unmounted) while a recorded fpcalc survives in the same boot |
 | Bind mounts | `mountinfo` reports the backing filesystem type | A Docker named volume shows `ext4` (accepted). A Docker Desktop Windows bind shows `9p` (refused). Unknown types are refused |
+| Mount replaced in place | `mountinfo` gives each mount a **mount ID** that changes on every mount, even of the same source at the same place | `Disk.MountInstance` adds the mount ID and device number; an open store compares it before every operation |
 | Inode identity without P/Invoke | `/proc/self/fd/<fd>` names the locked inode's path, or "(deleted)" | Checked after locking and immediately before each mutation, so a replaced lock file aborts the operation |
 
 ### 10.2 Design (`FileSlotStore`, `SlotRecovery`)
 
-- **Location:** `<AppData>/crescendarr-audit/fingerprint/`, holding `slot.lock` and `slot.json`.
-- **Opening refuses:** non-Linux; a symlink anywhere on the path; a non-local or unknown filesystem; disabled locking; a failing self-test.
-- **Lock file:** created once, by `Open` only, and never deleted or replaced. Every later operation requires the folder and lock file to **already exist** and the **mount identity to be unchanged**, so a vanished mount (and the empty directory under it) is never mistaken for "no reservation".
+- **Location:** `<AppData>/crescendarr-audit/fingerprint/`, holding `slot.lock`, `store.json` (the marker) and `slot.json` (the record).
+- **First-time initialization and reopening are separate** (corrective review, 2026-12-05):
+  - `Initialize` creates **only** the store folder (never its parents: a missing AppData chain is refused), the lock file and the marker `{Schema, StoreId}` with a random id. It refuses when a store is already there, and when the folder holds anything other than an unfinished initialization (a lock file and marker temp files). The caller records the id in its own durable configuration.
+  - `Open(folder, expectedStoreId)` **reopens** an established store and never creates anything. Folder, lock file and a valid marker must exist, and the marker id must equal the recorded id. A vanished AppData mount (empty directory or nothing), a deleted folder, or a fresh store initialized in its place is **refused**, so a new local directory can never silently stand in for a lost reservation. `null` is accepted only from the offline recovery tool.
+  - `OpenReadOnly` validates the same way for inspection, and never creates, locks or removes anything.
+- **Opening refuses:** non-Linux; a symlink anywhere on the path; a non-persistent, non-local or unknown filesystem; a store folder that is a separate mount from its parent; disabled locking; a failing self-test.
+- **Lock file:** created once, by `Initialize` only, and never deleted or replaced. Every later operation requires the folder, lock file and marker to **already exist**, the **mount instance (including the mount ID) to be unchanged** and the marker to carry the same store id. So a vanished or replaced mount (and the empty directory under it) is never mistaken for "no reservation".
 - **Locking order:** a per-path `SemaphoreSlim` (threads), then the `flock` (descriptors and processes), with a bounded 2 s wait. A busy lock makes reads *unreadable* and writes *failed*, never *empty*.
 - **Record envelope:** `{Schema, Version, PayloadSha256, Payload}`.
   - `Version` is a random 128-bit value for every write, so a version never recurs (no ABA).
@@ -564,9 +569,12 @@ The M31b-2b integration must call the runner on a dedicated worker with a caller
 - **Mutations** happen only in four barrier sites: `OpenLock`, `WriteRecord`, `DeleteRecord` and `RemoveAbandonedPartials`. Each calls `AuditBarrier.RequireStatePath`, and the scan enforces it with positive and negative fixtures.
 - **Abandoned temp files** (`slot.json.partial-<hex>`) are removed under the lock, by exact name only.
 - **Recovery (two-phase):**
-  - `SlotRecovery.Inspect` is read-only. It reports the token, version, state, every identity with its current liveness, and whether host evidence is required.
-  - `SlotRecovery.RecoverOffline` clears only the exact token **and** version, and only if no recorded process is visibly alive and the confirmation phrase lists the inspected identities.
-  - Interrupted, unidentified, invalid or unreadable lifecycles also need written host-level evidence. An unreadable store is never cleared.
+  - `SlotRecovery.Inspect` is read-only, and the tool runs it on `OpenReadOnly`. It reports the token, version, state, every identity with its liveness, and whether a host attestation is required.
+  - **Each identity is probed only in its own context:** the same boot id, the same PID namespace and a procfs of known visibility. A different boot proves it gone without probing. Another or unknown namespace, an unknown boot, unknown visibility or an invalid record makes it **unverifiable**. A raw PID is never probed across namespaces, where it could name an unrelated process or none. Under `hidepid`, a visible live process is still reported alive, but an absence is unverifiable.
+  - `SlotRecovery.RecoverOffline` clears only the exact token **and** version, with the exact confirmation phrase (which lists every inspected identity) **in every case**, and never while any identity or the assessment is alive.
+  - **Whenever the assessment is not Gone**, whether the lifecycle was interrupted **or finalized**, a written host attestation is also required. "No recorded process is visibly alive" is never enough on its own. An unreadable store is never cleared.
+  - **Offline is attested, not established.** The code cannot prove Lidarr is stopped, because Lidarr may run in another container or PID namespace. The operator must pass `--lidarr-stopped`; a process named Lidarr visible from the tool is refused as an extra best-effort check. Concurrent safety does not rest on it: the clear is a compare-and-swap on the exact version, so a record Lidarr rewrote is never removed.
+  - **Attestations are operator statements, not machine-verified proof.** The tool requires and records them but cannot check them. A verified reboot (a different boot id) is the only machine-verified recovery.
   - It never kills a process or deletes a staging file, and there is no force-clear.
   - `tools/fingerprint-recovery` is the offline operator tool. It is not part of the plugin.
 
@@ -574,7 +582,10 @@ The M31b-2b integration must call the runner on a dedicated worker with a caller
 
 | Area | Coverage |
 |---|---|
-| Opening | Refusals: symlinks, cifs/smb3/nfs4/fuse/9p/unknown, disabled locking in a separate process |
+| Opening | Refusals: symlinks (open and initialize), cifs/smb3/nfs4/fuse/9p/**tmpfs/overlay**/unknown with nothing created, a separate mount at the store folder, disabled locking in a separate process |
+| Lifecycle | Reopening a missing store creates nothing; initialization never recreates a missing AppData chain; an established store is never re-initialized; a wrong expected id is refused; after the storage is lost, a new instance on an empty folder **and an independent new process** refuse and create nothing; a substitute store gets a new id and the instance bound to the lost id refuses it; an unfinished initialization can be completed, a folder holding a record without a marker cannot |
+| Storage replaced | A new mount ID under an open instance makes reads unreadable and writes fail; a changed marker stops every operation |
+| Read-only inspection | A missing or empty folder: refused, nothing created; with another process **holding the lock**, it reads without waiting; every mutation fails; the folder listing (names, sizes, times, including an abandoned temp file) is unchanged |
 | Semantics | Create, compare-and-swap, stale versions, ABA, 200 writes with unique versions |
 | Bad records | Corrupt, truncated, empty, oversized, checksum mismatch, unknown schema, symlink |
 | Unavailability | Permission failures; a vanished store, which is never recreated |
@@ -582,7 +593,8 @@ The M31b-2b integration must call the runner on a dedicated worker with a caller
 | Lock holder | A SIGKILLed lock holder (others blocked with a bounded wait, then released) |
 | Crashes | `Environment.FailFast` at every transition (lock acquired, temp written, renamed, before and after delete), each leaving exactly the old or new state and a working store |
 | Lock file | Replaced while held: the operation is aborted |
-| Recovery | Wrong token, version, phrase or evidence; alive processes; stale confirmation after a newer write; finalized versus interrupted; unpublished launch; unreadable store; staging files untouched |
+| Recovery | Wrong token, version, phrase or attestation; alive processes; stale confirmation after a newer write; finalized versus interrupted; unpublished launch; unreadable store; staging files untouched; the phrase and the Lidarr-stopped attestation are required even when gone |
+| Recovery contexts | Another PID namespace (a live unrelated PID and an empty view both stay unverifiable, never probed); a finalized but unverifiable reservation needs an attestation; `hidepid` (absence unverifiable, a visible live process alive and never overridden); an active owner; a reused owner PID; a stale phrase against a newer version; a different boot (gone, nothing probed, no attestation); an unknown boot |
 
 **Mutation tests:**
 - Breaking exclusion (`FileShare.ReadWrite`) is caught by the self-test.
@@ -592,7 +604,15 @@ The M31b-2b integration must call the runner on a dedicated worker with a caller
 ### 10.4 Limits
 - **Directory durability:** no directory `fsync` is available. This is safe by the reboot argument in §10.1.
 - **Inode check:** the lock-file inode check uses the `/proc/self/fd` path, not the inode number. Only external tampering could defeat it, since nothing in Crescendarr replaces the lock file.
-- **Local storage only:** the store must be on local storage, and other storage is refused.
+- **Local storage only:** the store must be on persistent local storage, and other storage is refused.
+- **Tampering:** the guarantees hold against concurrent Crescendarr instances and threads, crashes, SIGKILL and ordinary storage failures (vanished, replaced or read-only mounts, deleted folders). Deliberate administrative tampering by someone with write access to AppData (hand-edited records, an old backup restored, a store copied to another path, mounts stacked between two checks) is **detected best-effort only, not prevented**.
+
+### 10.4a Supported deployment contract (persistent storage)
+The plugin cannot manage volumes. These guarantees therefore depend on the deployment:
+1. **AppData is one persistent local volume** (LSIO: `/config` as a named volume or a bind mount of a local ext4/xfs/btrfs/zfs host folder). It must not be tmpfs, the container's writable layer, or network storage. The store refuses tmpfs, overlay and network filesystems, so a misconfigured `/config` fails closed rather than silently.
+2. **The store id lives in the same failure domain.** The future wiring will record the store id in Crescendarr's settings in Lidarr's database, which is on the same AppData volume. If AppData is lost entirely, Lidarr itself starts fresh, the plugin is unconfigured, and no scan can run until an operator configures it again. If only the store folder is lost or replaced, the recorded id no longer matches and every scan is refused.
+3. **Re-initializing after a loss is an operator action:** reboot the host (or otherwise establish that no earlier fpcalc survives), then reset the recorded store id. The plugin never does this on its own.
+4. **Restoring an AppData backup** can bring back an older record. It is safe only after a reboot (a different boot id proves every recorded process gone). This is documented, not enforced.
 - **Bounded waits:** a process stuck holding the lock (for example in local-disk D-state) makes others fail after 2 s, never proceed.
 
 ### 10.5 LSIO characterization (image pinned by digest in M27, inspected read-only in a disposable container)
@@ -648,11 +668,12 @@ The M31b-2b integration must call the runner on a dedicated worker with a caller
 **Budget:**
 - the default is 512 MiB of read bytes per run, with a configurable maximum of 2 GiB (an out-of-range value is refused);
 - each chunk is admitted **before** allocation and read;
-- a timed-out chunk counts in full as abandoned, and discarded attempts keep their bytes.
+- a timed-out chunk counts in full as abandoned, and discarded attempts keep their bytes;
+- **a read that returned some bytes and then threw also counts in full** (corrective review: before, it was not counted at all), as does a chunk refused by the per-handle check below.
 
-**Retained quota:** 512 MiB, counting **every** file in the staging folder, including unknown ones, which are never deleted. A new attempt is admitted only if existing plus planned bytes fit.
+**Retained quota:** 512 MiB, counting **every** file in the staging folder, including unknown ones and files retained after recovery, which are never deleted by pattern. A new attempt is admitted only if existing plus planned bytes fit. Anything in the folder that is not a regular file (a subfolder or symlink, which could hide bytes) makes the folder unmeasurable, so staging is refused.
 
-**Before and after:** before staging, the size and modification time must equal Lidarr's record; after staging they are checked again; a changed file, a missing file or an early EOF discards the attempt.
+**Before and after:** before staging, the size and modification time must equal Lidarr's record; after staging they are checked again; a changed file, a missing file or an early EOF discards the attempt. **Per opened handle** (corrective review): every chunk is read through a newly opened handle, and that handle's own length (`RandomAccess.GetLength`) and modification time (`File.GetLastWriteTimeUtc(SafeFileHandle)`) must equal Lidarr's record before and after the read. A file replaced or rewritten between chunks is therefore caught even when the path looks the same before and after the whole copy. Remaining limit: a rewrite that restores both the size and the modification time to the recorded values between two checks of one handle is not detectable without content hashing.
 
 **Ledger order:**
 - `AddAttempt(Writing)` is persisted **before** the file is created; if it fails, no file exists;
@@ -667,7 +688,21 @@ The M31b-2b integration must call the runner on a dedicated worker with a caller
 - no process of **our UID** has it open (a `/proc/*/fd` scan); an unreadable same-UID descriptor table means *keep*;
 - for the earlier-run path, the record was proven finished.
 
-**Who is not checked:** other non-root users cannot open a 0600 file in a 0700 folder. **Root processes are outside the check and trusted by assumption**, because their descriptor tables are unreadable to us.
+**Who is not checked:** other non-root users cannot open a 0600 file in a 0700 folder. **Root processes are outside the check.** Decision (2026-12-05): in the supported deployment layouts (LSIO container, a dedicated Lidarr service user), **root is part of the trusted administrative boundary**. Their descriptor tables are unreadable to us, so they are not scanned. Known open descriptors of our user always prevent cleanup, and a same-user process whose descriptors cannot be read fails closed.
+
+**Limits of the open-file scan** (it is evidence, not universal proof that no process holds a file):
+- **Descriptor passing:** a descriptor sent over a Unix socket (`SCM_RIGHTS`) is in flight in no process's table until received. Only our own processes and fpcalc open staged files, and none passes descriptors, so this needs a cooperating same-user process.
+- **UID changes:** the scan matches each task's **filesystem** UID. A task that opened a staged file and then changed its UIDs keeps the descriptor but is skipped unless it still acts as our user. Root-owned tasks fall under the root assumption; an unprivileged task cannot change to another non-root UID.
+- **Mount aliases:** `/proc/<pid>/fd` links name the path in the **holder's** mount namespace. A bind mount of the staging folder elsewhere, or a process in another mount namespace, shows a different path and is not matched. The supported layouts have neither; the staging folder must be on its parent's mount (Â§11.2), but the plugin cannot see other namespaces' views.
+- **Renamed files:** a staged file renamed while held shows the new name in the holder's link, and cleanup deletes only by the recorded name. A renamed file is no longer at the recorded path, so it looks "already gone" and its ledger entry is forgotten while the renamed file stays (still counted by the quota). Nothing in Crescendarr renames staged files.
+- **Other PID namespaces and `hidepid`:** processes outside our PID namespace are invisible, and `hidepid` is refused outright. Deletion of retained files therefore needs ownership to be **verifiable** (below).
+
+**Recovery and retained files** (corrective review): the reservation record is the **only durable ledger** of retained staged files, so clearing the process latch must not discard it.
+- Offline recovery of a record with staging attempts **rewrites it as `Recovered`** (every attempt kept, the attestation recorded) instead of deleting it. An invalid record that lists attempts is never cleared.
+- `Recovered` clears the process latch only. It **does not authorize deleting** a staged file.
+- A later run deletes a retained file only where its ownership is **verifiable**: a different boot, or the same boot **and** PID namespace on a procfs without `hidepid`, **and** the open-file scan shows no holder. Otherwise the files stay recorded and counted, and the slot stays taken until a reboot.
+- Cleanup and release never access a staging folder that is not on the fingerprint folder's trusted local mount. `Release` now checks this too, not only the earlier-run path.
+- The real runner can only be built from the `AudioStager` (`FpcalcRunner(locator, stager, ...)`), so it reads only from the stager's validated folder. It re-checks that mount before every launch. The explicit-root constructor is internal, for tests.
 
 ### 11.3 Tests (Linux, synthetic files, disposable folders; "SMB" simulated through the stager's read and stat seams on the real bounded worker)
 - **End to end:** a WAV named `.flac` is staged as WAV by content, exactly the computed prefix, byte-identical, 0600 in 0700, and recorded `Ready`. The **real pinned fpcalc fingerprints the staged prefix in run mode with `-format wav`: 948 items**. The record returns to `Staging`, the release deletes the file, and the run releases the slot.
@@ -694,6 +729,17 @@ The M31b-2b integration must call the runner on a dedicated worker with a caller
   - an entry whose file was never created is released as absent;
   - a corrupt or unsupported ledger releases nothing;
   - a verified reboot releases retained files.
+- **Recovery keeps the ledger:**
+  - a finalized run recorded in another PID namespace becomes `Recovered` with its attempt and attestation, and no file is deleted;
+  - the cleared latch does not release a file whose holders cannot be seen; it is kept, recorded and counted, and the slot stays taken;
+  - after a verified reboot it is released;
+  - in this namespace a recovered file still held open is kept, then released once unheld;
+  - an invalid record listing attempts is never cleared.
+- **Handles and accounting:**
+  - an opened handle whose modification time or size differs is refused, even when the path stat agrees;
+  - a read that returns some bytes and then throws counts in full;
+  - a release on a non-local mount deletes nothing and keeps the attempt;
+  - a subfolder in staging makes the quota fail closed.
 - **Fix found by these tests:** a discard ran while our own write handle was still open, and the open-file check correctly refused to delete. The handle is now closed first.
 
 ### 11.4 Not yet covered here (Phase 7 and the orchestration increment)
