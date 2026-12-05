@@ -2,6 +2,8 @@
 
 ## Unreleased (M31b, not published)
 
+- **M31b-2a (foundation, inactive):** a strictly isolated runner for Lidarr's own bundled fpcalc (pinned hashes, no shell, cleared environment, bounded output and time, process-tree kill, never a second process while one is unresolved). Nothing calls it yet; no fingerprinting happens in this build.
+
 - **M31b-1.1:** a file whose size no longer matches Lidarr's record, or that changes, grows or disappears while its tags are being read, keeps no tag evidence or cache entry, loses its "available" status and sends its recording to review.
 
 - **Opt-in audio evidence for the recording inventory (embedded tags):** reads tags only for duplicate candidates, one file at a time, within a per-run budget, cached and bounded on a frozen NAS. A contradicting, ambiguous or uninspectable copy sends its recording to review. "Tag-verified potential savings" (renamed from "verified actionable") need both copies tag-verified, and a separate *action-eligible* figure is always 0. Tag agreement verifies metadata consistency, not the audio. Reports describe what was actually read in each mode. Each tag read is bounded by what is left of the run's time budget. Still recommendation-only.

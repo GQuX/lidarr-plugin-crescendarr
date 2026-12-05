@@ -16,6 +16,7 @@ on:
       - 'src/Crescendarr.Core/Recordings/**'
       - 'src/Crescendarr.Core/Preview/ProvisionalIdentity.cs'
       - 'src/Crescendarr.Lidarr.AuditPlugin/ProfileRanking.cs'
+      - 'src/Crescendarr.Lidarr.AuditPlugin/Fpcalc*.cs'
       - '.github/workflows/native-lidarr-characterization.yml'
   workflow_dispatch:
 
@@ -63,6 +64,8 @@ jobs:
             crescendarr/src/Crescendarr.Core/Recordings/AudioIdentity.cs \
             crescendarr/src/Crescendarr.Core/Preview/ProvisionalIdentity.cs \
             crescendarr/src/Crescendarr.Lidarr.AuditPlugin/ProfileRanking.cs \
+            crescendarr/src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs \
+            crescendarr/src/Crescendarr.Lidarr.AuditPlugin/FpcalcRunner.cs \
             upstream-lidarr/src/NzbDrone.Core.Test/MediaFiles/
           # Upstream Core.Test relies on a platform assembly loaded via Assembly.Load
           # in AutoMoqer. An isolated test-project-only build does not stage it.

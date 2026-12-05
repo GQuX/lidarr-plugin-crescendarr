@@ -1,6 +1,14 @@
 # M31b-2: opt-in acoustic fingerprinting (technical design, for review)
 
-**Status:** design approved in direction (review of 2026-12-04, decisions recorded in §8). Nothing here is implemented; fpcalc work starts only after M31b-1.1 (§6) is reviewed. Audit-only and recommendation-only. Write-enabled Crescendarr stays **NO-GO**; #72 and the other recovery blockers stay open.
+**Status:** design approved. **M31b-2a (process-isolation foundation) is implemented** in `FpcalcIsolation.cs` / `FpcalcRunner.cs`: validation, pins, runner, slot and the scanner rules of §4, with tests. Nothing in the plugin calls the runner yet (the scan proves `FPCALC_CALLERS 0`); staging, SMB I/O, similarity verdicts and the manual scan command come in later increments.
+
+**M31b-2a implementation notes:**
+- **Pins:** three distinct official fpcalc binaries cover six tarballs; glibc and musl builds ship the same static fpcalc. They are x64 `085a1adf…`, arm64 `bfcdd59a…` and arm `480b716d…`. CI re-derives them from every official 3.1.6.5079 Linux tarball.
+- **What isn't checked, and why:**
+  - Without P/Invoke (forbidden by §4), .NET can't read a file's owner or link count. Validation therefore relies on: no symlink, no group or world write on the file or its folder, executable, at most 64 MiB, and the pinned hash, rechecked immediately before each launch.
+  - A same-user attacker who can rewrite Lidarr's install folder already controls Lidarr itself.
+- **Descendants:** they are tracked from `/proc/<pid>/task/*/children` while fpcalc runs and killed afterwards. A descendant that escapes before it is seen and keeps the output open makes the runner **fail closed**: it records an `UnknownDescendant` that only a reboot or a manual clear removes.
+- **Scanner limits:** the scan can't prove that `FileName` comes from the validator; the C# type (`Launch` takes a `ValidatedExecutable`, which only `FpcalcLocator` can create) enforces that. Audit-only and recommendation-only. Write-enabled Crescendarr stays **NO-GO**; #72 and the other recovery blockers stay open.
 
 **Builds on:**
 - M31a: recording inventory and the single bounded storage worker;

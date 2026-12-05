@@ -1,0 +1,83 @@
+// M31b-2a: the fpcalc isolation foundation compiled and run INSIDE Lidarr's own pinned test project (v3.1.6.5079):
+// the same sources the audit plugin ships, against Lidarr's runtime, analyzers and test host. No process is launched
+// here except a fake "fpcalc" script in a disposable temp folder; no audio, daemon, NAS or library is touched.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using NUnit.Framework;
+using NzbDrone.Core.Plugins.Crescendarr;
+
+namespace NzbDrone.Core.Test.MediaFiles
+{
+    [TestFixture]
+    public class CrescendarrFpcalcIsolationFixture
+    {
+        private string _root;
+
+        [SetUp]
+        public void SetUp()
+        {
+            _root = Path.Combine(Path.GetTempPath(), "crescendarr-native-fpcalc-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(_root, "install"));
+            Directory.CreateDirectory(Path.Combine(_root, "staging"));
+            foreach (var dir in new[] { _root, Path.Combine(_root, "install"), Path.Combine(_root, "staging") })
+            {
+                File.SetUnixFileMode(dir, (UnixFileMode)Convert.ToInt32("755", 8));
+            }
+        }
+
+        [TearDown]
+        public void TearDown() => Directory.Delete(_root, recursive: true);
+
+        [Test]
+        public void the_lidarr_test_host_has_no_pinned_fpcalc_so_production_validation_refuses()
+        {
+            var located = new FpcalcLocator(Path.Combine(_root, "install"), FpcalcPins.Allowed).Locate();
+            Assert.That(located.Executable, Is.Null);
+            Assert.That(located.Unavailable, Does.Contain("not found"));
+        }
+
+        [Test]
+        public void a_persisted_record_of_this_very_process_is_alive_and_a_reused_pid_is_not()
+        {
+            var view = LinuxProcView.Instance;
+            var self = int.Parse(new FileInfo("/proc/self").LinkTarget!, System.Globalization.CultureInfo.InvariantCulture);
+            var record = new ProcessRecord
+            {
+                State = "Running", Pid = self, StartTicks = view.StartTicks(self)!.Value, BootId = view.BootId(), PidNamespace = view.PidNamespace(), Exe = view.Exe(self)!,
+            };
+            Assert.That(ProcessIdentity.Assess(record, view).Liveness, Is.EqualTo(Liveness.Alive));
+            record.StartTicks++;
+            Assert.That(ProcessIdentity.Assess(record, view).Liveness, Is.EqualTo(Liveness.Gone));
+            record.StartTicks--;
+            record.PidNamespace = "pid:[1]";
+            Assert.That(ProcessIdentity.Assess(record, view).Liveness, Is.EqualTo(Liveness.Unverifiable));
+        }
+
+        [Test]
+        public void the_runner_launches_only_a_pinned_executable_with_a_cleared_environment()
+        {
+            var fake = Path.Combine(_root, "install", "fpcalc");
+            File.WriteAllText(fake, "#!/bin/sh\n/usr/bin/env > \"$PWD/env.txt\"\nprintf '{\"duration\":1,\"fingerprint\":[7]}'\n");
+            File.SetUnixFileMode(fake, (UnixFileMode)Convert.ToInt32("755", 8));
+            var pins = new Dictionary<string, string> { [Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(fake))).ToLowerInvariant()] = "native test fake" };
+            string slot = null;
+            var locator = new FpcalcLocator(Path.Combine(_root, "install"), pins);
+            var runner = new FpcalcRunner(locator, Path.Combine(_root, "staging"), new FingerprintSlot(() => slot, t => slot = t, LinuxProcView.Instance),
+                LinuxProcView.Instance, FpcalcLimits.Default);
+            var staged = Path.Combine(_root, "staging", Guid.NewGuid().ToString("N") + ".flac");
+            File.WriteAllBytes(staged, new byte[16]);
+
+            var result = runner.Fingerprint(locator.Locate().Executable!, staged, 120);
+
+            Assert.That(result.Status, Is.EqualTo(FpcalcStatus.Completed), result.Detail);
+            Assert.That(result.Fingerprint, Is.EqualTo(new uint[] { 7 }));
+            var env = File.ReadAllLines(Path.Combine(_root, "staging", "env.txt"));
+            Assert.That(env, Does.Contain("LC_ALL=C"));
+            Assert.That(env, Has.None.StartsWith("PATH=").And.None.StartsWith("HOME="));
+            Assert.That(slot, Is.Null);
+            Assert.That(new FpcalcLocator(Path.Combine(_root, "install"), FpcalcPins.Allowed).Locate().Unavailable, Does.Contain("not a pinned official build"));
+        }
+    }
+}

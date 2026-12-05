@@ -1,0 +1,103 @@
+name: M31b-2a fpcalc process isolation (scanner fixtures, runner specs, official pins)
+
+# M31b-2a foundation only. Proves: (1) the audit scanner rejects every forbidden process/native/reflection pattern and
+# accepts exactly one compliant fpcalc site; (2) the bounded runner's process safety on Linux, including the REAL fpcalc
+# from the SHA-256-pinned official Lidarr tarball; (3) the pinned fpcalc hashes are exactly those shipped in the official
+# tarballs for every supported architecture. Synthetic inputs only. No Lidarr daemon, no library, no network lookups.
+on:
+  pull_request:
+    paths:
+      - 'src/Crescendarr.Lidarr.AuditPlugin/Fpcalc*.cs'
+      - 'tests/Crescendarr.Plugin.Disk.Spec/**'
+      - 'tools/audit-scan/**'
+      - '.github/workflows/m31b2a-fpcalc-isolation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RELEASE: https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079
+
+jobs:
+  scanner-fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Every violating fixture is rejected for the intended reason; compliant fixtures pass
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build tools/audit-scan/Crescendarr.AuditScan.csproj -c Release --nologo -v q --output "${RUNNER_TEMP}/scan"
+          python3 tools/audit-scan/fixtures/run_fixtures.py "${RUNNER_TEMP}/scan/Crescendarr.AuditScan.dll" "${RUNNER_TEMP}/fixtures" | tee "${RUNNER_TEMP}/fixtures.txt"
+          grep -E '^FIXTURE' "${RUNNER_TEMP}/fixtures.txt" >> "$GITHUB_STEP_SUMMARY"
+
+  runner-specs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Real fpcalc from the SHA-256-pinned official x64 tarball, in a non-writable folder
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/lidarr.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" "$RELEASE/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
+          printf '%s  %s\n' fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc "$archive" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/real" && tar -xzf "$archive" -C "${RUNNER_TEMP}/real" Lidarr/fpcalc
+          chmod 755 "${RUNNER_TEMP}/real/Lidarr" "${RUNNER_TEMP}/real/Lidarr/fpcalc"
+          echo "CRESCENDARR_REAL_FPCALC_DIR=${RUNNER_TEMP}/real/Lidarr" >> "$GITHUB_ENV"
+      - name: Runner, validation, slot and real-fpcalc specs (Linux, non-root)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          dotnet run --project tests/Crescendarr.Plugin.Disk.Spec/Crescendarr.Plugin.Disk.Spec.csproj --configuration Release | tee "${RUNNER_TEMP}/specs.txt"
+          if grep -q 'Linux CI only\|real fpcalc case runs in' "${RUNNER_TEMP}/specs.txt"; then echo "a Linux or real-fpcalc case was skipped" >&2; exit 1; fi
+          grep -E '^(PASS|FAIL) M31b-2a|DISK SPECS' "${RUNNER_TEMP}/specs.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: No fake or real fpcalc process survives the specs
+        shell: bash
+        run: |
+          if pgrep -a -f 'crescendarr-fpcalc-|^/bin/sleep 300$' ; then echo "a spec process survived" >&2; exit 1; fi
+          echo "no surviving spec processes" >> "$GITHUB_STEP_SUMMARY"
+
+  official-pins:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { asset: linux-core-x64, tarball: fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc }
+          - { asset: linux-core-arm64, tarball: 52cbf5468cc3ee11149891e5a43333ebfd62591989a3226795067736bf93fb97 }
+          - { asset: linux-core-arm, tarball: bd2984ea575945c537eac74669bce03517cc93c2332716b57ddee7ffe0c77177 }
+          - { asset: linux-musl-core-x64, tarball: 2f794dba9d17809be273ac97483dfc76728b5f4f5023e9d2b45773ace77fc7ae }
+          - { asset: linux-musl-core-arm64, tarball: ce0854651c3176d7d319dcab6336ba0c48f83809a83b9b71b2934c5f1664a970 }
+          - { asset: linux-musl-core-arm, tarball: 7d7c7d78599296d50b0e404b187048d10aa1290fda924ed4bdf3abd82c8e12b4 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: The fpcalc in the official ${{ matrix.asset }} tarball is pinned (and nothing else is)
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/lidarr.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" "$RELEASE/Lidarr.master.3.1.6.5079.${{ matrix.asset }}.tar.gz"
+          printf '%s  %s\n' "${{ matrix.tarball }}" "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "${RUNNER_TEMP}" Lidarr/fpcalc
+          sha=$(sha256sum "${RUNNER_TEMP}/Lidarr/fpcalc" | cut -d' ' -f1)
+          echo "${{ matrix.asset }} fpcalc sha256 $sha" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -q "\[\"$sha\"\] = \"Lidarr 3.1.6.5079 .*${{ matrix.asset }}" src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs
+          test "$(grep -cE '^\s+\["[0-9a-f]{64}"\] = "Lidarr ' src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs)" = 3

@@ -4,7 +4,14 @@
 //   2. it references a Lidarr type or member that mutates media, lyrics, track links, settings or download clients;
 //   3. any method outside the allow-listed, barrier-protected sites calls a filesystem mutator (File.Move/Delete/Copy/Write*,
 //      Directory.Delete/Move, FileStream construction, File.Open* for writing, SetLastWriteTime*);
-//   4. a barrier-protected site does not call AuditBarrier.RequireStatePath.
+//   4. a barrier-protected site does not call AuditBarrier.RequireStatePath;
+//   5. (M31b-2a, deny by default) any method other than the ONE allowed process site (FpcalcRunner::Launch) touches
+//      System.Diagnostics.Process/ProcessStartInfo; the site uses a static Process.Start, the Arguments string, a
+//      ProcessStartInfo(string...) constructor or UseShellExecute other than a constant false, or omits ArgumentList,
+//      a child Environment reset or Kill; anything but the manual fingerprint-scan handler calls FpcalcRunner;
+//   6. the assembly declares P/Invoke (DllImport/LibraryImport), uses calli or NativeLibrary/function pointers, or
+//      reaches process or code loading through reflection (Type.GetType, Activator, Assembly.Load, Invoke, process
+//      type names or shell paths in string literals).
 // Usage: audit-scan <Lidarr.Plugin.Crescendarr.dll>    Exit code 0 = no violation.
 using System.Collections.Immutable;
 using System.Reflection;
@@ -59,6 +66,33 @@ internal static class Program
         ("NzbDrone.Core.Plugins.Crescendarr.Disk", "WriteProbeProblem"),
         ("NzbDrone.Core.Plugins.Crescendarr.CrescendarrAuditExecutor", "Read"),
     };
+
+    // M31b-2a: process execution is denied everywhere except this one site (its closures and local functions included).
+    private static readonly string[] ProcessTypes = { "System.Diagnostics.Process", "System.Diagnostics.ProcessStartInfo" };
+    private const string ProcessSite = "NzbDrone.Core.Plugins.Crescendarr.FpcalcRunner::Launch";
+    private const string FpcalcRunnerType = "NzbDrone.Core.Plugins.Crescendarr.FpcalcRunner";
+
+    // Only the manual, operator-started fingerprint scan may call the runner (design §2.5). It does not exist yet, so
+    // today the runner must have no caller at all.
+    private static readonly string[] AllowedFpcalcCallers = { "NzbDrone.Core.Plugins.Crescendarr.CrescendarrFingerprintScanExecutor" };
+
+    private static readonly (string Type, string Member)[] RequiredInProcessSite =
+    {
+        ("System.Diagnostics.ProcessStartInfo", "get_ArgumentList"), ("System.Diagnostics.ProcessStartInfo", "get_Environment"),
+        ("System.Diagnostics.ProcessStartInfo", "set_UseShellExecute"), ("System.Diagnostics.Process", "Kill"),
+    };
+
+    private static readonly (string Type, string Member)[] ForbiddenAnywhere =
+    {
+        ("System.Runtime.InteropServices.NativeLibrary", "*"), ("System.Runtime.InteropServices.Marshal", "GetDelegateForFunctionPointer"),
+        ("System.Type", "GetType"), ("System.Type", "InvokeMember"), ("System.Activator", "CreateInstance"), ("System.Reflection.Assembly", "Load"),
+        ("System.Reflection.Assembly", "LoadFrom"), ("System.Reflection.Assembly", "LoadFile"), ("System.Reflection.Assembly", "UnsafeLoadFrom"),
+        ("System.Reflection.MethodBase", "Invoke"), ("System.Reflection.MethodInfo", "Invoke"), ("System.Reflection.ConstructorInfo", "Invoke"),
+        ("System.AppDomain", "ExecuteAssembly"), ("System.AppDomain", "ExecuteAssemblyByName"), ("System.Runtime.Loader.AssemblyLoadContext", "LoadFromAssemblyPath"),
+        ("System.Runtime.Loader.AssemblyLoadContext", "LoadFromStream"),
+    };
+
+    private static readonly string[] ForbiddenLiterals = { "System.Diagnostics.Process", "ProcessStartInfo", "/bin/sh", "/bin/bash", "/usr/bin/env", "cmd.exe", "powershell" };
 
     private static readonly Dictionary<short, OpCode> OpCodesByValue = typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static)
         .Select(f => (OpCode)f.GetValue(null)!).ToDictionary(o => o.Value);
@@ -135,11 +169,166 @@ internal static class Program
                 violations.Add($"{site} mutates the filesystem without calling AuditBarrier.RequireStatePath");
         }
 
+        ScanProcessAndNative(md, pe, violations);
+
         Console.WriteLine($"HOST_MEMBERS {hostMembers.Count} Lidarr members referenced:");
         foreach (var m in hostMembers) Console.WriteLine("  " + m);
         foreach (var v in violations) Console.WriteLine("VIOLATION " + v);
         Console.WriteLine(violations.Count == 0 ? "AUDIT_SCAN_OK no library-mutation capability found" : $"AUDIT_SCAN_FAILED {violations.Count} violation(s)");
         return violations.Count == 0 ? 0 : 1;
+    }
+
+    private sealed record Instruction(OpCode Op, string Callee, bool HasThis, int Parameters, int? PreviousInt);
+
+    private static void ScanProcessAndNative(MetadataReader md, PEReader pe, List<string> violations)
+    {
+        // P/Invoke declarations (DllImport, and LibraryImport which generates them) are never allowed in the audit DLL.
+        foreach (var handle in md.MethodDefinitions)
+        {
+            var def = md.GetMethodDefinition(handle);
+            if ((def.Attributes & MethodAttributes.PinvokeImpl) != 0 || !def.GetImport().Module.IsNil)
+                violations.Add($"declares P/Invoke {OuterTypeName(md, def.GetDeclaringType())}::{md.GetString(def.Name)}");
+        }
+
+        // String literals that name process types or shells (reflection-based or shell-based execution).
+        var us = MetadataTokens.UserStringHandle(1);
+        while (!us.IsNil)
+        {
+            var text = md.GetUserString(us);
+            foreach (var literal in ForbiddenLiterals.Where(l => text.Contains(l, StringComparison.Ordinal)))
+                violations.Add($"string literal names '{literal}'");
+            us = md.GetNextHandle(us);
+        }
+
+        var siteCalls = new List<Instruction>();
+        var siteSeen = false;
+        var fpcalcCallers = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var typeHandle in md.TypeDefinitions)
+        {
+            var type = md.GetTypeDefinition(typeHandle);
+            var typeName = OuterTypeName(md, typeHandle);
+            foreach (var methodHandle in type.GetMethods())
+            {
+                var method = md.GetMethodDefinition(methodHandle);
+                if (method.RelativeVirtualAddress == 0) continue;
+                var caller = typeName + "::" + LogicalMethodName(md.GetString(method.Name));
+                var isSite = caller == ProcessSite;
+                siteSeen |= isSite;
+                foreach (var ins in Instructions(md, pe.GetMethodBody(method.RelativeVirtualAddress)))
+                {
+                    if (ins.Op == OpCodes.Calli) violations.Add($"{caller} uses calli (function-pointer call)");
+                    if (ins.Callee == null) continue;
+                    var split = ins.Callee.Split("::");
+                    if (ForbiddenAnywhere.Any(f => f.Type == split[0] && (f.Member == "*" || split[1] == f.Member || split[1].StartsWith(f.Member + "`", StringComparison.Ordinal))))
+                        violations.Add($"{caller} calls {ins.Callee} (native code, code loading or reflective invocation)");
+                    if (ProcessTypes.Contains(split[0]))
+                    {
+                        if (!isSite) violations.Add($"{caller} uses {ins.Callee} outside the single allowed process site {ProcessSite}");
+                        else siteCalls.Add(ins);
+                    }
+
+                    if (split[0] == FpcalcRunnerType && typeName != FpcalcRunnerType)
+                    {
+                        fpcalcCallers.Add(caller);
+                        if (!AllowedFpcalcCallers.Contains(typeName)) violations.Add($"{caller} calls {ins.Callee}: only the manual fingerprint-scan handler may start fpcalc");
+                    }
+                }
+            }
+        }
+
+        foreach (var ins in siteCalls)
+        {
+            var split = ins.Callee.Split("::");
+            if (split[0] == "System.Diagnostics.Process" && split[1] == "Start" && !ins.HasThis)
+                violations.Add($"{ProcessSite} calls the static Process.Start (only the instance Start of a configured ProcessStartInfo is allowed)");
+            if (split[0] == "System.Diagnostics.ProcessStartInfo" && split[1] == "set_Arguments")
+                violations.Add($"{ProcessSite} sets ProcessStartInfo.Arguments (a parsed string); use ArgumentList");
+            if (split[0] == "System.Diagnostics.ProcessStartInfo" && split[1] == ".ctor" && ins.Parameters > 0)
+                violations.Add($"{ProcessSite} uses a ProcessStartInfo(string...) constructor");
+            if (split[0] == "System.Diagnostics.ProcessStartInfo" && split[1] == "set_UseShellExecute" && ins.PreviousInt != 0)
+                violations.Add($"{ProcessSite} sets UseShellExecute to something other than a constant false");
+            if (split[0] == "System.Diagnostics.ProcessStartInfo" && split[1] is "set_Verb" or "set_UserName" or "set_Password" or "set_Domain")
+                violations.Add($"{ProcessSite} sets ProcessStartInfo.{split[1][4..]}");
+        }
+
+        if (siteCalls.Count > 0)
+        {
+            foreach (var (type, member) in RequiredInProcessSite)
+                if (!siteCalls.Any(c => c.Callee == type + "::" + member)) violations.Add($"{ProcessSite} never calls {type}::{member} (required)");
+            Console.WriteLine($"PROCESS_SITE {ProcessSite} (the only allowed process site: fpcalc)");
+        }
+        else
+        {
+            Console.WriteLine(siteSeen ? $"PROCESS_SITE {ProcessSite} present but starts nothing" : "PROCESS_SITE none");
+        }
+
+        Console.WriteLine($"FPCALC_CALLERS {fpcalcCallers.Count}{(fpcalcCallers.Count == 0 ? string.Empty : ": " + string.Join(", ", fpcalcCallers))}");
+    }
+
+    private static IEnumerable<Instruction> Instructions(MetadataReader md, MethodBodyBlock body)
+    {
+        var reader = body.GetILReader();
+        int? previousInt = null;
+        while (reader.RemainingBytes > 0)
+        {
+            short value = reader.ReadByte();
+            if (value == 0xFE) value = unchecked((short)(0xFE00 | reader.ReadByte()));
+            if (!OpCodesByValue.TryGetValue(value, out var op)) yield break;
+            int? thisInt = op.Value switch
+            {
+                var v when v == OpCodes.Ldc_I4_0.Value => 0,
+                var v when v == OpCodes.Ldc_I4_1.Value => 1,
+                _ => null,
+            };
+            switch (op.OperandType)
+            {
+                case OperandType.InlineNone: break;
+                case OperandType.ShortInlineBrTarget:
+                case OperandType.ShortInlineVar: reader.ReadByte(); break;
+                case OperandType.ShortInlineI: thisInt = reader.ReadSByte(); break;
+                case OperandType.InlineVar: reader.ReadInt16(); break;
+                case OperandType.InlineI: thisInt = reader.ReadInt32(); break;
+                case OperandType.InlineI8:
+                case OperandType.InlineR: reader.ReadInt64(); break;
+                case OperandType.InlineSwitch:
+                    var count = reader.ReadInt32();
+                    for (var i = 0; i < count; i++) reader.ReadInt32();
+                    break;
+                case OperandType.InlineMethod:
+                    var token = reader.ReadInt32();
+                    if (op == OpCodes.Call || op == OpCodes.Callvirt || op == OpCodes.Newobj || op == OpCodes.Ldftn || op == OpCodes.Ldvirtftn)
+                    {
+                        var handle = MetadataTokens.EntityHandle(token);
+                        var (hasThis, parameters) = Signature(md, handle);
+                        yield return new Instruction(op, MethodName(md, handle), hasThis, parameters, previousInt);
+                    }
+
+                    break;
+                default:
+                    reader.ReadInt32();
+                    if (op == OpCodes.Calli) yield return new Instruction(op, null, false, 0, previousInt);
+                    break;
+            }
+
+            previousInt = thisInt;
+        }
+    }
+
+    private static (bool HasThis, int Parameters) Signature(MetadataReader md, EntityHandle handle)
+    {
+        BlobHandle blob;
+        switch (handle.Kind)
+        {
+            case HandleKind.MethodDefinition: blob = md.GetMethodDefinition((MethodDefinitionHandle)handle).Signature; break;
+            case HandleKind.MemberReference: blob = md.GetMemberReference((MemberReferenceHandle)handle).Signature; break;
+            case HandleKind.MethodSpecification: return Signature(md, md.GetMethodSpecification((MethodSpecificationHandle)handle).Method);
+            default: return (false, 0);
+        }
+
+        var reader = md.GetBlobReader(blob);
+        var header = reader.ReadSignatureHeader();
+        if (header.IsGeneric) reader.ReadCompressedInteger();
+        return (header.IsInstance, reader.ReadCompressedInteger());
     }
 
     // Lambdas and local functions compile to "<Read>b__3_0" / "<WriteAtomically>g__X|4_0": attribute them to their outer method.
