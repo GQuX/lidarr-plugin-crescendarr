@@ -239,6 +239,7 @@ The frozen-SMB run in #72 showed a kernel CIFS call blocking a Lidarr command fo
 5. **Only files that matter.** Only copies in groups with two or more copies are probed (single-copy groups need no decision), within a per-run budget (default 2,000 stats, 2 s per probe, 60 s in total).
 6. **Stat only.** Existence, type, size and the symlink chain. **No content reads** in M31a.
 7. **Never "empty".** `Unavailable`, `NotProbed` and an unreachable root mean unknown, so the groups are `Undecided` and nothing counts as redundant, missing or reclaimable.
+8. **Kernel caches.** On kernel CIFS, `stat` may be answered from the client's attribute cache for up to `actimeo` (1 s by default), so `Available` means "the kernel reported the file present", not "the server answered just now". The M31a real-daemon lane saw this right after freezing the server. That is acceptable for recommendations only; M31b content checks and any future action must re-verify at the time they act.
 
 **M31b fingerprinting (opt-in)** follows the same worker model:
 - one fingerprint at a time;
