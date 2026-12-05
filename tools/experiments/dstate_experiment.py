@@ -108,6 +108,80 @@ def fpcalc_pids(marker: str) -> list[int]:
     return [int(p) for p in out if marker in Path(f"/proc/{p}/cmdline").read_bytes().decode(errors="replace")]
 
 
+def stacks(pid: int) -> str:
+    out = []
+    for task in sorted(Path(f"/proc/{pid}/task").glob("*")) if Path(f"/proc/{pid}/task").exists() else []:
+        r = subprocess.run(["sudo", "-n", "cat", f"/proc/{pid}/task/{task.name}/stack"], capture_output=True, text=True)
+        out.append(r.stdout.strip().replace(chr(10), " <- "))
+    return " || ".join(out)
+
+
+READ_PATH = ("cifs_readv", "cifs_strict_readv", "cifs_file_read_iter", "netfs_", "filemap_read", "filemap_get_pages",
+             "smb2_async_readv", "cifs_readpage", "cifs_read", "folio_wait", "wait_on_page", "cifs_readahead")
+
+
+def mid_read(dll: str, fpcalc_dir: str, root: Path, share, store: Path) -> None:
+    name = "fedcba9876543210fedcba9876543210.wav"
+    write_wav(root / "export" / "staging" / name, 1500)
+    cifs_staging = root / "mnt" / "staging"
+    for _ in range(50):
+        if (cifs_staging / name).exists():
+            break
+        time.sleep(0.2)
+    go = root / "go-midread"
+    go.write_text("go")                                           # no pause before the launch
+    proc = subprocess.Popen(["dotnet", dll, "dstate", "launch", fpcalc_dir, str(cifs_staging), str(store), name, str(go)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    pid, frozen_after = None, None
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and frozen_after is None:
+        if pid is None:
+            pids = fpcalc_pids(name)
+            pid = pids[0] if pids else None
+            time.sleep(0.002)
+            continue
+        try:
+            io = dict(l.split(": ") for l in Path(f"/proc/{pid}/io").read_text().splitlines())
+            held = any(os.readlink(f"/proc/{pid}/fd/{fd}").endswith(name) for fd in os.listdir(f"/proc/{pid}/fd"))
+        except OSError:
+            break                                                 # it already finished
+        if held and int(io.get("rchar", "0")) > 0:
+            share.signal_server(signal.SIGSTOP)
+            frozen_after = int(io["rchar"])
+    print(f"MIDREAD fpcalc pid {pid}; server frozen after {frozen_after} bytes read by fpcalc", flush=True)
+    result = read_result(proc, 40)
+    if not result:
+        print("MIDREAD runner did not return within 40 s", flush=True)
+        dump(proc.pid, "midread-driver")
+    state = proc_state(pid) if pid else None
+    stack = stacks(pid) if pid and state == "D" else ""
+    print(f"MIDREAD runner {result.get('Status')} in {result.get('seconds')} s; fpcalc state {state}; stack={stack[:900]}", flush=True)
+    in_read = state == "D" and any(s in stack for s in READ_PATH) and "path_openat" not in stack
+    if frozen_after is None or not in_read:
+        print(f"MIDREAD_INCONCLUSIVE fpcalc was not shown blocked in a read path (frozen_after={frozen_after}, state={state}); "
+              "the mid-read case remains UNVERIFIED", flush=True)
+    else:
+        print("MIDREAD_PROVEN fpcalc is in uninterruptible sleep inside a CIFS read, after reading", flush=True)
+        check(result.get("Status") == "Unresolved" and result.get("seconds", 99) < 8 + 4 + 3,
+              f"mid-read: the runner returns Unresolved within its bound ({result.get('Status')}, {result.get('seconds')} s)")
+        restarted = driver(dll, "check", fpcalc_dir, str(store))
+        check(restarted.get("MayLaunch") is False, f"mid-read: a NEW process refuses to launch ({restarted.get('Reason')})")
+    share.signal_server(signal.SIGCONT)
+    for _ in range(300):
+        if pid is None or proc_state(pid) in (None, "Z"):
+            break
+        time.sleep(0.2)
+    try:
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    if pid is not None:
+        check(proc_state(pid) in (None, "Z"), "mid-read: after the server resumes, fpcalc ends")
+    time.sleep(1)
+    cleared = driver(dll, "check", fpcalc_dir, str(store))
+    check(cleared.get("MayLaunch") is True, f"mid-read: once confirmed gone, a new launch is allowed ({cleared.get('Reason')})")
+
+
 def main() -> int:
     fpcalc_dir, dll, work = sys.argv[1:4]
     root = Path(work)
@@ -201,6 +275,12 @@ def main() -> int:
             check(free.get("MayLaunch") is True, f"with the process confirmed gone, the slot is free ({free.get('Reason')})")
             share.signal_server(signal.SIGCONT)
             print("SMB server resumed (SIGCONT)", flush=True)
+
+        # ---- part 1b: freeze MID-READ (after fpcalc's first successful read) --------------------------------------------
+        # Part 1 freezes before the open, so fpcalc blocks in path lookup. Here fpcalc opens the file and reads from it
+        # first; the server is frozen as soon as its read counter moves. Only a kernel stack in a READ path counts as
+        # proof; anything else is reported INCONCLUSIVE (never a pass, never silently).
+        mid_read(dll, fpcalc_dir, root, share, store)
 
         # ---- part 2: staging from the frozen share -------------------------------------------------------------------
         library_file = root / "export" / "library.wav"
