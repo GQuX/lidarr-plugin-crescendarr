@@ -33,6 +33,7 @@ internal static class FpcalcSpecs
         ("M31b-2a runner: a process that exits (and is reaped) before it can be identified is judged by its pipes, not blocked forever", FastExit),
         ("M31b-2a slot: an fpcalc that does not exit after SIGKILL blocks every later launch until proven gone", UnresolvedBlocks),
         ("M31b-2a slot: restart recovery against real live owner and fpcalc processes", RestartRecovery),
+        ("M31b-2b.2 zombies: an exited but unreaped process is terminated, and holds no files", Zombies),
         ("M31b-2a real fpcalc (pinned official build): version and a 948-item fingerprint", RealFpcalc),
     };
 
@@ -926,6 +927,39 @@ internal static class FpcalcSpecs
         var interrupted = box.Runner().Version(box.Validated());
         Check(interrupted.Status == FpcalcStatus.SlotBusy && interrupted.Detail.Contains("interrupted run", StringComparison.Ordinal),
             $"an interrupted Running record stays even with owner and fpcalc gone ({interrupted.Status}: {interrupted.Detail})");
+    }
+
+    private static void Zombies()
+    {
+        if (!Linux("zombies")) return;
+        // The exec'd 'sleep 5' never waits for its finished child 'sleep 0', which therefore stays a zombie for 5 s.
+        using var parent = Process.Start(new ProcessStartInfo("/bin/sh") { ArgumentList = { "-c", "/bin/sleep 0 & exec /bin/sleep 5" }, UseShellExecute = false })!;
+        int zombie = -1;
+        var clock = Stopwatch.StartNew();
+        while (zombie < 0 && clock.Elapsed < TimeSpan.FromSeconds(4))
+        {
+            var children = LinuxProcView.Instance.Children(parent.Id);
+            if (children.Presence == ProcPresence.Present)
+                foreach (var c in children.Value)
+                    if (LinuxProcView.Instance.Stat(c) is { Presence: ProcPresence.Present } s && s.Value.State == 'Z') zombie = c;
+            Thread.Sleep(20);
+        }
+
+        Check(zombie > 0, "a real zombie exists for the test");
+        var ticks = LinuxProcView.Instance.Stat(zombie).Value.StartTicks;
+        var (liveness, why) = ProcessIdentity.Probe(new ProcessId { Pid = zombie, StartTicks = ticks }, LinuxProcView.Instance);
+        Check(liveness == Liveness.Gone && why.Contains("zombie", StringComparison.Ordinal), "a zombie with the recorded identity has exited: " + why);
+        var probe = Path.Combine(Path.GetTempPath(), "crescendarr-zombie-" + Guid.NewGuid().ToString("N"));
+        File.WriteAllBytes(probe, new byte[1]);
+        try
+        {
+            Check(AudioStager.OpenHolders(probe) >= 0, "a zombie's unreadable descriptor table does not make the open-file scan unverifiable");
+        }
+        finally
+        {
+            File.Delete(probe);
+            parent.Kill();
+        }
     }
 
     private static void RealFpcalc()

@@ -462,6 +462,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 ProcPresence.Absent => (Liveness.Gone, $"{id} has exited"),
                 ProcPresence.Unverifiable => (Liveness.Unverifiable, $"{id} cannot be checked: {stat.Why}"),
                 _ when stat.Value.StartTicks != id.StartTicks => (Liveness.Gone, $"PID {id.Pid} now belongs to another process (different start time)"),
+                // A zombie (Z) or dead (X) task has EXITED: the kernel closed its files before it became one, and its PID
+                // cannot be reused until it is reaped, so its identity is stable. (Containers without a reaping init leave
+                // killed orphans as zombies indefinitely; they are terminated, not alive.)
+                _ when stat.Value.State is 'Z' or 'X' => (Liveness.Gone, $"{id} has exited (zombie, not yet reaped)"),
                 // Same PID and start time: the same process, whatever its executable path now says (exec, rename, deletion).
                 _ => (Liveness.Alive, $"{id} is still running (state {stat.Value.State})"),
             };

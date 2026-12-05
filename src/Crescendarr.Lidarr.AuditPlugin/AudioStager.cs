@@ -227,7 +227,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 if (!int.TryParse(Path.GetFileName(dir), NumberStyles.None, CultureInfo.InvariantCulture, out _)) continue;
                 try
                 {
-                    var uidLine = File.ReadLines(Path.Combine(dir, "status")).FirstOrDefault(l => l.StartsWith("Uid:", StringComparison.Ordinal));
+                    var status = File.ReadLines(Path.Combine(dir, "status")).ToList();
+                    // A zombie has no open files (they were closed when it exited); its fd table is unreadable but empty.
+                    if (status.FirstOrDefault(l => l.StartsWith("State:", StringComparison.Ordinal)) is string state && (state.Contains("Z (zombie)", StringComparison.Ordinal) ||
+                        state.Contains("X (dead)", StringComparison.Ordinal))) continue;
+                    var uidLine = status.FirstOrDefault(l => l.StartsWith("Uid:", StringComparison.Ordinal));
                     // Uid: real, effective, saved, filesystem. Files are opened with the FILESYSTEM uid, so only processes
                     // acting as our user can open our 0600 files. A process whose real uid is ours but which acts as root
                     // (sudo and other setuid programs) is in the trusted-root case; its descriptors are unreadable to us anyway.
