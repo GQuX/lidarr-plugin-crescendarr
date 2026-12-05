@@ -149,23 +149,38 @@ def mid_read(dll: str, fpcalc_dir: str, root: Path, share, store: Path) -> None:
             share.signal_server(signal.SIGSTOP)
             frozen_after = int(io["rchar"])
     print(f"MIDREAD fpcalc pid {pid}; server frozen after {frozen_after} bytes read by fpcalc", flush=True)
+    # Observe WHILE frozen and before the runner's 8 s timeout: where is fpcalc blocked?
+    blocked_state, blocked_stack = None, ""
+    if frozen_after is not None:
+        time.sleep(2)
+        blocked_state = proc_state(pid)
+        blocked_stack = stacks(pid) if blocked_state in ("D", "S") else ""
+    print(f"MIDREAD while frozen (2 s): fpcalc state {blocked_state}; stack={blocked_stack[:900]}", flush=True)
     result = read_result(proc, 40)
     if not result:
         print("MIDREAD runner did not return within 40 s", flush=True)
         dump(proc.pid, "midread-driver")
     state = proc_state(pid) if pid else None
-    stack = stacks(pid) if pid and state == "D" else ""
-    print(f"MIDREAD runner {result.get('Status')} in {result.get('seconds')} s; fpcalc state {state}; stack={stack[:900]}", flush=True)
-    in_read = state == "D" and any(s in stack for s in READ_PATH) and "path_openat" not in stack
+    print(f"MIDREAD runner {result.get('Status')} in {result.get('seconds')} s; fpcalc state afterwards {state}", flush=True)
+    in_read = blocked_state == "D" and any(s in blocked_stack for s in READ_PATH) and "path_openat" not in blocked_stack
     if frozen_after is None or not in_read:
-        print(f"MIDREAD_INCONCLUSIVE fpcalc was not shown blocked in a read path (frozen_after={frozen_after}, state={state}); "
+        print(f"MIDREAD_INCONCLUSIVE fpcalc was not shown blocked in a read path (frozen_after={frozen_after}, state while frozen={blocked_state}); "
               "the mid-read case remains UNVERIFIED", flush=True)
     else:
-        print("MIDREAD_PROVEN fpcalc is in uninterruptible sleep inside a CIFS read, after reading", flush=True)
-        check(result.get("Status") == "Unresolved" and result.get("seconds", 99) < 8 + 4 + 3,
-              f"mid-read: the runner returns Unresolved within its bound ({result.get('Status')}, {result.get('seconds')} s)")
-        restarted = driver(dll, "check", fpcalc_dir, str(store))
-        check(restarted.get("MayLaunch") is False, f"mid-read: a NEW process refuses to launch ({restarted.get('Reason')})")
+        print("MIDREAD_PROVEN fpcalc was in uninterruptible sleep inside a CIFS read, after reading", flush=True)
+        check(result.get("seconds", 99) < 8 + 4 + 3, f"mid-read: the runner returns within its bound ({result.get('seconds')} s)")
+        if result.get("Status") == "Unresolved":
+            print("MIDREAD_OUTCOME unkillable read wait: Unresolved", flush=True)
+            restarted = driver(dll, "check", fpcalc_dir, str(store))
+            check(restarted.get("MayLaunch") is False, f"mid-read: a NEW process refuses to launch ({restarted.get('Reason')})")
+        else:
+            # A killable wait (TASK_KILLABLE shows D but dies on SIGKILL): safe only if the runner reports the kill AND the
+            # process is really gone while the share is STILL frozen.
+            print(f"MIDREAD_OUTCOME killable read wait: {result.get('Status')}, fpcalc state {state} while the share is still frozen", flush=True)
+            check(result.get("Status") in ("TimedOut", "UnexpectedDescendant") and state in (None, "Z"),
+                  f"mid-read: SIGKILL ended the blocked read and the runner reports the kill ({result.get('Status')}, state {state})")
+            free = driver(dll, "check", fpcalc_dir, str(store))
+            check(free.get("MayLaunch") is True, f"mid-read: with fpcalc confirmed gone, the slot is free even while frozen ({free.get('Reason')})")
     share.signal_server(signal.SIGCONT)
     for _ in range(300):
         if pid is None or proc_state(pid) in (None, "Z"):
