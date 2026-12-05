@@ -213,7 +213,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
         /// <summary>
-        /// How many processes hold <paramref name="path"/> open: scans /proc/[pid]/fd of every process of OUR user (staged
+        /// How many open descriptors refer to <paramref name="path"/> (0 means none; counted per task, so callers test zero):
+        /// scans /proc/[pid]/task/[tid]/fd of every live task acting as OUR user (staged
         /// files are 0600 in a 0700 folder, so only our user or root can open them; root is outside this check and is
         /// trusted by assumption, design §11). -1: some same-user process's descriptors could not be read (conservative).
         /// </summary>
@@ -225,29 +226,49 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             foreach (var dir in Directory.EnumerateDirectories("/proc"))
             {
                 if (!int.TryParse(Path.GetFileName(dir), NumberStyles.None, CultureInfo.InvariantCulture, out _)) continue;
+                IEnumerable<string> tasks;
                 try
                 {
-                    var status = File.ReadLines(Path.Combine(dir, "status")).ToList();
-                    // A zombie has no open files (they were closed when it exited); its fd table is unreadable but empty.
-                    if (status.FirstOrDefault(l => l.StartsWith("State:", StringComparison.Ordinal)) is string state && (state.Contains("Z (zombie)", StringComparison.Ordinal) ||
-                        state.Contains("X (dead)", StringComparison.Ordinal))) continue;
-                    var uidLine = status.FirstOrDefault(l => l.StartsWith("Uid:", StringComparison.Ordinal));
-                    // Uid: real, effective, saved, filesystem. Files are opened with the FILESYSTEM uid, so only processes
-                    // acting as our user can open our 0600 files. A process whose real uid is ours but which acts as root
-                    // (sudo and other setuid programs) is in the trusted-root case; its descriptors are unreadable to us anyway.
-                    var parts = uidLine?.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                    if (parts == null || parts.Length < 5) return -1;
-                    if (parts[4] != visibility.Value.Uid.ToString(CultureInfo.InvariantCulture)) continue;
-                    foreach (var fd in Directory.EnumerateFileSystemEntries(Path.Combine(dir, "fd")))
-                        if (string.Equals(new FileInfo(fd).LinkTarget, path, StringComparison.Ordinal)) holders++;
+                    tasks = Directory.EnumerateDirectories(Path.Combine(dir, "task")).ToList();
                 }
                 catch (Exception error) when (error is DirectoryNotFoundException or FileNotFoundException)
                 {
-                    // That process exited while being scanned.
+                    continue;   // that process exited while being scanned
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
                     return -1;
+                }
+
+                // Per TASK, not per process: a thread may have its own descriptor table (unshare(CLONE_FILES)) and its own
+                // filesystem uid (setfsuid), and a thread-group leader that called pthread_exit shows Z while its other
+                // threads keep running and holding files; /proc/<pid>/fd then reflects only the exited leader.
+                foreach (var task in tasks)
+                {
+                    try
+                    {
+                        var status = File.ReadLines(Path.Combine(task, "status")).ToList();
+                        // An exited task (zombie or dead) closed its descriptors when it exited; its fd table is unreadable but empty.
+                        if (status.FirstOrDefault(l => l.StartsWith("State:", StringComparison.Ordinal)) is string state && (state.Contains("Z (zombie)", StringComparison.Ordinal) ||
+                            state.Contains("X (dead)", StringComparison.Ordinal))) continue;
+                        var uidLine = status.FirstOrDefault(l => l.StartsWith("Uid:", StringComparison.Ordinal));
+                        // Uid: real, effective, saved, filesystem. Files are opened with the FILESYSTEM uid, so only tasks acting
+                        // as our user can open our 0600 files. A task whose real uid is ours but which acts as root (sudo and
+                        // other setuid programs) is in the trusted-root case; its descriptors are unreadable to us anyway.
+                        var parts = uidLine?.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (parts == null || parts.Length < 5) return -1;
+                        if (parts[4] != visibility.Value.Uid.ToString(CultureInfo.InvariantCulture)) continue;
+                        foreach (var fd in Directory.EnumerateFileSystemEntries(Path.Combine(task, "fd")))
+                            if (string.Equals(new FileInfo(fd).LinkTarget, path, StringComparison.Ordinal)) holders++;
+                    }
+                    catch (Exception error) when (error is DirectoryNotFoundException or FileNotFoundException)
+                    {
+                        // That task exited while being scanned.
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        return -1;
+                    }
                 }
             }
 
