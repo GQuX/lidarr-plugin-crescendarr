@@ -8,6 +8,7 @@ using Crescendarr.Core.Domain;
 using Crescendarr.Core.Inventory;
 using Crescendarr.Core.Journal;
 using NLog;
+using NzbDrone.Common.EnvironmentInfo;
 using NzbDrone.Core.Configuration;
 using NzbDrone.Core.Extras.Files;
 using NzbDrone.Core.Extras.Lyrics;
@@ -99,13 +100,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly IMediaFileService _mediaFiles;
         private readonly IExtraFileService<LyricFile> _lyrics;
         private readonly NzbDrone.Core.Notifications.INotificationFactory _notifications;
+        private readonly IAppFolderInfo _appFolder;
         private readonly Logger _logger;
 
         public CrescendarrImportExecutor(HostAdapter adapter, IRootFolderService rootFolders, IConfigService config, IImportApprovedTracks importer,
             IBuildFileNames fileNames, IArtistService artists, IAlbumService albums, IReleaseService releases, ITrackService tracks,
             ITrackRepository trackRepository, IAlbumRepository albumRepository, IMediaFileService mediaFiles, IExtraFileService<LyricFile> lyrics,
-            NzbDrone.Core.Notifications.INotificationFactory notifications, Logger logger)
+            NzbDrone.Core.Notifications.INotificationFactory notifications, IAppFolderInfo appFolder, Logger logger)
         {
+            _appFolder = appFolder;
             _notifications = notifications;
             _adapter = adapter;
             _rootFolders = rootFolders;
@@ -166,11 +169,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             // M18 P1: an album with an unfinished (RequiresReview or operator-blocked) operation is never auto-resumed
             // and never gets a second, overlapping operation.
-            var blocking = UnfinishedOperations(root, observed.Album.Id);
+            var blocking = UnfinishedOperations(root, _appFolder.AppDataFolder, observed.Album.Id);
             if (blocking.Count > 0)
             {
                 return Refuse(downloadId, $"album has an unfinished operation [{string.Join(",", blocking)}]; it is not auto-resumed and blocks new imports until an operator resolves it", observed);
             }
+
+            // W1: record that this root's journal store is in use BEFORE its first operation folder can exist.
+            if (!JournalRoot.MarkInUse(root, _appFolder.AppDataFolder))
+                return Refuse(downloadId, "the journal store marker could not be recorded; no operation is started", observed);
 
             if (Disk.Occupied(opRoot) || Disk.Occupied(staging))
             {
@@ -310,9 +317,17 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
             var ops = Path.Combine(root, "crescendarr", "ops");
-            if (!Directory.Exists(ops))
+            // W1: "nothing to recover" only when the journal store was never used; a lost or unreadable one is refused.
+            var store = JournalRoot.Read(root, _appFolder.AppDataFolder);
+            if (store.Blocks)
             {
-                CrescendarrGuard.Emit(_logger, "RECOVERY_NONE no operations");
+                CrescendarrGuard.Emit(_logger, $"RECOVERY_REFUSED journal store {store.Status}: {store.Why}");
+                throw new CommandFailedException("Crescendarr recovery refused: journal store " + store.Status + ": " + store.Why);
+            }
+
+            if (store.Status == JournalRootStatus.NeverUsed)
+            {
+                CrescendarrGuard.Emit(_logger, "RECOVERY_NONE no operations (journal store never used)");
                 return;
             }
 
@@ -1012,12 +1027,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
         /// <summary>Operation IDs for this album that are not finished (no outcome, or an outcome other than Completed/Abandoned).</summary>
-        private static List<string> UnfinishedOperations(string root, int albumId)
+        private static List<string> UnfinishedOperations(string root, string appData, int albumId)
         {
-            var ops = Path.Combine(root, "crescendarr", "ops");
             var result = new List<string>();
-            if (!Directory.Exists(ops)) return result;
-            foreach (var opRoot in Directory.GetDirectories(ops))
+            // W1: a lost or unreadable journal store may hide an unfinished operation for ANY album: block them all.
+            var store = JournalRoot.Read(root, appData);
+            if (store.Blocks) return new List<string> { "journal-store-" + store.Status.ToString().ToLowerInvariant() };
+            foreach (var opRoot in store.Operations)
             {
                 var operation = Path.Combine(opRoot, "operation.json");
                 if (!File.Exists(operation) || JsonDocument.Parse(File.ReadAllText(operation)).RootElement.GetProperty("albumId").GetInt32() != albumId) continue;
