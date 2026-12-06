@@ -267,8 +267,22 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
         public void Execute(CrescendarrCycleCommand message)
         {
+            // #72 latch: no cycle (no recovery, no new work) while a storage probe is still blocked.
+            if (StorageGate.Latched is { } latched)
+            {
+                CrescendarrGuard.Emit(_logger, "CYCLE_REFUSED " + latched);
+                return;
+            }
+
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
+            // Ownership: the whole cycle (recovery, imports, settlement records) runs under the writer reservation.
+            using var reservation = WriterReservation.TryAcquire(_appFolder.AppDataFolder, "cycle", out var unreserved);
+            if (reservation == null)
+            {
+                CrescendarrGuard.Emit(_logger, "CYCLE_REFUSED " + unreserved);
+                return;
+            }
             var counters = new Dictionary<string, int>(StringComparer.Ordinal)
             {
                 ["observed"] = 0, ["ready"] = 0, ["awaitingApproval"] = 0, ["imported"] = 0, ["noImprovement"] = 0, ["review"] = 0,
