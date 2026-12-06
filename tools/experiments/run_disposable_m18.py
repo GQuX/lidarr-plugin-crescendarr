@@ -39,7 +39,7 @@ from run_disposable_m17 import (Failure, Host, check, configure_and_seed, db_sta
                                 install, library_view, note, plan_until_completed, print_view, sha, status, STATUS)
 
 LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan", "three-alias", "three-lyric-negatives",
-         "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced")
+         "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced", "three-journal-admission")
 GOOD = "Crescendarr Synthetic Album [good]"
 MP3_256, FLAC = 3, 6
 
@@ -632,6 +632,61 @@ def lane_journal_lost(lane: Lane, mode: str) -> None:
         host.stop()
 
 
+def lane_journal_admission(lane: Lane) -> None:
+    """W1 review C/B on the real daemon: the operation folder is intact but the AppData journal marker is CORRUPT. Every
+    mutation-capable command, including operator approval (register-placed), must be refused with zero change. Then the
+    marker is restored and a FAKE (empty) resolution.json is planted: it must not release the album block. Finally the
+    genuine approval path completes the operation."""
+    host = lane.boot()
+    plan = ready_plan(lane, host)
+    crash_at_post_move(lane, host, plan, 1)
+    host = restart_after_kill(lane)
+    marker = lane.data / "crescendarr-writer" / "journal-store.json"
+    library = lane.base / "library"
+    try:
+        check(marker.exists(), "the writer recorded its journal marker in Lidarr's AppData")
+        original = marker.read_bytes()
+        marker.write_bytes(original[: len(original) // 2])   # torn / corrupt marker
+        before, frozen = files_state(library), lane.view("before-admission")
+        op = lane.op_root().name
+        start = len(host.text())
+        state, _ = recover(host)
+        proposed = host.command({"name": "CrescendarrPropose", "operationId": op, "action": "register-placed"})
+        approved = host.command({"name": "CrescendarrApprove", "operationId": op, "action": "register-placed", "token": "0" * 32})
+        check(status(proposed) == "failed" and status(approved) == "failed", "the propose and approve COMMANDS fail")
+        fresh = plan_until_completed(host, GOOD)
+        host.command({"name": "CrescendarrImport", "downloadId": field(fresh, "download"), "planId": field(fresh, "planId") or "none"})
+        text = host.text()[start:]
+        note("ADMISSION " + " | ".join(re.findall(r"(?:WRITER_REFUSED|RECOVERY_REFUSED|IMPORT_REFUSED)[^\n]*", text))[:900])
+        check(state == "failed" and "RECOVERY_REFUSED" in text, "recovery refused with a corrupt marker")
+        check(text.count("WRITER_REFUSED command=propose") == 1 and text.count("WRITER_REFUSED command=approve") == 1,
+              "operator propose AND approve are refused by the journal admission (no bypass through operator actions)")
+        check("REGISTER_PLACED" not in text and "APPROVAL_APPLIED" not in text and "NATIVE_IMPORT" not in text, "no operator or import mutation ran")
+        check(files_state(library) == before and lane.view("after-admission") == frozen, "zero library and row change")
+
+        marker.write_bytes(original)
+        resolution = lane.op_root() / "resolution.json"
+        resolution.write_text("{}")
+        start = len(host.text())
+        fresh = plan_until_completed(host, GOOD)
+        host.command({"name": "CrescendarrImport", "downloadId": field(fresh, "download"), "planId": field(fresh, "planId") or "none"})
+        text = host.text()[start:]
+        note("FAKE_RESOLUTION " + (re.findall(r"IMPORT_REFUSED[^\n]*", text) or ["(none)"])[-1][:300])
+        check("IMPORT_REFUSED" in text and "operation-unreadable" in text and "NATIVE_IMPORT" not in text,
+              "a fake (invalid) resolution.json does NOT release the album block: everything stays blocked")
+        resolution.unlink()
+
+        allowed, token, _ = propose(host, op, "register-placed")
+        check(allowed and token, "with the genuine marker restored, register-placed is proposable")
+        result, text = approve(host, op, "register-placed", token)
+        note("RECOVERY " + host.wait_log(r"IMPORT_OUTCOME[^\n]*outcome=Completed[^\n]*").group(0))
+        check(result == "applied", "the approved registration completed the operation")
+        final = verify_consistent(lane, "after-admission-restore", [1], 2, [3])
+        host = replay_and_restart(lane, host, final, "after-replay")
+    finally:
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> None:
     lane = prepare(bin_dir, plugin, seeder, base, "twelve" if name.startswith("twelve") else "three")
     {
@@ -644,6 +699,7 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "twelve-postmove": lambda: lane_twelve_postmove(lane),
         "three-journal-removed": lambda: lane_journal_lost(lane, "removed"),
         "three-journal-replaced": lambda: lane_journal_lost(lane, "replaced"),
+        "three-journal-admission": lambda: lane_journal_admission(lane),
     }[name]()
     note(f"M18_LANE_COMPLETE {name}")
 

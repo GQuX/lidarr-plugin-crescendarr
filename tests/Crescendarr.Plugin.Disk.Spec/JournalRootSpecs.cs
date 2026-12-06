@@ -1,18 +1,26 @@
+using System.Text.Json;
 using NzbDrone.Core.Plugins.Crescendarr;
 
-// W1 first slice: the writer's journal root is read TYPED. Lost and unreadable stores block everything; only a store that
-// was never used may mean "nothing to recover". Writer prototype only (write-enabled stays NO-GO).
+// W1: the writer's journal store is read TYPED and STRICTLY. Lost and unreadable stores block everything; only a store
+// that was never used may mean "nothing to recover". Writer prototype only (write-enabled stays NO-GO).
 internal static class JournalRootSpecs
 {
+    private const string A = "a1111111-1111-4111-8111-11111111111a";
+    private const string B = "b2222222-2222-4222-8222-22222222222b";
+    private const string C = "c3333333-3333-4333-8333-33333333333c";
+
     public static (string Name, Action Test)[] All => new (string, Action)[]
     {
         ("W1 journal root: never used is the only 'nothing to recover'; a used store whose folder vanished is LOST and blocks", NeverUsedVersusLost),
-        ("W1 journal root: unreadable (permission, corrupt or foreign marker, file in place) blocks; legacy unmarked stores still list their operations", Unreadable),
-        ("W1 journal identity: an empty replacement or a substituted journal blocks; partial initialization and older stores complete safely", Identity),
-        ("W1 operation index: deleting ONE operation (folder or journal) is Lost; recording needs a present store; migration keeps the index", OperationIndex),
-        ("W1 crash states: every point of the initialization sequence reopens safely; an interrupted index write keeps the old index", CrashStates),
+        ("W1 journal identity: replacement, substitution, partial initialization, LOST MARKER with operations, legacy stores", Identity),
+        ("W1 strict records: missing/null fields, bad ids, unsupported schema, unknown fields, duplicates, truncation, size bounds", StrictRecords),
+        ("W1 operation index: deleting ONE operation (folder, operation record or journal) is Lost; ids must be UUIDs", OperationIndex),
+        ("W1 operation records: outcome, resolution, operation and review records must VALIDATE; existence proves nothing", Records),
+        ("W1 crash states: every point of the initialization sequence reopens safely; a torn marker blocks", CrashStates),
         ("W1 independent processes: initialize, index and loss are seen identically by separate restarted processes", IndependentProcesses),
-        ("W1 operator re-initialization: exact phrase and attestation; only on a blocked store; conservative refusals; archives, never deletes", Reinitialization),
+        ("W1 operator re-initialization: bound to the INSPECTED state; attested; conservative; archives, never deletes", Reinitialization),
+        ("W1 concurrency: simultaneous index updates in one process are all recorded exactly once", ConcurrentIndex),
+        ("W1 journal root: unreadable (permission, corrupt or foreign marker, file in place) blocks", Unreadable),
     };
 
     private static void Check(bool condition, string message)
@@ -35,6 +43,9 @@ internal static class JournalRootSpecs
         public string Root { get; }
         public string AppData { get; }
         public string Ops => JournalRoot.OpsFolder(Root);
+        public string Marker => JournalRoot.MarkerPath(AppData);
+
+        public JournalRootStatus Status => JournalRoot.Read(Root, AppData).Status;
 
         public void Dispose()
         {
@@ -50,151 +61,269 @@ internal static class JournalRootSpecs
         }
     }
 
+    /// <summary>A PUBLISHED operation: folder, a valid operation.json and the journal (as the executor writes them).</summary>
+    private static string Publish(Box box, string id, int albumId = 1)
+    {
+        var op = Path.Combine(box.Ops, id);
+        Directory.CreateDirectory(op);
+        File.WriteAllText(Path.Combine(op, "operation.json"), JsonSerializer.Serialize(new { operationId = id, planId = "plan-" + id, albumId }));
+        File.WriteAllText(Path.Combine(op, "journal.json"), "{}");
+        return op;
+    }
+
+    private static void WriteMarker(Box box, string json)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(box.Marker)!);
+        File.WriteAllText(box.Marker, json);
+    }
+
+    private static string RootJson(Box box) => JsonSerializer.Serialize(Path.GetFullPath(box.Root));
+
     private static void NeverUsedVersusLost()
     {
         using var box = new Box();
         var fresh = JournalRoot.Read(box.Root, box.AppData);
         Check(fresh.Status == JournalRootStatus.NeverUsed && !fresh.Blocks && fresh.Operations.Count == 0, "a never-used store: nothing to recover, nothing blocked");
-        Check(JournalRoot.MarkInUse(box.Root, box.AppData) && File.Exists(JournalRoot.MarkerPath(box.AppData)), "the marker is recorded before the first operation");
-        var refusedBeforeAnyOperation = JournalRoot.Read(box.Root, box.AppData);
-        Check(refusedBeforeAnyOperation.Status == JournalRootStatus.Present && !refusedBeforeAnyOperation.Blocks && refusedBeforeAnyOperation.Operations.Count == 0,
-            "marked, but the import was refused before any operation folder existed: present and empty, never lost (M18 three-guards regression)");
-        Directory.CreateDirectory(Path.Combine(box.Ops, "op-b"));
-        Directory.CreateDirectory(Path.Combine(box.Ops, "op-a"));
+        Check(JournalRoot.MarkInUse(box.Root, box.AppData) && File.Exists(box.Marker), "the marker is recorded before the first operation");
+        var empty = JournalRoot.Read(box.Root, box.AppData);
+        Check(empty.Status == JournalRootStatus.Present && empty.Operations.Count == 0, "marked, refused before any operation: present and empty, never lost (M18 three-guards regression)");
+        Publish(box, B);
+        Publish(box, A);
         var present = JournalRoot.Read(box.Root, box.AppData);
-        Check(present.Status == JournalRootStatus.Present && present.Operations.Select(Path.GetFileName).SequenceEqual(new[] { "op-a", "op-b" }), "a used store lists its operations in order");
+        Check(present.Status == JournalRootStatus.Present && present.Operations.Select(Path.GetFileName).SequenceEqual(new[] { A, B }), "a used store lists its operations in order");
         Check(JournalRoot.MarkInUse(box.Root, box.AppData), "marking again is harmless");
 
         Directory.Delete(Path.Combine(box.Root, "crescendarr"), recursive: true);   // the journal volume vanished
         var lost = JournalRoot.Read(box.Root, box.AppData);
         Check(lost.Status == JournalRootStatus.Lost && lost.Blocks && lost.Operations.Count == 0, "the folder is gone after use: LOST, blocking, never 'no operations'");
         Check(!JournalRoot.MarkInUse(box.Root, box.AppData), "a lost store is never silently re-marked: no new operation can start");
-        Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Lost, "a fresh read (a restarted process) still sees it lost");
     }
 
     private static void Identity()
     {
-        // An established journal on a remounted volume that now holds an EMPTY folder: never a new empty journal.
         using (var box = new Box())
         {
             Check(JournalRoot.MarkInUse(box.Root, box.AppData), "initialize");
-            var id = JournalRoot.Read(box.Root, box.AppData).StoreId;
-            Check(id != null && File.Exists(JournalRoot.IdentityPath(box.Root)), "the journal folder carries its identity");
+            Check(JournalRoot.Read(box.Root, box.AppData).StoreId is { } id && JournalRoot.IsStoreId(id), "the journal folder carries a 32-hex identity");
             Directory.Delete(box.Ops, recursive: true);
-            Directory.CreateDirectory(box.Ops);   // the replacement
+            Directory.CreateDirectory(box.Ops);   // an empty replacement
             var replaced = JournalRoot.Read(box.Root, box.AppData);
-            Check(replaced.Status == JournalRootStatus.Unreadable && replaced.Blocks && replaced.Why.Contains("replaced", StringComparison.Ordinal),
-                "an empty replacement folder is never a new empty journal: " + replaced.Why);
+            Check(replaced.Status == JournalRootStatus.Unreadable && replaced.Why.Contains("replaced", StringComparison.Ordinal), "an empty replacement is never a new journal: " + replaced.Why);
             Check(!JournalRoot.MarkInUse(box.Root, box.AppData) && !File.Exists(JournalRoot.IdentityPath(box.Root)), "and it is never silently initialized");
         }
 
-        // A different journal store substituted at the same path.
         using (var box = new Box())
         {
             JournalRoot.MarkInUse(box.Root, box.AppData);
             File.WriteAllText(JournalRoot.IdentityPath(box.Root), "{\"Schema\":1,\"StoreId\":\"" + new string('9', 32) + "\"}");
             var substituted = JournalRoot.Read(box.Root, box.AppData);
             Check(substituted.Status == JournalRootStatus.Unreadable && substituted.Why.Contains("substituted", StringComparison.Ordinal), "a substituted journal blocks: " + substituted.Why);
-            File.WriteAllText(JournalRoot.IdentityPath(box.Root), "{ corrupt");
-            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Unreadable, "a corrupt identity blocks");
         }
 
-        // Partial initialization: the identity was written, the process died before the marker.
+        // Partial initialization BEFORE any operation: identity written, process died before the marker.
         using (var box = new Box())
         {
             Directory.CreateDirectory(box.Ops);
             File.WriteAllText(JournalRoot.IdentityPath(box.Root), "{\"Schema\":1,\"StoreId\":\"" + new string('a', 32) + "\"}");
-            Directory.CreateDirectory(Path.Combine(box.Ops, "op-1"));
-            var partial = JournalRoot.Read(box.Root, box.AppData);
-            Check(partial.Status == JournalRootStatus.Present && partial.Operations.Count == 1, "partial initialization loses nothing: its operations stay listed");
-            Check(JournalRoot.MarkInUse(box.Root, box.AppData) && JournalRoot.Read(box.Root, box.AppData).StoreId == new string('a', 32), "the next use completes the marker with the folder's own id");
-            Directory.Delete(box.Ops, recursive: true);
-            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Lost, "once completed, losing the folder is detected");
+            Check(box.Status == JournalRootStatus.Present, "identity without marker and WITHOUT operations is incomplete initialization");
+            Check(JournalRoot.MarkInUse(box.Root, box.AppData) && JournalRoot.Read(box.Root, box.AppData).StoreId == new string('a', 32), "the next use completes the marker from the folder's id");
         }
 
-        // A store created before W1, and a marker from the first W1 slice (root only), are migrated on the next use.
+        // W1 review D: the AppData marker of an ESTABLISHED journal is lost (AppData lost or restored from an older backup,
+        // or another Lidarr instance). The operation index must never be rebuilt as empty.
         using (var box = new Box())
         {
-            Directory.CreateDirectory(Path.Combine(box.Ops, "op-old"));
-            Directory.CreateDirectory(Path.GetDirectoryName(JournalRoot.MarkerPath(box.AppData))!);
-            File.WriteAllText(JournalRoot.MarkerPath(box.AppData), "{\"Schema\":1,\"Root\":" + System.Text.Json.JsonSerializer.Serialize(Path.GetFullPath(box.Root)) + "}");
-            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Present, "an older marker without an id still reads the store");
-            Check(JournalRoot.MarkInUse(box.Root, box.AppData), "the next use migrates it");
-            var migrated = JournalRoot.Read(box.Root, box.AppData);
-            Check(migrated.Status == JournalRootStatus.Present && migrated.StoreId != null && migrated.Operations.Count == 1, "migrated: identity recorded, operations kept");
-            Directory.Delete(box.Ops, recursive: true);
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            Publish(box, A);
+            JournalRoot.RecordOperation(box.Root, box.AppData, A);
+            File.Delete(box.Marker);
+            var lostMarker = JournalRoot.Read(box.Root, box.AppData);
+            Check(lostMarker.Status == JournalRootStatus.Unreadable && lostMarker.Why.Contains("index cannot be trusted", StringComparison.Ordinal), "a lost marker with operations blocks: " + lostMarker.Why);
+            Check(!JournalRoot.MarkInUse(box.Root, box.AppData) && !File.Exists(box.Marker), "MarkInUse never recreates an empty index for it");
+            Check(!JournalRoot.RecordOperation(box.Root, box.AppData, B), "and nothing can be indexed");
+        }
+
+        // A pre-W1 store (operations, neither identity nor marker): never migrated implicitly.
+        using (var box = new Box())
+        {
+            Publish(box, A);
+            var legacy = JournalRoot.Read(box.Root, box.AppData);
+            Check(legacy.Status == JournalRootStatus.Unreadable && legacy.Why.Contains("before W1", StringComparison.Ordinal), "a legacy store blocks until migrated explicitly: " + legacy.Why);
+            Check(!JournalRoot.MarkInUse(box.Root, box.AppData), "no implicit migration");
+        }
+
+        // An EMPTY folder without identity or marker: initialization never got past the folder.
+        using (var box = new Box())
+        {
             Directory.CreateDirectory(box.Ops);
-            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Unreadable, "after migration an empty replacement is detected too");
+            Check(box.Status == JournalRootStatus.NeverUsed && JournalRoot.MarkInUse(box.Root, box.AppData), "an empty uninitialized folder initializes normally");
         }
     }
 
-    private static void Publish(Box box, string id)
+    private static void StrictRecords()
     {
-        Directory.CreateDirectory(Path.Combine(box.Ops, id));
-        File.WriteAllText(Path.Combine(box.Ops, id, "journal.json"), "{}");
+        void MarkerCase(string label, Func<Box, string> json)
+        {
+            using var box = new Box();
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            File.WriteAllText(box.Marker, json(box));
+            var read = JournalRoot.Read(box.Root, box.AppData);
+            Check(read.Status == JournalRootStatus.Unreadable && read.Blocks, $"marker {label}: blocks ({read.Status}: {read.Why})");
+            Check(!JournalRoot.MarkInUse(box.Root, box.AppData) && !JournalRoot.RecordOperation(box.Root, box.AppData, A), $"marker {label}: no operation can start or be indexed");
+        }
+
+        string Id(Box b) => JournalRoot.Read(b.Root, b.AppData).StoreId ?? new string('0', 32);
+        string Valid(Box b, string ops = "[]", string schema = "1", string extra = "") =>
+            "{\"Schema\":" + schema + ",\"Root\":" + RootJson(b) + ",\"StoreId\":\"" + Id(b) + "\",\"CreatedUtc\":\"2026-12-06T00:00:00Z\",\"Operations\":" + ops + extra + "}";
+
+        // Control: a hand-written valid marker reads Present.
+        using (var box = new Box())
+        {
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            File.WriteAllText(box.Marker, Valid(box));
+            Check(box.Status == JournalRootStatus.Present, "control: a valid hand-written marker is accepted");
+        }
+
+        MarkerCase("missing StoreId", b => "{\"Schema\":1,\"Root\":" + RootJson(b) + ",\"CreatedUtc\":\"2026-12-06T00:00:00Z\",\"Operations\":[]}");
+        MarkerCase("null StoreId", b => "{\"Schema\":1,\"Root\":" + RootJson(b) + ",\"StoreId\":null,\"CreatedUtc\":\"2026-12-06T00:00:00Z\",\"Operations\":[]}");
+        MarkerCase("uppercase StoreId", b => Valid(b).Replace(Id(b), Id(b).ToUpperInvariant()));
+        MarkerCase("missing Operations", b => "{\"Schema\":1,\"Root\":" + RootJson(b) + ",\"StoreId\":\"" + Id(b) + "\",\"CreatedUtc\":\"2026-12-06T00:00:00Z\"}");
+        MarkerCase("null Operations", b => Valid(b, "null"));
+        MarkerCase("unsupported schema 2", b => Valid(b, schema: "2"));
+        MarkerCase("schema as string", b => Valid(b, schema: "\"1\""));
+        MarkerCase("unknown field", b => Valid(b, extra: ",\"Owner\":\"someone\""));
+        MarkerCase("non-UUID operation id", b => Valid(b, "[\"op-1\"]"));
+        MarkerCase("path-escaping operation id", b => Valid(b, "[\"../a1111111-1111-4111-8111-11111111111a\"]"));
+        MarkerCase("uppercase UUID", b => Valid(b, "[\"" + A.ToUpperInvariant() + "\"]"));
+        MarkerCase("duplicate ids", b => Valid(b, "[\"" + A + "\",\"" + A + "\"]"));
+        MarkerCase("relative Root", b => Valid(b).Replace(RootJson(b), "\"root\""));
+        MarkerCase("truncated", b => Valid(b)[..40]);
+        MarkerCase("empty file", _ => string.Empty);
+        MarkerCase("array instead of object", _ => "[]");
+        MarkerCase("oversized (above 8 MiB)", b => Valid(b, extra: ",\"Pad\":\"" + new string('x', 8 * 1024 * 1024) + "\""));
+
+        void IdentityCase(string label, string json)
+        {
+            using var box = new Box();
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            File.WriteAllText(JournalRoot.IdentityPath(box.Root), json);
+            Check(box.Status == JournalRootStatus.Unreadable, $"identity {label}: blocks");
+        }
+
+        IdentityCase("missing StoreId", "{\"Schema\":1}");
+        IdentityCase("schema 0", "{\"Schema\":0,\"StoreId\":\"" + new string('a', 32) + "\"}");
+        IdentityCase("short StoreId", "{\"Schema\":1,\"StoreId\":\"abc\"}");
+        IdentityCase("unknown field", "{\"Schema\":1,\"StoreId\":\"" + new string('a', 32) + "\",\"X\":1}");
+        IdentityCase("oversized", "{\"Schema\":1,\"StoreId\":\"" + new string('a', 32) + "\",\"Pad\":\"" + new string('x', 5000) + "\"}");
+
+        // Foreign entries in the journal folder (confinement of operation ids).
+        using (var box = new Box())
+        {
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            Directory.CreateDirectory(Path.Combine(box.Ops, "not-an-operation"));
+            Check(box.Status == JournalRootStatus.Unreadable, "a non-UUID folder in the journal blocks");
+        }
     }
 
     private static void OperationIndex()
     {
         using var box = new Box();
-        Check(!JournalRoot.RecordOperation(box.Root, box.AppData, "op-x"), "nothing is recorded before the store is initialized");
-        Check(JournalRoot.MarkInUse(box.Root, box.AppData), "initialize");
-        Publish(box, "op-1");
-        Publish(box, "op-2");
-        Check(JournalRoot.RecordOperation(box.Root, box.AppData, "op-1") && JournalRoot.RecordOperation(box.Root, box.AppData, "op-2"), "record two operations");
-        Check(JournalRoot.RecordOperation(box.Root, box.AppData, "op-1"), "recording twice is idempotent");
+        Check(!JournalRoot.RecordOperation(box.Root, box.AppData, A), "nothing is recorded before the store is initialized");
+        JournalRoot.MarkInUse(box.Root, box.AppData);
+        Check(!JournalRoot.RecordOperation(box.Root, box.AppData, "op-1") && !JournalRoot.RecordOperation(box.Root, box.AppData, A.ToUpperInvariant()), "only canonical UUIDs are indexed");
+        var a = Publish(box, A);
+        var b = Publish(box, B);
+        var c = Publish(box, C);
+        Check(JournalRoot.RecordOperation(box.Root, box.AppData, A) && JournalRoot.RecordOperation(box.Root, box.AppData, B) && JournalRoot.RecordOperation(box.Root, box.AppData, C), "record");
+        Check(JournalRoot.RecordOperation(box.Root, box.AppData, A), "recording twice is idempotent");
         var present = JournalRoot.Read(box.Root, box.AppData);
-        Check(present.Status == JournalRootStatus.Present && present.Operations.Count == 2, "both listed");
+        Check(present.Status == JournalRootStatus.Present && present.Indexed.SetEquals(new[] { A, B, C }), "all three indexed");
 
-        File.Delete(Path.Combine(box.Ops, "op-2", "journal.json"));
-        var noJournal = JournalRoot.Read(box.Root, box.AppData);
-        Check(noJournal.Status == JournalRootStatus.Lost && noJournal.Blocks && noJournal.Why.Contains("op-2", StringComparison.Ordinal) && noJournal.Operations.Count == 0,
-            "an indexed operation without its journal is LOST (never Unpublished): " + noJournal.Why);
-        Directory.Delete(Path.Combine(box.Ops, "op-2"), recursive: true);
-        var gone = JournalRoot.Read(box.Root, box.AppData);
-        Check(gone.Status == JournalRootStatus.Lost && gone.Why.Contains("op-2", StringComparison.Ordinal), "an indexed operation whose folder was deleted is LOST: " + gone.Why);
-        Check(!JournalRoot.MarkInUse(box.Root, box.AppData) && !JournalRoot.RecordOperation(box.Root, box.AppData, "op-3"), "no new operation while one is lost");
+        File.Delete(Path.Combine(c, "operation.json"));
+        var noMeta = JournalRoot.Read(box.Root, box.AppData);
+        Check(noMeta.Status == JournalRootStatus.Lost && noMeta.Why.Contains(C, StringComparison.Ordinal) && noMeta.Why.Contains("operation record", StringComparison.Ordinal), "an indexed operation without its operation record is LOST: " + noMeta.Why);
+        File.WriteAllText(Path.Combine(c, "operation.json"), JsonSerializer.Serialize(new { operationId = C, planId = "p", albumId = 1 }));
+        File.Delete(Path.Combine(b, "journal.json"));
+        Check(box.Status == JournalRootStatus.Lost, "an indexed operation without its journal is LOST (never Unpublished)");
+        Directory.Delete(b, recursive: true);
+        Check(box.Status == JournalRootStatus.Lost, "an indexed operation whose folder was deleted is LOST");
+        Check(!JournalRoot.MarkInUse(box.Root, box.AppData) && !JournalRoot.RecordOperation(box.Root, box.AppData, Guid.NewGuid().ToString("D")), "no new operation while one is lost");
+    }
 
-        // A first-slice marker (root only) with operations on disk: migration records the identity and keeps any index.
-        using var old = new Box();
-        Publish(old, "op-a");
-        Directory.CreateDirectory(Path.GetDirectoryName(JournalRoot.MarkerPath(old.AppData))!);
-        File.WriteAllText(JournalRoot.MarkerPath(old.AppData), "{\"Schema\":1,\"Root\":" + System.Text.Json.JsonSerializer.Serialize(Path.GetFullPath(old.Root)) + ",\"Operations\":[\"op-a\"]}");
-        Check(JournalRoot.MarkInUse(old.Root, old.AppData), "migrate");
-        Directory.Delete(Path.Combine(old.Ops, "op-a"), recursive: true);
-        Check(JournalRoot.Read(old.Root, old.AppData).Status == JournalRootStatus.Lost, "the migrated marker kept its index");
+    private static void Records()
+    {
+        using var box = new Box();
+        JournalRoot.MarkInUse(box.Root, box.AppData);
+        var op = Publish(box, A, albumId: 7);
+        Check(OperationRecords.Operation(op, out var album, out _) == RecordState.Valid && album == 7, "a valid operation record names its album");
+        Check(OperationRecords.Outcome(op, out _, out _) == RecordState.Absent && OperationRecords.Resolution(op, out _) == RecordState.Absent, "absent records are Absent");
+
+        RecordState Outcome(object value)
+        {
+            File.WriteAllText(Path.Combine(op, "outcome.json"), JsonSerializer.Serialize(value));
+            return OperationRecords.Outcome(op, out _, out _);
+        }
+
+        Check(Outcome(new { operationId = A, outcome = "Completed", operationComplete = true, downloadSettled = false, utc = "2026-12-06T00:00:00Z" }) == RecordState.Valid, "control: a valid outcome");
+        Check(Outcome(new { outcome = "Completed", operationComplete = true, downloadSettled = false, utc = "2026-12-06T00:00:00Z" }) == RecordState.Invalid, "an outcome without operationId is invalid");
+        Check(Outcome(new { operationId = B, outcome = "Completed", operationComplete = true, downloadSettled = false, utc = "2026-12-06T00:00:00Z" }) == RecordState.Invalid, "an outcome naming another operation is invalid");
+        Check(Outcome(new { operationId = A, outcome = (string?)null, operationComplete = true, downloadSettled = false, utc = "2026-12-06T00:00:00Z" }) == RecordState.Invalid, "a null outcome is invalid");
+        Check(Outcome(new { operationId = A, outcome = "Completed", operationComplete = false, downloadSettled = false, utc = "2026-12-06T00:00:00Z" }) == RecordState.Invalid, "operationComplete contradicting the outcome is invalid");
+        Check(Outcome(new { operationId = A, outcome = "Done", operationComplete = false, downloadSettled = false, utc = "2026-12-06T00:00:00Z" }) == RecordState.Invalid, "an unknown outcome is invalid");
+        Check(Outcome(new { operationId = A, outcome = "Completed", operationComplete = true, downloadSettled = true, utc = "2026-12-06T00:00:00Z" }) == RecordState.Invalid, "a settlement claim is invalid");
+        File.WriteAllText(Path.Combine(op, "outcome.json"), "{\"operationId\":\"" + A + "\",\"outco");
+        Check(OperationRecords.Outcome(op, out _, out _) == RecordState.Invalid, "a truncated outcome is invalid");
+        File.Delete(Path.Combine(op, "outcome.json"));
+
+        RecordState Resolution(object value)
+        {
+            File.WriteAllText(Path.Combine(op, "resolution.json"), JsonSerializer.Serialize(value));
+            return OperationRecords.Resolution(op, out _);
+        }
+
+        Check(Resolution(new { resolvedBy = "operator", operationId = A, journalGeneration = 4, snapshotDigest = "d", importCompleted = false, downloadSettled = false }) == RecordState.Valid, "control: a valid resolution");
+        Check(Resolution(new { }) == RecordState.Invalid, "an empty resolution never releases the album block");
+        Check(Resolution(new { resolvedBy = "operator", operationId = B, journalGeneration = 4, snapshotDigest = "d", importCompleted = false, downloadSettled = false }) == RecordState.Invalid, "a resolution naming another operation is invalid");
+        Check(Resolution(new { resolvedBy = "operator", operationId = A, journalGeneration = 4, snapshotDigest = "", importCompleted = false, downloadSettled = false }) == RecordState.Invalid, "a resolution without digest is invalid");
+        File.Delete(Path.Combine(op, "resolution.json"));
+
+        File.WriteAllText(Path.Combine(op, "operation.json"), JsonSerializer.Serialize(new { operationId = A, planId = "p", albumId = (int?)null }));
+        Check(OperationRecords.Operation(op, out _, out _) == RecordState.Invalid, "an operation record with a null album is invalid");
+        File.WriteAllText(Path.Combine(op, "operation.json"), JsonSerializer.Serialize(new { operationId = B, planId = "p", albumId = 7 }));
+        Check(OperationRecords.Operation(op, out _, out _) == RecordState.Invalid, "an operation record naming another operation is invalid");
+        File.WriteAllText(Path.Combine(op, "review.json"), "{\"status\":\"Whatever\"}");
+        Check(OperationRecords.Review(op, out _, out _) == RecordState.Invalid, "an unknown review status is invalid");
     }
 
     private static void CrashStates()
     {
-        // Crash after the folder, before the identity: no marker, folder without identity (reads like a pre-W1 store).
-        using (var box = new Box())
-        {
-            Directory.CreateDirectory(box.Ops);
-            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Present, "folder-only reopens");
-            Check(JournalRoot.MarkInUse(box.Root, box.AppData) && JournalRoot.Read(box.Root, box.AppData).StoreId != null, "and completes");
-        }
-
-        // Crash leaving a temporary file from an interrupted durable write of the marker: the old marker stays authoritative.
         using (var box = new Box())
         {
             JournalRoot.MarkInUse(box.Root, box.AppData);
-            Publish(box, "op-1");
-            JournalRoot.RecordOperation(box.Root, box.AppData, "op-1");
-            var before = File.ReadAllText(JournalRoot.MarkerPath(box.AppData));
-            File.WriteAllText(JournalRoot.MarkerPath(box.AppData) + ".tmp-crash", "{ torn");
-            Check(File.ReadAllText(JournalRoot.MarkerPath(box.AppData)) == before && JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Present,
-                "a leftover partial write does not change the marker");
-            Directory.Delete(Path.Combine(box.Ops, "op-1"), recursive: true);
-            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Lost, "and the recorded index still protects the operation");
+            Publish(box, A);
+            JournalRoot.RecordOperation(box.Root, box.AppData, A);
+            var before = File.ReadAllText(box.Marker);
+            File.WriteAllText(box.Marker + ".tmp-crash", "{ torn");
+            Check(File.ReadAllText(box.Marker) == before && box.Status == JournalRootStatus.Present, "a leftover partial write does not change the marker");
+            Directory.Delete(Path.Combine(box.Ops, A), recursive: true);
+            Check(box.Status == JournalRootStatus.Lost, "and the recorded index still protects the operation");
         }
 
-        // A torn marker itself (should a durable write ever be bypassed): unreadable, blocking, never re-initialized.
         using (var box = new Box())
         {
             JournalRoot.MarkInUse(box.Root, box.AppData);
-            File.WriteAllText(JournalRoot.MarkerPath(box.AppData), "{\"Schema\":1,\"Ro");
-            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Unreadable && !JournalRoot.MarkInUse(box.Root, box.AppData), "a torn marker blocks and is never overwritten");
+            File.WriteAllText(box.Marker, "{\"Schema\":1,\"Ro");
+            Check(box.Status == JournalRootStatus.Unreadable && !JournalRoot.MarkInUse(box.Root, box.AppData), "a torn marker blocks and is never overwritten");
+        }
+
+        // Published but not yet indexed (crash between publication and indexing): present, and indexable on the next run.
+        using (var box = new Box())
+        {
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            Publish(box, A);
+            var read = JournalRoot.Read(box.Root, box.AppData);
+            Check(read.Status == JournalRootStatus.Present && !read.Indexed.Contains(A) && read.Operations.Count == 1, "an unindexed published operation is still listed");
+            Check(JournalRoot.RecordOperation(box.Root, box.AppData, A) && JournalRoot.Read(box.Root, box.AppData).Indexed.Contains(A), "the next journal run indexes it before any destructive step");
         }
     }
 
@@ -229,37 +358,43 @@ internal static class JournalRootSpecs
         using var box = new Box();
         Check(Child("read", box) == "NeverUsed", "fresh process: never used");
         Check(Child("mark", box) == "True", "process A initializes");
-        Publish(box, "op-1");
-        Check(Child("record", box, "op-1") == "True", "process B records an operation");
+        Publish(box, A);
+        Check(Child("record", box, A) == "True", "process B records an operation");
         Check(Child("read", box) == "Present", "process C reopens it");
-        Directory.Delete(Path.Combine(box.Ops, "op-1"), recursive: true);
+        Directory.Delete(Path.Combine(box.Ops, A), recursive: true);
         Check(Child("read", box) == "Lost" && Child("mark", box) == "False", "process D sees the deleted operation as lost and starts nothing");
-        Directory.Delete(box.Ops, recursive: true);
-        Directory.CreateDirectory(box.Ops);
-        Check(Child("read", box) == "Unreadable" && Child("mark", box) == "False", "process E sees an empty replacement and never initializes it");
+        File.Delete(box.Marker);
+        Publish(box, B);
+        Check(Child("read", box) == "Unreadable" && Child("mark", box) == "False", "process E sees operations without a marker and never rebuilds an empty index");
     }
 
     private static void Reinitialization()
     {
         const string Attest = "operator verified every album of the library on 2026-12-06";
-        // Refusals: wrong phrase, short attestation, a healthy store.
+
         using (var box = new Box())
         {
             JournalRoot.MarkInUse(box.Root, box.AppData);
-            var phrase = JournalRoot.ReinitializePhrase(box.Root);
-            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, phrase, Attest).Done, "a Present store is never re-initialized");
+            Check(JournalRoot.ReinitializeConfirmation(box.Root, box.AppData) == null, "a healthy store offers no re-initialization");
+            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, "REINITIALIZE JOURNAL " + Path.GetFullPath(box.Root), Attest).Done, "a Present store is never re-initialized");
             Directory.Delete(box.Ops, recursive: true);
-            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, "REINITIALIZE JOURNAL", Attest).Done, "the phrase must name the root exactly");
+            var phrase = JournalRoot.ReinitializeConfirmation(box.Root, box.AppData)!;
+            Check(phrase.StartsWith("REINITIALIZE JOURNAL " + Path.GetFullPath(box.Root) + " ", StringComparison.Ordinal), "the confirmation names the root and a state token");
+            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, "REINITIALIZE JOURNAL " + Path.GetFullPath(box.Root), Attest).Done, "a root-only phrase is refused (not bound to the state)");
             Check(!JournalRoot.Reinitialize(box.Root, box.AppData, phrase, "ok").Done, "an attestation is required");
-            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Lost, "refusals change nothing");
 
-            // Lost folder: re-initialized with a NEW identity; the old marker is archived with the attestation.
-            var (done, why) = JournalRoot.Reinitialize(box.Root, box.AppData, phrase, Attest);
-            var after = JournalRoot.Read(box.Root, box.AppData);
-            var archives = Directory.GetFiles(Path.GetDirectoryName(JournalRoot.MarkerPath(box.AppData))!, "journal-store.reinitialized-*.json");
-            Check(done && after.Status == JournalRootStatus.Present && archives.Length == 1 && File.ReadAllText(archives[0]).Contains("verified every album", StringComparison.Ordinal),
-                "a lost store is re-initialized and the attestation archived: " + why);
-            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, phrase, Attest).Done, "and a second attempt is refused (store is Present again)");
+            // The state changes between inspection and approval: the old confirmation no longer applies.
+            var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(box.Marker))!;
+            node["Operations"] = new System.Text.Json.Nodes.JsonArray(A);
+            File.WriteAllText(box.Marker, node.ToJsonString());
+            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, phrase, Attest).Done, "a confirmation for an earlier inspected state is refused");
+            Check(box.Status == JournalRootStatus.Lost, "refusals change nothing");
+
+            var fresh = JournalRoot.ReinitializeConfirmation(box.Root, box.AppData)!;
+            var (done, why) = JournalRoot.Reinitialize(box.Root, box.AppData, fresh, Attest);
+            var archives = Directory.GetFiles(Path.GetDirectoryName(box.Marker)!, "journal-store.reinitialized-*.json");
+            Check(done && box.Status == JournalRootStatus.Present && archives.Length == 1 && File.ReadAllText(archives[0]).Contains("verified every album", StringComparison.Ordinal),
+                "a lost store is re-initialized with the CURRENT confirmation, attestation archived: " + why);
         }
 
         // One lost operation: identity kept, the surviving operation stays indexed, the lost id is acknowledged.
@@ -267,31 +402,70 @@ internal static class JournalRootSpecs
         {
             JournalRoot.MarkInUse(box.Root, box.AppData);
             var id = JournalRoot.Read(box.Root, box.AppData).StoreId;
-            Publish(box, "op-1");
-            Publish(box, "op-2");
-            JournalRoot.RecordOperation(box.Root, box.AppData, "op-1");
-            JournalRoot.RecordOperation(box.Root, box.AppData, "op-2");
-            Directory.Delete(Path.Combine(box.Ops, "op-2"), recursive: true);
-            var (done, why) = JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializePhrase(box.Root), Attest);
-            Check(done && why.Contains("[op-2]", StringComparison.Ordinal) && JournalRoot.Read(box.Root, box.AppData).StoreId == id, "identity kept; op-2 acknowledged: " + why);
-            Directory.Delete(Path.Combine(box.Ops, "op-1"), recursive: true);
-            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Lost, "the surviving operation is still protected by the index");
+            Publish(box, A);
+            Publish(box, B);
+            JournalRoot.RecordOperation(box.Root, box.AppData, A);
+            JournalRoot.RecordOperation(box.Root, box.AppData, B);
+            Directory.Delete(Path.Combine(box.Ops, B), recursive: true);
+            var (done, why) = JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializeConfirmation(box.Root, box.AppData)!, Attest);
+            Check(done && why.Contains($"[{B}]", StringComparison.Ordinal) && JournalRoot.Read(box.Root, box.AppData).StoreId == id, "identity kept; the lost operation acknowledged: " + why);
+            Directory.Delete(Path.Combine(box.Ops, A), recursive: true);
+            Check(box.Status == JournalRootStatus.Lost, "the surviving operation is still protected by the index");
         }
 
-        // Conservative refusals: a substituted journal, and an unidentified folder that is not empty, must be moved aside.
+        // A lost marker with operations: re-initialization keeps the identity and indexes every PROVABLE operation.
+        using (var box = new Box())
+        {
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            var id = JournalRoot.Read(box.Root, box.AppData).StoreId;
+            Publish(box, A);
+            Directory.CreateDirectory(Path.Combine(box.Ops, B));   // unpublished (no records)
+            File.Delete(box.Marker);
+            var (done, why) = JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializeConfirmation(box.Root, box.AppData)!, Attest);
+            var after = JournalRoot.Read(box.Root, box.AppData);
+            Check(done && after.StoreId == id && after.Indexed.SetEquals(new[] { A }), "lost marker: identity kept, provable operations re-indexed: " + why);
+            var archive = File.ReadAllText(Directory.GetFiles(Path.GetDirectoryName(box.Marker)!, "journal-store.reinitialized-*.json").Single());
+            Check(archive.Contains("cannot be known", StringComparison.Ordinal), "the archive states that earlier losses cannot be known");
+        }
+
+        // Legacy store: explicit migration indexes its provable operations.
+        using (var box = new Box())
+        {
+            Publish(box, A);
+            Check(JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializeConfirmation(box.Root, box.AppData)!, Attest).Done &&
+                  JournalRoot.Read(box.Root, box.AppData).Indexed.SetEquals(new[] { A }), "a legacy store is migrated only explicitly, indexing its operations");
+        }
+
+        // Conservative refusals: a substituted journal and foreign entries are never overwritten or deleted.
         using (var box = new Box())
         {
             JournalRoot.MarkInUse(box.Root, box.AppData);
             File.WriteAllText(JournalRoot.IdentityPath(box.Root), "{\"Schema\":1,\"StoreId\":\"" + new string('7', 32) + "\"}");
-            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializePhrase(box.Root), Attest).Done && File.Exists(JournalRoot.IdentityPath(box.Root)),
+            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializeConfirmation(box.Root, box.AppData)!, Attest).Done && File.Exists(JournalRoot.IdentityPath(box.Root)),
                 "a substituted journal is refused and left in place");
-            File.Delete(JournalRoot.IdentityPath(box.Root));
-            Directory.CreateDirectory(Path.Combine(box.Ops, "op-unknown"));
-            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializePhrase(box.Root), Attest).Done && Directory.Exists(Path.Combine(box.Ops, "op-unknown")),
-                "an unidentified, non-empty journal folder is refused and nothing is deleted");
-            Directory.Delete(Path.Combine(box.Ops, "op-unknown"));
-            Check(JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializePhrase(box.Root), Attest).Done, "an EMPTY replacement folder can be re-initialized explicitly");
         }
+
+        using (var box = new Box())
+        {
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            Directory.CreateDirectory(Path.Combine(box.Ops, "unknown-thing"));
+            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializeConfirmation(box.Root, box.AppData)!, Attest).Done && Directory.Exists(Path.Combine(box.Ops, "unknown-thing")),
+                "foreign entries are refused and nothing is deleted");
+        }
+    }
+
+    private static void ConcurrentIndex()
+    {
+        using var box = new Box();
+        JournalRoot.MarkInUse(box.Root, box.AppData);
+        var ids = Enumerable.Range(0, 24).Select(_ => Guid.NewGuid().ToString("D")).ToList();
+        foreach (var id in ids) Publish(box, id);
+        var results = new bool[ids.Count];
+        Parallel.For(0, ids.Count, new ParallelOptions { MaxDegreeOfParallelism = 8 }, i => results[i] = JournalRoot.RecordOperation(box.Root, box.AppData, ids[i]));
+        var read = JournalRoot.Read(box.Root, box.AppData);
+        Check(results.All(r => r) && read.Indexed.SetEquals(ids), $"all {ids.Count} concurrent index updates recorded (got {read.Indexed.Count})");
+        var marker = JsonDocument.Parse(File.ReadAllText(box.Marker)).RootElement.GetProperty("Operations");
+        Check(marker.GetArrayLength() == ids.Count, "each exactly once");
     }
 
     private static void Unreadable()
@@ -300,36 +474,21 @@ internal static class JournalRootSpecs
         {
             JournalRoot.MarkInUse(Path.Combine(box.Base, "another-root"), box.AppData);
             Directory.CreateDirectory(box.Ops);
-            var foreign = JournalRoot.Read(box.Root, box.AppData);
-            Check(foreign.Status == JournalRootStatus.Unreadable && foreign.Blocks, "a marker naming another root blocks (root changed or substituted): " + foreign.Why);
-        }
-
-        using (var box = new Box())
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(JournalRoot.MarkerPath(box.AppData))!);
-            File.WriteAllText(JournalRoot.MarkerPath(box.AppData), "{ corrupt");
-            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Unreadable, "a corrupt marker blocks");
+            Check(box.Status == JournalRootStatus.Unreadable, "a marker naming another root blocks (root changed or substituted)");
         }
 
         using (var box = new Box())
         {
             Directory.CreateDirectory(Path.Combine(box.Root, "crescendarr"));
             File.WriteAllText(box.Ops, "not a folder");
-            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Unreadable, "a file where the journal folder should be blocks");
-        }
-
-        using (var box = new Box())
-        {
-            Directory.CreateDirectory(Path.Combine(box.Ops, "op-legacy"));
-            var legacy = JournalRoot.Read(box.Root, box.AppData);
-            Check(legacy.Status == JournalRootStatus.Present && legacy.Operations.Count == 1, "a store created before W1 (no marker) still lists its operations");
+            Check(box.Status == JournalRootStatus.Unreadable, "a file where the journal folder should be blocks");
         }
 
         if (OperatingSystem.IsLinux() && Environment.UserName != "root")
         {
             using var box = new Box();
             JournalRoot.MarkInUse(box.Root, box.AppData);
-            Directory.CreateDirectory(Path.Combine(box.Ops, "op-1"));
+            Publish(box, A);
             File.SetUnixFileMode(Path.Combine(box.Root, "crescendarr"), UnixFileMode.None);
             var denied = JournalRoot.Read(box.Root, box.AppData);
             Check(denied.Status == JournalRootStatus.Unreadable && denied.Blocks, "a permission error is UNREADABLE (blocking), never 'no operations': " + denied.Why);

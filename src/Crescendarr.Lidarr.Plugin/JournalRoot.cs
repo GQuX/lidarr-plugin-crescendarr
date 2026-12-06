@@ -1,31 +1,34 @@
 // W1 (writer milestone, design docs/architecture/writer-w1-journal-root-and-72-plan.md). Writer prototype only:
 // write-enabled stays NO-GO and nothing here is in the audit-only build.
 //
-// The journal root (<root>/crescendarr/ops) used to be read with Directory.Exists/GetDirectories: a missing, unmounted or
-// unreadable folder looked exactly like "no operations", so recovery reported nothing to recover, album blocks were lifted
-// and health showed nothing. Now the journal store has a DURABLE IDENTITY, following the #81 persistent-store lifecycle:
-//   - INITIALIZE (first use only): create the journal folder, write its identity ops/store.json {StoreId} into it, then
-//     record the same id in a MARKER in Lidarr's AppData (crescendarr-writer/journal-store.json {Root, StoreId}). The
-//     marker lives in a different place from the journal root on purpose: it outlives a vanished journal volume.
+// The journal store (<root>/crescendarr/ops) has a DURABLE IDENTITY, following the #81 persistent-store lifecycle:
+//   - INITIALIZE (first use only): create the journal folder, write its identity ops/store.json {Schema, StoreId}, then
+//     record the same id in a MARKER in Lidarr's AppData (crescendarr-writer/journal-store.json {Schema, Root, StoreId,
+//     CreatedUtc, Operations}). The marker lives in a different place from the journal root on purpose: it outlives a
+//     vanished journal volume, and the journal outlives a lost AppData.
 //   - REOPEN (every later use): the folder, its identity and the marker must exist and AGREE. Nothing is created.
+//   - Records are parsed STRICTLY (W1 review A): exact schema version, required non-null fields, a 32-hex store id,
+//     canonical lowercase UUID operation ids, no duplicates, no unknown fields, bounded record sizes. Anything else is
+//     Unreadable. Operation folders must be UUID-named real directories (no links) inside the journal folder.
 //   - Read is TYPED:
-//       NeverUsed   no marker and no folder: a healthy new installation (it may be initialized);
-//       Present     the folder and its identity agree with the marker (its operations are listed);
-//       Lost        the marker exists, but the folder is gone (a vanished, unmounted or replaced volume);
-//       Unreadable  any I/O or permission error; a corrupt marker or identity; a marker naming another root; a folder
-//                   WITHOUT the identity the marker expects (an empty replacement); a DIFFERENT identity (a substituted
-//                   journal); a file where the folder should be.
-//     Lost and Unreadable block every writer action (recovery, imports, cycles; health shows an error). They are never
-//     "nothing to do", and an established journal can never silently become a new empty one.
-//   - Partial initialization (crash between the identity and the marker): the folder has an identity but there is no
-//     marker. It reads Present (no information was lost) and the next MarkInUse completes the marker from the folder's id.
-//   - Stores created before W1 (a folder without identity, no marker) read Present and are migrated on the next use.
+//       NeverUsed   no marker, and no journal folder (or an empty one: initialization never got past the folder);
+//       Present     identity and marker agree, every indexed operation still has its folder, operation.json and journal;
+//                   or initialization stopped after the identity (marker absent) BEFORE any operation existed;
+//       Lost        the marker exists but the journal folder is gone, or an indexed operation (folder, operation.json or
+//                   journal.json) is gone;
+//       Unreadable  I/O or permission errors; corrupt, foreign or unsupported records; a marker naming another root; a
+//                   folder WITHOUT the identity the marker expects (an empty replacement); a DIFFERENT identity (a
+//                   substituted journal); an identity WITH operations but no marker (AppData lost, restored from an older
+//                   backup, or another Lidarr instance: the index cannot be trusted, W1 review D); operations but neither
+//                   identity nor marker (a pre-W1 store: migrated only by the explicit operator re-initialization).
+//     Lost and Unreadable block every writer action. They are never "nothing to do", and an established journal or index
+//     is never silently rebuilt as new or empty.
 //   - OPERATION INDEX (append-only, in the marker): every operation id is recorded right after its write-ahead journal is
-//     published and before its first destructive step. Operation folders are never deleted by the writer, so an indexed
-//     operation whose folder or journal.json is gone is LOST (selective deletion of one operation, which the store id
-//     alone cannot detect). A crash between publication and indexing leaves an unindexed but present operation, which
-//     recovery handles as before.
-// Operator re-initialization after a loss is explicit and documented (design part A); this code never does it.
+//     published and before any destructive step; every journal run (import, recovery, operator approval) re-ensures it.
+//     Operation folders are never deleted by the writer. Marker updates are serialized in this process; cross-process
+//     exclusion is the job of the writer reservation (docs/architecture/writer-ownership.md).
+//   - Operator re-initialization (explicit, attested, bound to the inspected state): see Reinitialize.
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -37,6 +40,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
         /// <summary>True when no writer action may proceed: the journal store cannot be trusted to show every operation.</summary>
         public bool Blocks => Status is JournalRootStatus.Lost or JournalRootStatus.Unreadable;
+
+        /// <summary>Operation ids recorded in the index (a subset of, or equal to, the listed operation folders).</summary>
+        public IReadOnlySet<string> Indexed { get; init; } = new HashSet<string>(StringComparer.Ordinal);
     }
 
     public static class JournalRoot
@@ -44,21 +50,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public const string MarkerFolder = "crescendarr-writer";
         public const string MarkerName = "journal-store.json";
         public const string IdentityName = "store.json";
+        public const int Schema = 1;
+        public const long MaxIdentityBytes = 4 * 1024;
+        public const long MaxMarkerBytes = 8 * 1024 * 1024;
+        public const int MaxOperations = 100_000;
 
-        private sealed class Marker
-        {
-            public int Schema { get; set; }
-            public string Root { get; set; } = string.Empty;
-            public string StoreId { get; set; } = string.Empty;
-            public DateTime CreatedUtc { get; set; }
-            public List<string> Operations { get; set; } = new List<string>();
-        }
+        private static readonly object MarkerSync = new object();
 
-        private sealed class Identity
-        {
-            public int Schema { get; set; }
-            public string StoreId { get; set; } = string.Empty;
-        }
+        private sealed record Marker(string Root, string StoreId, DateTime CreatedUtc, List<string> Operations);
 
         public static string OpsFolder(string root) => Path.Combine(root, "crescendarr", "ops");
 
@@ -66,77 +65,118 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public static string IdentityPath(string root) => Path.Combine(OpsFolder(root), IdentityName);
 
+        public static bool IsStoreId(string? value) => value is { Length: 32 } && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+
+        public static bool IsOperationId(string? value) =>
+            value is { Length: 36 } && Guid.TryParseExact(value, "D", out var parsed) && parsed.ToString("D") == value;
+
         /// <summary>The journal root's state for <paramref name="root"/>, judged against the marker in <paramref name="appData"/>.</summary>
-        public static JournalRootRead Read(string root, string appData)
+        public static JournalRootRead Read(string root, string appData) => Inspect(root, appData).Read;
+
+        private sealed record Inspection(JournalRootRead Read, Marker? Marker, string? IdentityId, string? RawMarker, string? RawIdentity, IReadOnlyList<string> Folders);
+
+        private static Inspection Inspect(string root, string appData)
         {
             var ops = OpsFolder(root);
             var markerPath = MarkerPath(appData);
-            var marker = Disk.Probe(markerPath);
+            var markerState = Disk.Probe(markerPath);
             var folder = Disk.Probe(ops);
-            if (marker == Disk.PathState.Error || folder == Disk.PathState.Error)
-                return Blocked(JournalRootStatus.Unreadable, "the journal store or its marker cannot be examined (I/O error, stale mount or permission)");
-            if (marker == Disk.PathState.Directory) return Blocked(JournalRootStatus.Unreadable, "the journal store marker is a folder");
-            if (folder == Disk.PathState.File) return Blocked(JournalRootStatus.Unreadable, "the journal store path is a file");
+            Inspection Fail(JournalRootStatus status, string why, Marker? m = null, string? id = null, string? rawM = null, string? rawI = null, IReadOnlyList<string>? folders = null) =>
+                new Inspection(Blocked(status, why), m, id, rawM, rawI, folders ?? Array.Empty<string>());
 
-            Marker? marked = null;
-            if (marker == Disk.PathState.File)
+            if (markerState == Disk.PathState.Error || folder == Disk.PathState.Error)
+                return Fail(JournalRootStatus.Unreadable, "the journal store or its marker cannot be examined (I/O error, stale mount or permission)");
+            if (markerState == Disk.PathState.Directory) return Fail(JournalRootStatus.Unreadable, "the journal store marker is a folder");
+            if (folder == Disk.PathState.File) return Fail(JournalRootStatus.Unreadable, "the journal store path is a file");
+
+            Marker? marker = null;
+            string? rawMarker = null;
+            if (markerState == Disk.PathState.File)
             {
-                if (!TryReadJson(markerPath, out marked, out var why) || marked == null)
-                    return Blocked(JournalRootStatus.Unreadable, "the journal store marker is unreadable: " + why);
-                if (!string.Equals(marked.Root, Path.GetFullPath(root), StringComparison.Ordinal))
-                    return Blocked(JournalRootStatus.Unreadable, $"the journal store marker names another root ({marked.Root}): the configured root changed or was substituted");
+                if (!TryReadBounded(markerPath, MaxMarkerBytes, out rawMarker, out var why) || !TryParseMarker(rawMarker!, out marker, out why))
+                    return Fail(JournalRootStatus.Unreadable, "the journal store marker is unreadable or invalid: " + why, rawM: rawMarker);
+                if (!string.Equals(marker!.Root, Path.GetFullPath(root), StringComparison.Ordinal))
+                    return Fail(JournalRootStatus.Unreadable, $"the journal store marker names another root ({marker.Root}): the configured root changed or was substituted", marker, rawM: rawMarker);
                 if (folder == Disk.PathState.Absent)
-                    return Blocked(JournalRootStatus.Lost, "the journal store was in use but its folder is gone (a vanished, unmounted or replaced volume): interrupted operations may exist");
+                    return Fail(JournalRootStatus.Lost, "the journal store was in use but its folder is gone (a vanished, unmounted or replaced volume): interrupted operations may exist", marker, rawM: rawMarker);
             }
 
             if (folder == Disk.PathState.Absent)
-                return new JournalRootRead(JournalRootStatus.NeverUsed, Array.Empty<string>(), "no operation has ever been started for this root");
+                return new Inspection(new JournalRootRead(JournalRootStatus.NeverUsed, Array.Empty<string>(), "no operation has ever been started for this root"), null, null, null, null, Array.Empty<string>());
 
-            // The folder exists. Its identity must agree with the marker (when either exists).
-            Identity? identity = null;
+            if (Disk.HasLinkInChain(ops, root)) return Fail(JournalRootStatus.Unreadable, "the journal folder is reached through a link", marker, rawM: rawMarker);
+
+            // Operation folders: UUID-named real directories only.
+            List<string> folders;
+            try
+            {
+                folders = Directory.GetDirectories(ops).Select(Path.GetFileName).OrderBy(n => n, StringComparer.Ordinal).ToList()!;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return Fail(JournalRootStatus.Unreadable, "the journal store cannot be listed: " + error.GetType().Name, marker, rawM: rawMarker);
+            }
+
+            foreach (var name in folders)
+            {
+                if (!IsOperationId(name)) return Fail(JournalRootStatus.Unreadable, $"the journal folder holds a foreign entry '{name}' (operation folders are UUIDs)", marker, rawM: rawMarker, folders: folders);
+                if (Disk.HasLinkInChain(Path.Combine(ops, name), root)) return Fail(JournalRootStatus.Unreadable, $"operation folder {name} is a link", marker, rawM: rawMarker, folders: folders);
+            }
+
+            string? identityId = null;
+            string? rawIdentity = null;
             switch (Disk.Probe(IdentityPath(root)))
             {
                 case Disk.PathState.File:
-                    if (!TryReadJson(IdentityPath(root), out identity, out var why) || identity == null || identity.StoreId.Length == 0)
-                        return Blocked(JournalRootStatus.Unreadable, "the journal store identity is unreadable: " + why);
+                    if (!TryReadBounded(IdentityPath(root), MaxIdentityBytes, out rawIdentity, out var why) || !TryParseIdentity(rawIdentity!, out identityId, out why))
+                        return Fail(JournalRootStatus.Unreadable, "the journal store identity is unreadable or invalid: " + why, marker, rawM: rawMarker, rawI: rawIdentity, folders: folders);
                     break;
                 case Disk.PathState.Absent:
                     break;
                 default:
-                    return Blocked(JournalRootStatus.Unreadable, "the journal store identity cannot be examined");
+                    return Fail(JournalRootStatus.Unreadable, "the journal store identity cannot be examined", marker, rawM: rawMarker, folders: folders);
             }
 
-            if (marked != null && marked.StoreId.Length > 0)
+            if (marker != null)
             {
-                if (identity == null)
-                    return Blocked(JournalRootStatus.Unreadable, "the journal folder has no identity although one was recorded: it was replaced (for example an empty folder on a remounted volume)");
-                if (!string.Equals(identity.StoreId, marked.StoreId, StringComparison.Ordinal))
-                    return Blocked(JournalRootStatus.Unreadable, $"the journal folder belongs to another journal store ({identity.StoreId}, expected {marked.StoreId}): it was substituted");
+                if (identityId == null)
+                    return Fail(JournalRootStatus.Unreadable, "the journal folder has no identity although one was recorded: it was replaced (for example an empty folder on a remounted volume)", marker, null, rawMarker, null, folders);
+                if (!string.Equals(identityId, marker.StoreId, StringComparison.Ordinal))
+                    return Fail(JournalRootStatus.Unreadable, $"the journal folder belongs to another journal store ({identityId}, expected {marker.StoreId}): it was substituted", marker, identityId, rawMarker, rawIdentity, folders);
+            }
+            else if (identityId != null && folders.Count > 0)
+            {
+                return Fail(JournalRootStatus.Unreadable, "the journal holds operations but the AppData marker with its operation index is missing (AppData lost, restored from an older backup, or another Lidarr instance): the index cannot be trusted", null, identityId, null, rawIdentity, folders);
+            }
+            else if (identityId == null && folders.Count > 0)
+            {
+                return Fail(JournalRootStatus.Unreadable, "the journal holds operations but has neither identity nor marker (a store from before W1, or an identity that was removed): migrate it explicitly with the operator re-initialization", null, null, null, null, folders);
+            }
+            else if (identityId == null)
+            {
+                // An empty folder without identity or marker: initialization never got past creating the folder.
+                return new Inspection(new JournalRootRead(JournalRootStatus.NeverUsed, Array.Empty<string>(), "the journal folder is empty and was never initialized"), null, null, null, null, folders);
             }
 
-            foreach (var indexed in marked?.Operations ?? new List<string>())
+            var indexed = new HashSet<string>(marker?.Operations ?? new List<string>(), StringComparer.Ordinal);
+            foreach (var id in indexed.OrderBy(i => i, StringComparer.Ordinal))
             {
-                var opRoot = Path.Combine(ops, indexed);
+                var opRoot = Path.Combine(ops, id);
                 var folderState = Disk.Probe(opRoot);
+                var operationState = folderState == Disk.PathState.Directory ? Disk.Probe(Path.Combine(opRoot, "operation.json")) : Disk.PathState.Absent;
                 var journalState = folderState == Disk.PathState.Directory ? Disk.Probe(Path.Combine(opRoot, "journal.json")) : Disk.PathState.Absent;
-                if (folderState == Disk.PathState.Error || journalState == Disk.PathState.Error)
-                    return Blocked(JournalRootStatus.Unreadable, $"operation {indexed} cannot be examined (I/O error, stale mount or permission)");
-                if (folderState != Disk.PathState.Directory || journalState != Disk.PathState.File)
-                    return Blocked(JournalRootStatus.Lost, $"operation {indexed} was recorded but its {(folderState != Disk.PathState.Directory ? "folder" : "journal")} is gone: its album may be in an interrupted state");
+                if (folderState == Disk.PathState.Error || operationState == Disk.PathState.Error || journalState == Disk.PathState.Error)
+                    return Fail(JournalRootStatus.Unreadable, $"operation {id} cannot be examined (I/O error, stale mount or permission)", marker, identityId, rawMarker, rawIdentity, folders);
+                if (folderState != Disk.PathState.Directory || operationState != Disk.PathState.File || journalState != Disk.PathState.File)
+                {
+                    var what = folderState != Disk.PathState.Directory ? "folder" : operationState != Disk.PathState.File ? "operation record" : "journal";
+                    return Fail(JournalRootStatus.Lost, $"operation {id} was recorded but its {what} is gone: its album may be in an interrupted state", marker, identityId, rawMarker, rawIdentity, folders);
+                }
             }
 
-            try
-            {
-                var operations = Directory.GetDirectories(ops).OrderBy(d => d, StringComparer.Ordinal).ToList();
-                var state = marked != null && identity != null ? "journal store present"
-                    : identity != null ? "journal store present (marker missing: initialization did not finish; completed on next use)"
-                    : "journal store present (created before W1: migrated on next use)";
-                return new JournalRootRead(JournalRootStatus.Present, operations, state, identity?.StoreId);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                return Blocked(JournalRootStatus.Unreadable, "the journal store cannot be listed: " + error.GetType().Name);
-            }
+            var state = marker != null ? "journal store present" : "journal store present (marker missing before any operation: initialization did not finish; completed on next use)";
+            var read = new JournalRootRead(JournalRootStatus.Present, folders.Select(n => Path.Combine(ops, n)).ToList(), state, identityId) { Indexed = indexed };
+            return new Inspection(read, marker, identityId, rawMarker, rawIdentity, folders);
         }
 
         /// <summary>
@@ -146,162 +186,262 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// </summary>
         public static bool MarkInUse(string root, string appData)
         {
-            var current = Read(root, appData);
-            if (current.Blocks) return false;
-            try
+            lock (MarkerSync)
             {
-                if (current.Status == JournalRootStatus.NeverUsed && Disk.Probe(OpsFolder(root)) == Disk.PathState.Absent)
-                    Directory.CreateDirectory(OpsFolder(root));
-                var storeId = current.StoreId;
-                if (storeId == null)
+                var current = Inspect(root, appData);
+                if (current.Read.Blocks) return false;
+                try
                 {
-                    storeId = Guid.NewGuid().ToString("N");
-                    Disk.WriteDurable(IdentityPath(root), Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new Identity { Schema = 1, StoreId = storeId })), replace: false);
-                }
+                    if (Disk.Probe(OpsFolder(root)) == Disk.PathState.Absent) Directory.CreateDirectory(OpsFolder(root));
+                    var storeId = current.IdentityId;
+                    if (storeId == null)
+                    {
+                        storeId = Guid.NewGuid().ToString("N");
+                        Disk.WriteDurable(IdentityPath(root), Encoding.UTF8.GetBytes(IdentityJson(storeId)), replace: false);
+                    }
 
-                if (Disk.Probe(MarkerPath(appData)) == Disk.PathState.Absent)
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(MarkerPath(appData))!);
-                    var marker = new Marker { Schema = 1, Root = Path.GetFullPath(root), StoreId = storeId, CreatedUtc = DateTime.UtcNow };
-                    Disk.WriteDurable(MarkerPath(appData), Encoding.UTF8.GetBytes(JsonSerializer.Serialize(marker)), replace: false);
-                }
-                else if (current.StoreId == null || ReadMarker(appData) is { StoreId.Length: 0 })
-                {
-                    // A marker from the first W1 slice (root only, no id) is completed with the folder's identity.
-                    var marker = ReadMarker(appData) ?? new Marker { Schema = 1, Root = Path.GetFullPath(root), CreatedUtc = DateTime.UtcNow };
-                    marker.StoreId = storeId;
-                    Disk.WriteDurable(MarkerPath(appData), Encoding.UTF8.GetBytes(JsonSerializer.Serialize(marker)), replace: true);
-                }
+                    if (current.Marker == null)
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(MarkerPath(appData))!);
+                        Disk.WriteDurable(MarkerPath(appData), Encoding.UTF8.GetBytes(MarkerJson(new Marker(Path.GetFullPath(root), storeId, DateTime.UtcNow, new List<string>()))), replace: false);
+                    }
 
-                return Read(root, appData).Status == JournalRootStatus.Present;
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                return false;
+                    return Read(root, appData).Status == JournalRootStatus.Present;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    return false;
+                }
             }
         }
 
         /// <summary>
-        /// Append <paramref name="operationId"/> to the operation index. Called after the operation's journal is published and
-        /// before its first destructive step; false (do not proceed) when the store is not Present or the index cannot be written.
+        /// Append <paramref name="operationId"/> to the operation index (idempotent). Called after the operation's journal is
+        /// published and before ANY destructive step, and again at the start of every journal run; false (do not proceed)
+        /// when the store is not Present, the id is invalid, or the index cannot be written.
         /// </summary>
         public static bool RecordOperation(string root, string appData, string operationId)
         {
-            if (Read(root, appData).Status != JournalRootStatus.Present) return false;
+            if (!IsOperationId(operationId)) return false;
+            lock (MarkerSync)
+            {
+                var current = Inspect(root, appData);
+                if (current.Read.Status != JournalRootStatus.Present || current.Marker == null) return false;
+                if (current.Marker.Operations.Contains(operationId, StringComparer.Ordinal)) return true;
+                if (current.Marker.Operations.Count >= MaxOperations) return false;
+                try
+                {
+                    var next = current.Marker with { Operations = current.Marker.Operations.Append(operationId).ToList() };
+                    Disk.WriteDurable(MarkerPath(appData), Encoding.UTF8.GetBytes(MarkerJson(next)), replace: true);
+                    return Inspect(root, appData).Marker?.Operations.Contains(operationId, StringComparer.Ordinal) == true;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>
+        /// The confirmation an operator must type to re-initialize THIS blocked store. It names the root and a token derived
+        /// from the exact inspected state (status, reason, raw marker and identity bytes, operation folders): if anything
+        /// changes between inspection and approval, the token no longer matches and nothing is done. Null when not blocked.
+        /// </summary>
+        public static string? ReinitializeConfirmation(string root, string appData)
+        {
+            var inspected = Inspect(root, appData);
+            return inspected.Read.Blocks ? $"REINITIALIZE JOURNAL {Path.GetFullPath(root)} {StateToken(inspected)}" : null;
+        }
+
+        private static string StateToken(Inspection i)
+        {
+            var text = new StringBuilder();
+            text.Append(i.Read.Status).Append('\n').Append(i.Read.Why).Append('\n')
+                .Append(i.RawMarker ?? "<no marker>").Append('\n').Append(i.RawIdentity ?? "<no identity>").Append('\n')
+                .Append(string.Join(",", i.Folders));
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()))).ToLowerInvariant()[..16];
+        }
+
+        /// <summary>
+        /// EXPLICIT operator recovery after a Lost or Unreadable journal store (docs/operator-guide.md, "Journal store lost").
+        /// Requires the exact confirmation from <see cref="ReinitializeConfirmation"/> (bound to the inspected state) and a
+        /// written attestation, recorded as the operator's statement, not as proof. Conservative: refuses while storage cannot
+        /// be examined, and refuses a journal folder holding a foreign identity (move it aside first). Never deletes anything:
+        /// the old marker is archived with the attestation and the lost or unverifiable operation ids. The caller must ensure
+        /// no writer execution can still exist (in-process: Lidarr's disk-access command queue; cross-process: the writer
+        /// reservation).
+        /// </summary>
+        public static (bool Done, string Why) Reinitialize(string root, string appData, string confirmation, string attestation)
+        {
+            lock (MarkerSync)
+            {
+                var inspected = Inspect(root, appData);
+                if (!inspected.Read.Blocks) return (false, $"the journal store is {inspected.Read.Status}: there is nothing to re-initialize");
+                var expected = $"REINITIALIZE JOURNAL {Path.GetFullPath(root)} {StateToken(inspected)}";
+                if (!string.Equals(confirmation, expected, StringComparison.Ordinal))
+                    return (false, "the confirmation does not match the CURRENT inspected state of this journal store (read it again from the operator status)");
+                if (string.IsNullOrWhiteSpace(attestation) || attestation.Trim().Length < 20)
+                    return (false, "an attestation of at least 20 characters is required (what was verified in the library, by whom)");
+
+                var ops = OpsFolder(root);
+                var markerPath = MarkerPath(appData);
+                var markerState = Disk.Probe(markerPath);
+                var folder = Disk.Probe(ops);
+                if (markerState is Disk.PathState.Error or Disk.PathState.Directory || folder is Disk.PathState.Error or Disk.PathState.File)
+                    return (false, "the journal storage still cannot be examined (I/O error, permission, or a file or folder in the wrong place): fix access first");
+                if (folder == Disk.PathState.Directory && Disk.HasLinkInChain(ops, root)) return (false, "the journal folder is reached through a link: fix it first");
+
+                var identityState = folder == Disk.PathState.Directory ? Disk.Probe(IdentityPath(root)) : Disk.PathState.Absent;
+                string? identityId = null;
+                if (identityState == Disk.PathState.File &&
+                    (!TryReadBounded(IdentityPath(root), MaxIdentityBytes, out var rawIdentity, out _) || !TryParseIdentity(rawIdentity!, out identityId, out _)))
+                    return (false, "the journal folder holds an unreadable identity: move the folder aside, then retry");
+                if (identityState is not (Disk.PathState.Absent or Disk.PathState.File)) return (false, "the journal store identity cannot be examined: fix access first");
+
+                List<string> folders;
+                try
+                {
+                    folders = folder == Disk.PathState.Directory ? Directory.GetDirectories(ops).Select(Path.GetFileName).ToList()! : new List<string>();
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    return (false, "the journal folder cannot be listed: " + error.GetType().Name);
+                }
+
+                if (folders.Any(n => !IsOperationId(n) || Disk.HasLinkInChain(Path.Combine(ops, n), root)))
+                    return (false, "the journal folder holds foreign entries or links: move them aside, then retry");
+                var marker = inspected.Marker;
+                if (identityId != null && marker != null && !string.Equals(identityId, marker.StoreId, StringComparison.Ordinal))
+                    return (false, $"the journal folder belongs to another journal store ({identityId}): move it aside, then retry");
+
+                // Operations still provable (folder, operation record and journal present) stay indexed; the rest are lost.
+                var keep = folders.Where(n => File.Exists(Path.Combine(ops, n, "operation.json")) && File.Exists(Path.Combine(ops, n, "journal.json")))
+                    .OrderBy(n => n, StringComparer.Ordinal).ToList();
+                var lost = (marker?.Operations ?? new List<string>()).Where(id => !keep.Contains(id, StringComparer.Ordinal)).ToList();
+                var unpublished = folders.Except(keep, StringComparer.Ordinal).ToList();
+                var storeId = identityId ?? Guid.NewGuid().ToString("N");
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(markerPath)!);
+                    var archive = Path.Combine(Path.GetDirectoryName(markerPath)!, $"journal-store.reinitialized-{DateTime.UtcNow:yyyyMMddTHHmmssfffZ}.json");
+                    Disk.WriteDurable(archive, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+                    {
+                        utc = DateTime.UtcNow, root = Path.GetFullPath(root), previousStatus = inspected.Read.Status.ToString(), previousWhy = inspected.Read.Why,
+                        previousMarker = inspected.RawMarker, previousIdentity = inspected.RawIdentity, confirmation,
+                        lostOperations = lost, keptOperations = keep, unpublishedFolders = unpublished,
+                        indexKnown = marker != null, newStoreId = storeId, identityKept = identityId != null,
+                        attestation = attestation.Trim(), note = "operator statement, not proof" + (marker == null ? "; the previous index was missing, so operations lost before this cannot be known" : string.Empty),
+                    })), replace: false);
+
+                    if (folder == Disk.PathState.Absent) Directory.CreateDirectory(ops);
+                    if (identityId == null) Disk.WriteDurable(IdentityPath(root), Encoding.UTF8.GetBytes(IdentityJson(storeId)), replace: false);
+                    var fresh = new Marker(Path.GetFullPath(root), storeId, DateTime.UtcNow, keep);
+                    Disk.WriteDurable(markerPath, Encoding.UTF8.GetBytes(MarkerJson(fresh)), replace: markerState == Disk.PathState.File);
+                    var after = Read(root, appData);
+                    return after.Status == JournalRootStatus.Present
+                        ? (true, $"journal store re-initialized (id {storeId}); lost operations acknowledged: [{string.Join(",", lost)}]; record archived: {archive}")
+                        : (false, "re-initialization did not produce a present store: " + after.Why);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    return (false, "re-initialization failed: " + error.GetType().Name);
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------ strict records
+
+        private static string IdentityJson(string storeId) => JsonSerializer.Serialize(new { Schema, StoreId = storeId });
+
+        private static string MarkerJson(Marker m) =>
+            JsonSerializer.Serialize(new { Schema, m.Root, m.StoreId, CreatedUtc = m.CreatedUtc.ToUniversalTime().ToString("O"), m.Operations });
+
+        internal static bool TryReadBounded(string path, long max, out string? text, out string why)
+        {
+            text = null;
             try
             {
-                var marker = ReadMarker(appData);
-                if (marker == null || marker.StoreId.Length == 0) return false;
-                if (!marker.Operations.Contains(operationId, StringComparer.Ordinal)) marker.Operations.Add(operationId);
-                Disk.WriteDurable(MarkerPath(appData), Encoding.UTF8.GetBytes(JsonSerializer.Serialize(marker)), replace: true);
-                return ReadMarker(appData)?.Operations.Contains(operationId, StringComparer.Ordinal) == true;
+                var length = new FileInfo(path).Length;
+                if (length == 0) { why = "empty record"; return false; }
+                if (length > max) { why = $"record too large ({length} bytes, limit {max})"; return false; }
+                text = File.ReadAllText(path, Encoding.UTF8);
+                why = string.Empty;
+                return true;
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
+                why = error.GetType().Name;
                 return false;
             }
         }
 
-        public static string ReinitializePhrase(string root) => "REINITIALIZE JOURNAL " + Path.GetFullPath(root);
-
-        /// <summary>
-        /// EXPLICIT operator recovery after a Lost or Unreadable journal store (docs/operator-guide.md, "Journal store lost").
-        /// Requires the exact phrase <see cref="ReinitializePhrase"/> and a written attestation that the library was verified;
-        /// the attestation is recorded as the operator's statement, not as proof. Conservative: refuses while storage cannot
-        /// be examined, and refuses a journal folder holding a foreign identity or unknown operation folders (the operator moves
-        /// it aside first). Never deletes anything: the old marker is archived with the attestation and the lost operation ids.
-        /// </summary>
-        public static (bool Done, string Why) Reinitialize(string root, string appData, string confirmation, string attestation)
+        private static bool TryParseIdentity(string text, out string? storeId, out string why)
         {
-            if (!string.Equals(confirmation, ReinitializePhrase(root), StringComparison.Ordinal))
-                return (false, $"confirmation must be exactly \"{ReinitializePhrase(root)}\"");
-            if (string.IsNullOrWhiteSpace(attestation) || attestation.Trim().Length < 20)
-                return (false, "an attestation of at least 20 characters is required (what was verified in the library, by whom)");
-            var current = Read(root, appData);
-            if (!current.Blocks) return (false, $"the journal store is {current.Status}: there is nothing to re-initialize");
-
-            var ops = OpsFolder(root);
-            var markerPath = MarkerPath(appData);
-            var markerState = Disk.Probe(markerPath);
-            var folder = Disk.Probe(ops);
-            if (markerState is Disk.PathState.Error or Disk.PathState.Directory || folder is Disk.PathState.Error or Disk.PathState.File)
-                return (false, "the journal storage still cannot be examined (I/O error, permission, or a file or folder in the wrong place): fix access first");
-            var identityState = folder == Disk.PathState.Directory ? Disk.Probe(IdentityPath(root)) : Disk.PathState.Absent;
-            if (identityState is not (Disk.PathState.Absent or Disk.PathState.File))
-                return (false, "the journal store identity cannot be examined: fix access first");
-
-            var rawMarker = markerState == Disk.PathState.File ? SafeReadText(markerPath) : null;
-            var marked = ReadMarker(appData);
-            Identity? identity = null;
-            if (identityState == Disk.PathState.File && !TryReadJson(IdentityPath(root), out identity, out _))
-                return (false, "the journal folder holds an unreadable identity: move the folder aside, then retry");
-
-            List<string> keep = new List<string>(), lost = new List<string>();
-            string storeId;
-            try
-            {
-                if (identity != null)
-                {
-                    if (marked == null || !string.Equals(marked.StoreId, identity.StoreId, StringComparison.Ordinal))
-                        return (false, $"the journal folder belongs to another journal store ({identity.StoreId}): move it aside, then retry");
-                    storeId = identity.StoreId;
-                    foreach (var id in marked.Operations)
-                        (Disk.Probe(Path.Combine(ops, id, "journal.json")) == Disk.PathState.File ? keep : lost).Add(id);
-                }
-                else
-                {
-                    if (folder == Disk.PathState.Directory && Directory.EnumerateFileSystemEntries(ops).Any())
-                        return (false, "the journal folder has no identity but is not empty: move it aside, then retry");
-                    storeId = Guid.NewGuid().ToString("N");
-                    lost.AddRange(marked?.Operations ?? new List<string>());
-                }
-
-                Directory.CreateDirectory(Path.GetDirectoryName(markerPath)!);
-                var archive = Path.Combine(Path.GetDirectoryName(markerPath)!, $"journal-store.reinitialized-{DateTime.UtcNow:yyyyMMddTHHmmssfffZ}.json");
-                Disk.WriteDurable(archive, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
-                {
-                    utc = DateTime.UtcNow, root = Path.GetFullPath(root), previousStatus = current.Status.ToString(), previousWhy = current.Why,
-                    previousMarker = rawMarker, lostOperations = lost, keptOperations = keep, newStoreId = storeId,
-                    attestation = attestation.Trim(), note = "operator statement, not proof",
-                })), replace: false);
-
-                if (folder == Disk.PathState.Absent) Directory.CreateDirectory(ops);
-                if (identity == null)
-                    Disk.WriteDurable(IdentityPath(root), Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new Identity { Schema = 1, StoreId = storeId })), replace: false);
-                var fresh = new Marker { Schema = 1, Root = Path.GetFullPath(root), StoreId = storeId, CreatedUtc = DateTime.UtcNow, Operations = keep };
-                Disk.WriteDurable(markerPath, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(fresh)), replace: markerState == Disk.PathState.File);
-                var after = Read(root, appData);
-                return after.Status == JournalRootStatus.Present
-                    ? (true, $"journal store re-initialized (id {storeId}); lost operations acknowledged: [{string.Join(",", lost)}]; record archived: {archive}")
-                    : (false, "re-initialization did not produce a present store: " + after.Why);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                return (false, "re-initialization failed: " + error.GetType().Name);
-            }
+            storeId = null;
+            if (!TryParseObject(text, new[] { "Schema", "StoreId" }, out var root, out why)) return false;
+            if (!SchemaOk(root, out why)) return false;
+            var id = root.GetProperty("StoreId");
+            if (id.ValueKind != JsonValueKind.String || !IsStoreId(id.GetString())) { why = "StoreId is missing or not 32 lowercase hex characters"; return false; }
+            storeId = id.GetString();
+            return true;
         }
 
-        private static string? SafeReadText(string path)
+        private static bool TryParseMarker(string text, out Marker? marker, out string why)
         {
-            try { return File.ReadAllText(path); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
+            marker = null;
+            if (!TryParseObject(text, new[] { "Schema", "Root", "StoreId", "CreatedUtc", "Operations" }, out var root, out why)) return false;
+            if (!SchemaOk(root, out why)) return false;
+            var r = root.GetProperty("Root");
+            if (r.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(r.GetString()) || !Path.IsPathFullyQualified(r.GetString()!)) { why = "Root is missing or not an absolute path"; return false; }
+            var id = root.GetProperty("StoreId");
+            if (id.ValueKind != JsonValueKind.String || !IsStoreId(id.GetString())) { why = "StoreId is missing or not 32 lowercase hex characters"; return false; }
+            var created = root.GetProperty("CreatedUtc");
+            if (created.ValueKind != JsonValueKind.String || !created.TryGetDateTime(out var createdUtc)) { why = "CreatedUtc is missing or not a timestamp"; return false; }
+            var ops = root.GetProperty("Operations");
+            if (ops.ValueKind != JsonValueKind.Array) { why = "Operations is missing or not an array"; return false; }
+            var list = new List<string>();
+            foreach (var item in ops.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String || !IsOperationId(item.GetString())) { why = "the operation index holds an invalid operation id"; return false; }
+                list.Add(item.GetString()!);
+            }
+
+            if (list.Count > MaxOperations) { why = "the operation index is too large"; return false; }
+            if (list.Distinct(StringComparer.Ordinal).Count() != list.Count) { why = "the operation index holds duplicate ids"; return false; }
+            marker = new Marker(r.GetString()!, id.GetString()!, createdUtc.ToUniversalTime(), list);
+            return true;
         }
 
-        private static Marker? ReadMarker(string appData) =>
-            Disk.Probe(MarkerPath(appData)) == Disk.PathState.File && TryReadJson<Marker>(MarkerPath(appData), out var marker, out _) ? marker : null;
-
-        private static bool TryReadJson<T>(string path, out T? value, out string why) where T : class
+        private static bool SchemaOk(JsonElement root, out string why)
         {
+            var s = root.GetProperty("Schema");
+            if (s.ValueKind != JsonValueKind.Number || !s.TryGetInt32(out var v) || v != Schema) { why = "unsupported or missing Schema (expected 1)"; return false; }
+            why = string.Empty;
+            return true;
+        }
+
+        /// <summary>A JSON object holding EXACTLY <paramref name="required"/> (all present, none null, nothing else).</summary>
+        internal static bool TryParseObject(string text, IReadOnlyCollection<string> required, out JsonElement root, out string why)
+        {
+            root = default;
             try
             {
-                value = JsonSerializer.Deserialize<T>(File.ReadAllText(path));
-                why = value == null ? "empty" : string.Empty;
-                return value != null;
+                using var document = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = 8 });
+                if (document.RootElement.ValueKind != JsonValueKind.Object) { why = "not a JSON object"; return false; }
+                var names = document.RootElement.EnumerateObject().Select(p => p.Name).ToList();
+                if (names.Distinct(StringComparer.Ordinal).Count() != names.Count) { why = "duplicate fields"; return false; }
+                var missing = required.Where(r => !names.Contains(r, StringComparer.Ordinal)).ToList();
+                if (missing.Count > 0) { why = "missing fields: " + string.Join(",", missing); return false; }
+                var unknown = names.Where(n => !required.Contains(n, StringComparer.Ordinal)).ToList();
+                if (unknown.Count > 0) { why = "unknown fields: " + string.Join(",", unknown); return false; }
+                if (document.RootElement.EnumerateObject().Any(p => p.Value.ValueKind == JsonValueKind.Null)) { why = "null fields"; return false; }
+                root = document.RootElement.Clone();
+                why = string.Empty;
+                return true;
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+            catch (JsonException error)
             {
-                value = null;
-                why = error.GetType().Name;
+                why = "malformed JSON (" + error.GetType().Name + ")";
                 return false;
             }
         }

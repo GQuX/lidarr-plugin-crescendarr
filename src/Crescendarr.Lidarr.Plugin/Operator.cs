@@ -36,7 +36,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var rows = new List<object>();
             // W1: the journal store is read TYPED; a lost or unreadable store is reported, never shown as "no operations".
             var store = JournalRoot.Read(root, _appFolder.AppDataFolder);
-            CrescendarrGuard.Emit(_logger, $"OPERATOR_STATUS journalStore={store.Status} why=\"{store.Why}\"");
+            // W1 review D: a blocked store reports the exact confirmation bound to its inspected state.
+            var reinitialize = store.Blocks ? JournalRoot.ReinitializeConfirmation(root, _appFolder.AppDataFolder) : null;
+            CrescendarrGuard.Emit(_logger, $"OPERATOR_STATUS journalStore={store.Status} why=\"{store.Why}\"" + (reinitialize == null ? string.Empty : $" reinitializeConfirmation=\"{reinitialize}\""));
             if (store.Status == JournalRootStatus.Present)
             {
                 Disk.RequireConfined(root, ops, "operation folder");
@@ -68,7 +70,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             Disk.WriteDurable(Disk.RequireConfined(root, Path.Combine(root, "crescendarr", "status.json"), "status file"),
-                JsonSerializer.Serialize(new { utc = DateTime.UtcNow, journalStore = new { status = store.Status.ToString(), store.Why }, operations = rows }, new JsonSerializerOptions { WriteIndented = true }), replace: true);
+                JsonSerializer.Serialize(new { utc = DateTime.UtcNow, journalStore = new { status = store.Status.ToString(), store.Why, reinitializeConfirmation = reinitialize }, operations = rows }, new JsonSerializerOptions { WriteIndented = true }), replace: true);
         }
 
         /// <summary>W1: explicit, attested operator re-initialization of a LOST or UNREADABLE journal store.</summary>
@@ -85,6 +87,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
+            Admit(root, "propose");
             var context = OperatorContext(root, message.OperationId);
             Propose(context, message.Action);
         }
@@ -93,6 +96,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
+            Admit(root, "approve");
             var context = OperatorContext(root, message.OperationId);
             var action = message.Action ?? string.Empty;
             var fresh = Propose(context, action);
@@ -268,13 +272,48 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         private static string OperationStateUnchecked(string opRoot)
         {
-            if (File.Exists(Path.Combine(opRoot, "resolution.json"))) return "Resolved";
-            var outcome = Path.Combine(opRoot, "outcome.json");
-            if (File.Exists(outcome)) return JsonDocument.Parse(File.ReadAllText(outcome)).RootElement.GetProperty("outcome").GetString();
-            var review = Path.Combine(opRoot, "review.json");
-            if (File.Exists(review) && JsonDocument.Parse(File.ReadAllText(review)).RootElement.GetProperty("status").GetString() is OperatorApprovalRequired or StorageUnavailable)
-                return JsonDocument.Parse(File.ReadAllText(review)).RootElement.GetProperty("status").GetString();
-            return File.Exists(Path.Combine(opRoot, "journal.json")) ? "Active" : "Unpublished";
+            // W1 review B: every record must VALIDATE; existence alone proves nothing.
+            switch (OperationRecords.Resolution(opRoot, out _))
+            {
+                case RecordState.Valid: return "Resolved";
+                case RecordState.Invalid: return "Unreadable";
+            }
+
+            switch (OperationRecords.Outcome(opRoot, out var outcome, out _))
+            {
+                case RecordState.Valid: return outcome!;
+                case RecordState.Invalid: return "Unreadable";
+            }
+
+            switch (OperationRecords.Review(opRoot, out var status, out _))
+            {
+                case RecordState.Invalid: return "Unreadable";
+                case RecordState.Valid when status is OperatorApprovalRequired or StorageUnavailable: return status!;
+            }
+
+            return Disk.Probe(Path.Combine(opRoot, "journal.json")) switch
+            {
+                Disk.PathState.File => "Active",
+                Disk.PathState.Absent => "Unpublished",
+                _ => "Unreadable",
+            };
+        }
+
+        /// <summary>
+        /// W1 review C: the ONE journal admission for every writer mutation path (import, cycle, recovery, propose, approve and
+        /// with it register-placed, link-placed-row, salvage-lyrics and resolve). Null when admitted, otherwise the reason.
+        /// </summary>
+        private string AdmissionProblem(string root)
+        {
+            var store = JournalRoot.Read(root, _appFolder.AppDataFolder);
+            return store.Blocks ? $"journal store {store.Status}: {store.Why}" : null;
+        }
+
+        private void Admit(string root, string command)
+        {
+            if (AdmissionProblem(root) is not { } problem) return;
+            CrescendarrGuard.Emit(_logger, $"WRITER_REFUSED command={command} reason=\"{problem}\" mutations=0");
+            throw new CommandFailedException($"Crescendarr {command} refused: {problem}");
         }
 
         /// <summary>Digest of everything an approval relies on: journal generation, host rows and observed bytes.</summary>
