@@ -175,10 +175,6 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return Refuse(downloadId, $"album has an unfinished operation [{string.Join(",", blocking)}]; it is not auto-resumed and blocks new imports until an operator resolves it", observed);
             }
 
-            // W1: record that this root's journal store is in use BEFORE its first operation folder can exist.
-            if (!JournalRoot.MarkInUse(root, _appFolder.AppDataFolder))
-                return Refuse(downloadId, "the journal store marker could not be recorded; no operation is started", observed);
-
             if (Disk.Occupied(opRoot) || Disk.Occupied(staging))
             {
                 return Refuse(downloadId, "operation already exists; only the recovery command may continue it", observed);
@@ -190,6 +186,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 return Refuse(downloadId, "path safety: " + unsafePath, observed);
             }
+
+            // W1: initialize or reopen this root's journal store BEFORE its first operation folder can exist, and only
+            // AFTER every refusal above: a refused import writes nothing (not even the journal identity), and the
+            // journal folders are written only once path safety has proven they are not links leaving the root.
+            if (!JournalRoot.MarkInUse(root, _appFolder.AppDataFolder))
+                return Refuse(downloadId, "the journal store could not be initialized or reopened; no operation is started", observed);
 
             // 1. Operation-owned staged copies of every candidate (the completed download itself is never touched).
             foreach (var (key, sha) in observed.IncomingSha)
