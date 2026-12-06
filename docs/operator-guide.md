@@ -56,3 +56,31 @@ The **Test** button reports whether the host is inert, and why. More than one Cr
 - **Cutoff searches:** stock wanted/cutoff searches may still grab albums Crescendarr considers done. Stock has no per-track "satisfied" concept, and no plugin-only suppression was found.
 - **Settlement:** with CDH off, the download stays in the client and the stock queue shows it as untracked. Removal is left to the operator.
 - **Health-check link:** the "more info" link points at a non-existent stock wiki anchor. That URL is built by stock code from the check's reason.
+
+## Writer prototype: journal store lost or unreadable (W1)
+
+> Writer prototype only. **Write-enabled Crescendarr is NO-GO**; this section documents the recovery design under test.
+
+The writer keeps a journal of every operation under `<root>/crescendarr/ops`, with an identity file (`store.json`) and a marker in Lidarr's AppData (`crescendarr-writer/journal-store.json`) that records the root, the store id and every operation ever started. Health shows an **error**, and **every** writer action (imports, recovery, automation) is refused, when the store is:
+
+| Status | Meaning | Typical cause |
+|---|---|---|
+| **Lost** | The journal was in use but its folder is gone, or one recorded operation (folder or `journal.json`) is gone | A NAS volume not mounted, a deleted folder, a restored backup without the journal |
+| **Unreadable** | The store cannot be trusted: an I/O or permission error; a corrupt, truncated, oversized or foreign marker, identity or operation record; an **empty replacement** folder; a **different** journal at the same path; a marker naming another root; operations present but the **AppData marker missing** (the operation index cannot be trusted); a journal from before W1 | A stale mount, wrong permissions, a remounted empty volume, a changed root folder, a lost or restored AppData, a second Lidarr instance on the same library |
+
+**First, try to restore the original storage** (mount the volume, fix permissions, restore the folder). When the original journal is back, the store reads Present again and nothing else is needed.
+
+**Only if the journal is really gone**, re-initialize it explicitly:
+1. Stop all imports for the affected root. For **every** album that may have had an operation in progress, check the library by hand: audio files and their lyric (`.lrc`) files are present and correct, and Lidarr's track files point at them. The lost operation ids are listed in the health message and in the archive record (step 3).
+2. If the journal folder contains anything you do not recognize (another journal's `store.json`, operation folders without an identity), **move it aside** yourself; re-initialization refuses rather than deletes.
+3. Run `CrescendarrOperatorStatus` and copy `reinitializeConfirmation` from its log line or from `crescendarr/status.json`. It reads `REINITIALIZE JOURNAL <full root path> <state token>`. The token is derived from the exact state you inspected (status, reason, marker and identity bytes, operation folders). If anything changes before you approve, the confirmation no longer matches and nothing is done.
+4. Run the command `CrescendarrReinitializeJournal` with:
+   - `confirmation`: exactly that line;
+   - `attestation`: what you verified and who you are (at least 20 characters). It is recorded as **your statement, not as proof**.
+
+   The old marker, the lost operation ids and your attestation are archived as `crescendarr-writer/journal-store.reinitialized-<UTC>.json`. Nothing is deleted.
+   - If the journal's identity survived, it is kept, and every operation that is still provable (folder, operation record and journal present) stays indexed.
+   - When the AppData marker itself was missing, the archive states that operations lost before then **cannot be known**.
+   - A journal from before W1 is migrated the same way, explicitly.
+
+The command refuses: a healthy store; storage that still cannot be examined; a confirmation for an earlier state; a missing attestation; a journal belonging to another store; foreign entries or links in the journal folder. Lidarr runs writer commands one at a time, and a command stuck on frozen storage keeps the others (re-initialization included) from starting. Exclusion **across** Lidarr processes or containers is not provided by the journal; see `docs/architecture/writer-ownership.md`.
