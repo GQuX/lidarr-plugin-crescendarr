@@ -1187,14 +1187,19 @@ def ui_type_code(page, code: str) -> None:
     # Run 47702982640: get_by_text(...).first resolved to a HIDDEN copy of the name; click only the VISIBLE card.
     card = page.locator('[class*="Notification-name"]:visible', has_text="Crescendarr")
     try:
-        card.first.click(timeout=60000)
+        # Run 47705427160: the one card is visible and uncovered (screenshot), but Playwright's "stable" actionability check
+        # never settles on it. force=True skips only that wait (the mouse click still lands on the element); that the
+        # click really opened the settings is proven by the code field appearing, and later by APPROVAL_ACCEPTED.
+        card.first.click(force=True, timeout=60000)
+        page.locator('input[name="approveCode"]').wait_for(state="visible", timeout=30000)
     except Exception:
         page.screenshot(path=str(Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "ui-connect-failure.png"), full_page=True)
         names = page.locator('[class*="Notification-name"]')
         note(f"UI_CONNECT_DIAGNOSTIC cards={names.count()} texts={names.all_inner_texts()} visible={[names.nth(i).is_visible() for i in range(names.count())]}")
         raise
     page.locator('input[name="approveCode"]').fill(code)
-    page.get_by_role("button", name="Save").click()
+    page.get_by_role("button", name="Save").click(force=True)
+    page.locator('input[name="approveCode"]').wait_for(state="hidden", timeout=30000)   # the modal closed: saved
     page.wait_for_timeout(1500)
 
 
