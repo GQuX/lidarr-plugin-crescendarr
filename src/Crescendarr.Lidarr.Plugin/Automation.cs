@@ -14,6 +14,7 @@ using Crescendarr.Core.Registry;
 using FluentValidation;
 using FluentValidation.Results;
 using NLog;
+using NzbDrone.Common.EnvironmentInfo;
 using NzbDrone.Core.Annotations;
 using NzbDrone.Core.HealthCheck;
 using NzbDrone.Core.Lifecycle;
@@ -219,18 +220,25 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     /// <summary>Native review surface: System > Status lists operations that need an operator (read-only).</summary>
     public sealed class CrescendarrHealthCheck : HealthCheckBase
     {
-        public CrescendarrHealthCheck(ILocalizationService localizationService)
+        private readonly IAppFolderInfo _appFolder;
+
+        public CrescendarrHealthCheck(ILocalizationService localizationService, IAppFolderInfo appFolder)
             : base(localizationService)
         {
+            _appFolder = appFolder;
         }
 
         public override NzbDrone.Core.HealthCheck.HealthCheck Check()
         {
             if (!CrescendarrGuard.TryRoot(out var root, out _)) return new NzbDrone.Core.HealthCheck.HealthCheck(GetType());
-            var ops = Path.Combine(root, "crescendarr", "ops");
-            var blocked = !Directory.Exists(ops) ? new List<string>() : Directory.GetDirectories(ops)
+            // W1: a lost or unreadable journal store is an error in its own right, never "nothing blocked".
+            var store = JournalRoot.Read(root, _appFolder.AppDataFolder);
+            if (store.Blocks)
+                return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Error, HealthCheckReason.ServerNotification,
+                    $"Crescendarr: journal store {store.Status}: {store.Why}. Every writer action is blocked until an operator verifies the library.");
+            var blocked = store.Operations
                 .Select(d => (Id: Path.GetFileName(d), State: CrescendarrImportExecutor.OperationState(d)))
-                .Where(o => o.State is "RequiresReview" or "OperatorApprovalRequired" or "Active" or "StorageUnavailable")
+                .Where(o => o.State is "RequiresReview" or "OperatorApprovalRequired" or "Active" or "StorageUnavailable" or "Unreadable")
                 .Select(o => $"{o.Id} ({o.State})").ToList();
             if (blocked.Count > 0)
                 return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Error, HealthCheckReason.ServerNotification,
@@ -259,8 +267,22 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
         public void Execute(CrescendarrCycleCommand message)
         {
+            // #72 latch: no cycle (no recovery, no new work) while a storage probe is still blocked.
+            if (StorageGate.Latched is { } latched)
+            {
+                CrescendarrGuard.Emit(_logger, "CYCLE_REFUSED " + latched);
+                return;
+            }
+
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
+            // Ownership: the whole cycle (recovery, imports, settlement records) runs under the writer reservation.
+            using var reservation = WriterReservation.TryAcquire(_appFolder.AppDataFolder, "cycle", out var unreserved);
+            if (reservation == null)
+            {
+                CrescendarrGuard.Emit(_logger, "CYCLE_REFUSED " + unreserved);
+                return;
+            }
             var counters = new Dictionary<string, int>(StringComparer.Ordinal)
             {
                 ["observed"] = 0, ["ready"] = 0, ["awaitingApproval"] = 0, ["imported"] = 0, ["noImprovement"] = 0, ["review"] = 0,
@@ -277,10 +299,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             // 1. Recovery first: every journaled, non-terminal operation before any new work (GuardedAuto only).
-            var ops = Path.Combine(root, "crescendarr", "ops");
-            if (Directory.Exists(ops))
+            // W1: with a lost or unreadable journal store nothing runs in this cycle (no recovery, no new work).
+            var store = JournalRoot.Read(root, _appFolder.AppDataFolder);
+            if (store.Blocks)
             {
-                foreach (var opRoot in Directory.GetDirectories(ops).OrderBy(d => d, StringComparer.Ordinal).Where(d => OperationState(d) is "Active" or "Unpublished" or "StorageUnavailable"))
+                CrescendarrGuard.Emit(_logger, $"CYCLE_REFUSED journal store {store.Status}: {store.Why}");
+                return;
+            }
+
+            {
+                foreach (var opRoot in store.Operations.Where(d => OperationState(d) is "Active" or "Unpublished" or "StorageUnavailable"))
                 {
                     if (mode != CrescendarrMode.GuardedAuto)
                     {
@@ -451,7 +479,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     if (state == "Ready")
                     {
                         counters["ready"]++;
-                        if (observation.Album != null && UnfinishedOperations(root, observation.Album.Id).Count > 0)
+                        if (observation.Album != null && UnfinishedOperations(root, _appFolder.AppDataFolder, observation.Album.Id).Count > 0)
                         {
                             state = "AlbumBlocked";
                             counters["blockedAlbum"]++;

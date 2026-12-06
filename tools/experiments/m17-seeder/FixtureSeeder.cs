@@ -48,6 +48,10 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
         public const string ReleaseGroupMbid = "c5b4e91e-40fa-42c1-a25b-4f1220713587";
         public const string ReleaseMbid = "9fd3c58e-91db-4d89-86a7-e57558394c1f";
         public const string AltReleaseMbid = "3a0b7c55-1f62-4f0e-9a64-7d2f0e3b51aa";
+        // #72 matrix: a SECOND album of the same artist with its own release and a valid completed download.
+        public const string SecondAlbumTitle = "Crescendarr Second Album";
+        public const string SecondReleaseGroupMbid = "d6c5fa2f-51ab-43d2-b36c-5a2331824698";
+        public const string SecondReleaseMbid = "e7d60b30-62bc-44e3-a47d-6b3442935709";
 
         // M18: an unrelated FOREIGN artist/album used to prove the global TrackFile sharer projection.
         public const string ForeignArtistName = "Crescendarr Foreign Artist";
@@ -94,7 +98,7 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
             var root = RequireRoot();
             var (total, superior, missing) = message.Scenario switch
             {
-                "three" or "three-recordings" => (3, new[] { 2 }, new[] { 3 }),
+                "three" or "three-recordings" or "three-second-album" => (3, new[] { 2 }, new[] { 3 }),
                 "twelve" => (12, new[] { 12 }, Array.Empty<int>()),
                 "realistic" or "realistic-repeated" => (0, Array.Empty<int>(), Array.Empty<int>()),
                 _ => throw new CommandFailedException("Unknown scenario.")
@@ -244,6 +248,11 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
 
             Download("Crescendarr Synthetic Album [good]", ReleaseMbid, 2);
             Download("Crescendarr Synthetic Album [wrong edition]", AltReleaseMbid, 3);
+            // Add-only: an AMBIGUOUS candidate set (a second file claims track 3): must never import.
+            Download("Crescendarr Synthetic Album [ambiguous]", ReleaseMbid, 2);
+            var duplicate = Path.Combine(prepared, "Crescendarr Synthetic Album [ambiguous]", "03 - Synthetic Track 3 (second copy).mp3");
+            File.WriteAllBytes(duplicate, SilentMp3(256, Seconds(3), out _));
+            Tag(duplicate, 3, ReleaseMbid, Uuid(2, 3));
 
             // M29: downloads WITHOUT embedded MusicBrainz IDs, as ordinary Usenet releases often are. Title/number/disc/
             // album/artist tags only; the remix variant changes the titles; the conflict variant carries a wrong recording ID.
@@ -272,12 +281,13 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
 
             object recordings = null;
             if (message.Scenario == "three-recordings") recordings = SeedRecordings(artist, metadata, profile);
+            object second = message.Scenario == "three-second-album" ? SeedSecondAlbum(metadata, prepared) : null;
             var foreign = SeedForeign(rootFolder, profile, metadataProfile);
             SettleModified();
             var seed = new
             {
                 scenario = message.Scenario, artistId = artist.Id, artistPath = artist.Path, albumId = album.Id,
-                releaseId = release.Id, alternateReleaseId = alternate.Id, qualityProfileId = profile.Id, tracks = evidence, foreign, recordings
+                releaseId = release.Id, alternateReleaseId = alternate.Id, qualityProfileId = profile.Id, tracks = evidence, foreign, recordings, second
             };
             File.WriteAllText(Path.Combine(root, "seed.json"), JsonSerializer.Serialize(seed, new JsonSerializerOptions { WriteIndented = true }));
             var line = $"CRESCENDARR_SEEDED scenario={message.Scenario} artist={artist.Id} album={album.Id} release={release.Id} alternate={alternate.Id} owned={evidence.Count}";
@@ -514,6 +524,60 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
         }
 
         private static double Seconds(int i) => 10 + i;
+
+        /// <summary>
+        /// A second, fully valid album of the SAME artist (own release group, release and recordings), with every track
+        /// missing and a correctly tagged completed download: a different album that can legitimately be imported.
+        /// </summary>
+        private object SeedSecondAlbum(ArtistMetadata metadata, string prepared)
+        {
+            const int count = 2;
+            var album = _albums.Insert(new Album
+            {
+                ArtistMetadataId = metadata.Id, ForeignAlbumId = SecondReleaseGroupMbid, OldForeignAlbumIds = new List<string>(),
+                Title = SecondAlbumTitle, Overview = string.Empty, Disambiguation = string.Empty, ReleaseDate = new DateTime(2021, 6, 1),
+                Images = new List<MediaCover.MediaCover>(), Links = new List<Links>(), Genres = new List<string>(),
+                AlbumType = "Album", SecondaryTypes = new List<SecondaryAlbumType>(), Ratings = new Ratings(),
+                CleanTitle = "crescendarrsecondalbum", Monitored = true, AnyReleaseOk = false,
+                LastInfoSync = DateTime.UtcNow, Added = DateTime.UtcNow
+            });
+            var durations = Enumerable.Range(1, count).ToDictionary(i => i, i => { SilentMp3(192, 20 + i, out var ms); return ms; });
+            var release = _releases.Insert(new AlbumRelease
+            {
+                AlbumId = album.Id, ForeignReleaseId = SecondReleaseMbid, OldForeignReleaseIds = new List<string>(), Title = SecondAlbumTitle,
+                Status = "Official", Duration = durations.Values.Sum(), Label = new List<string>(), Disambiguation = string.Empty,
+                Country = new List<string>(), ReleaseDate = new DateTime(2021, 6, 1),
+                Media = new List<Medium> { new Medium { Number = 1, Name = string.Empty, Format = "Digital Media" } },
+                TrackCount = count, Monitored = true
+            });
+            _tracks.InsertMany(Enumerable.Range(1, count).Select(i => new Track
+            {
+                ForeignTrackId = Uuid(7, i), OldForeignTrackIds = new List<string>(), ForeignRecordingId = Uuid(6, i),
+                OldForeignRecordingIds = new List<string>(), AlbumReleaseId = release.Id, ArtistMetadataId = metadata.Id,
+                TrackNumber = i.ToString(), AbsoluteTrackNumber = i, Title = $"Second Track {i}", Duration = durations[i],
+                Explicit = false, Ratings = new Ratings(), MediumNumber = 1, TrackFileId = 0
+            }).ToList());
+
+            var folder = Path.Combine(prepared, SecondAlbumTitle + " [good]");
+            Directory.CreateDirectory(folder);
+            for (var i = 1; i <= count; i++)
+            {
+                var path = Path.Combine(folder, $"{i:D2} - Second Track {i}.mp3");
+                File.WriteAllBytes(path, SilentMp3(256, 20 + i, out _));
+                new AudioTag
+                {
+                    Title = $"Second Track {i}", Performers = new[] { ArtistName }, AlbumArtists = new[] { ArtistName },
+                    Album = SecondAlbumTitle, Track = (uint)i, Disc = 1, DiscCount = 1, Year = 2021,
+                    MusicBrainzReleaseId = SecondReleaseMbid, MusicBrainzReleaseGroupId = SecondReleaseGroupMbid,
+                    MusicBrainzArtistId = ArtistMbid, MusicBrainzReleaseArtistId = ArtistMbid,
+                    MusicBrainzTrackId = Uuid(6, i), MusicBrainzReleaseTrackId = Uuid(7, i)
+                }.Write(path);
+                if (new AudioTag(path).Quality?.Quality != Quality.MP3_256)
+                    throw new CommandFailedException("Synthetic second-album track unreadable by stock AudioTag.");
+            }
+
+            return new { albumId = album.Id, releaseId = release.Id, download = SecondAlbumTitle + " [good]", tracks = count };
+        }
 
         private static string Uuid(int kind, int i) => $"0000{kind:0000}-0000-4000-8000-{i:000000000000}";
 
