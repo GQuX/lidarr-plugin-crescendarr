@@ -8,6 +8,7 @@ using Crescendarr.Core.Domain;
 using Crescendarr.Core.Inventory;
 using Crescendarr.Core.Journal;
 using NLog;
+using NzbDrone.Common.EnvironmentInfo;
 using NzbDrone.Core.Configuration;
 using NzbDrone.Core.Extras.Files;
 using NzbDrone.Core.Extras.Lyrics;
@@ -74,12 +75,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     }
 
     public sealed partial class CrescendarrImportExecutor : IExecute<CrescendarrImportCommand>, IExecute<CrescendarrRecoverCommand>,
-        IExecute<CrescendarrOperatorStatusCommand>, IExecute<CrescendarrProposeCommand>, IExecute<CrescendarrApproveCommand>
+        IExecute<CrescendarrOperatorStatusCommand>, IExecute<CrescendarrProposeCommand>, IExecute<CrescendarrApproveCommand>, IExecute<CrescendarrReinitializeJournalCommand>
     {
         private const string Completed = "Completed";
         private const string RequiresReview = "RequiresReview";
         private const string OperatorApprovalRequired = "OperatorApprovalRequired";
         private const string Abandoned = "Abandoned";
+        // W1: the journal store became Lost or Unreadable during a run. Nothing more is written; everything stays blocked.
+        private const string JournalUnavailable = "JournalUnavailable";
         private const string Refused = "Refused";
 
         /// <summary>M23: transient, NOT terminal: the library storage was unreachable, unmounted or changed. Nothing was concluded.</summary>
@@ -99,13 +102,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly IMediaFileService _mediaFiles;
         private readonly IExtraFileService<LyricFile> _lyrics;
         private readonly NzbDrone.Core.Notifications.INotificationFactory _notifications;
+        private readonly IAppFolderInfo _appFolder;
         private readonly Logger _logger;
 
         public CrescendarrImportExecutor(HostAdapter adapter, IRootFolderService rootFolders, IConfigService config, IImportApprovedTracks importer,
             IBuildFileNames fileNames, IArtistService artists, IAlbumService albums, IReleaseService releases, ITrackService tracks,
             ITrackRepository trackRepository, IAlbumRepository albumRepository, IMediaFileService mediaFiles, IExtraFileService<LyricFile> lyrics,
-            NzbDrone.Core.Notifications.INotificationFactory notifications, Logger logger)
+            NzbDrone.Core.Notifications.INotificationFactory notifications, IAppFolderInfo appFolder, Logger logger)
         {
+            _appFolder = appFolder;
             _notifications = notifications;
             _adapter = adapter;
             _rootFolders = rootFolders;
@@ -139,6 +144,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
+            // W1 review C: one journal admission for every mutation path.
+            if (AdmissionProblem(root) is { } inadmissible)
+            {
+                CrescendarrGuard.Emit(_logger, $"IMPORT_REFUSED download=\"{downloadId}\" reason=\"{inadmissible}\" mutations=0");
+                return Refused;
+            }
             var match = _adapter.CompletedItems(root, out _).Where(i => i.Item.DownloadId == downloadId).ToList();
             if (match.Count != 1) throw new CommandFailedException("Approved download is not exactly one completed client item.");
             var (item, clientId, watch) = match[0];
@@ -166,7 +177,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             // M18 P1: an album with an unfinished (RequiresReview or operator-blocked) operation is never auto-resumed
             // and never gets a second, overlapping operation.
-            var blocking = UnfinishedOperations(root, observed.Album.Id);
+            var blocking = UnfinishedOperations(root, _appFolder.AppDataFolder, observed.Album.Id);
             if (blocking.Count > 0)
             {
                 return Refuse(downloadId, $"album has an unfinished operation [{string.Join(",", blocking)}]; it is not auto-resumed and blocks new imports until an operator resolves it", observed);
@@ -183,6 +194,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 return Refuse(downloadId, "path safety: " + unsafePath, observed);
             }
+
+            // W1: initialize or reopen this root's journal store BEFORE its first operation folder can exist, and only
+            // AFTER every refusal above: a refused import writes nothing (not even the journal identity), and the
+            // journal folders are written only once path safety has proven they are not links leaving the root.
+            if (!JournalRoot.MarkInUse(root, _appFolder.AppDataFolder))
+                return Refuse(downloadId, "the journal store could not be initialized or reopened; no operation is started", observed);
 
             // 1. Operation-owned staged copies of every candidate (the completed download itself is never touched).
             foreach (var (key, sha) in observed.IncomingSha)
@@ -286,6 +303,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             };
             var manifest = JournalEngine.Begin(binding);
             Save(opRoot, manifest);
+            // W1: index the published operation in the journal marker BEFORE the first destructive step, so that a later
+            // loss of this operation folder alone is detected (Lost) instead of silently forgetting the album.
+            if (!JournalRoot.RecordOperation(root, _appFolder.AppDataFolder, operationId))
+                throw new CommandFailedException("The operation could not be recorded in the journal index; no destructive step was taken (recovery will review it).");
             context.Manifest = manifest;
             CrescendarrGuard.Emit(_logger, $"OPERATION_PUBLISHED op={operationId} upgrades={upgrades.Count} additions={additions.Count} kept={kept.Count} albumLyricBackups={albumLyrics.Count}");
 
@@ -310,21 +331,41 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
             var ops = Path.Combine(root, "crescendarr", "ops");
-            if (!Directory.Exists(ops))
+            // W1: "nothing to recover" only when the journal store was never used; a lost or unreadable one is refused.
+            var store = JournalRoot.Read(root, _appFolder.AppDataFolder);
+            if (store.Blocks)
             {
-                CrescendarrGuard.Emit(_logger, "RECOVERY_NONE no operations");
+                CrescendarrGuard.Emit(_logger, $"RECOVERY_REFUSED journal store {store.Status}: {store.Why}");
+                throw new CommandFailedException("Crescendarr recovery refused: journal store " + store.Status + ": " + store.Why);
+            }
+
+            if (store.Status == JournalRootStatus.NeverUsed)
+            {
+                CrescendarrGuard.Emit(_logger, "RECOVERY_NONE no operations (journal store never used)");
                 return;
             }
 
             Disk.RequireConfined(root, ops, "operation folder");
             var failures = new List<string>();
-            foreach (var opRoot in Directory.GetDirectories(ops).OrderBy(d => d, StringComparer.Ordinal))
+            foreach (var opRoot in store.Operations)
             {
-                var outcomeFile = Path.Combine(opRoot, "outcome.json");
-                if (File.Exists(outcomeFile))
+                // W1 review B: a terminal outcome is honoured only when it validates; an invalid one is never resumed either.
+                switch (OperationRecords.Outcome(opRoot, out var terminal, out var outcomeWhy))
                 {
-                    // Sticky: a finished, abandoned or RequiresReview operation is never resumed automatically.
-                    CrescendarrGuard.Emit(_logger, $"RECOVERY_SKIP op={Path.GetFileName(opRoot)} {File.ReadAllText(outcomeFile)}");
+                    case RecordState.Valid:
+                        // Sticky: a finished, abandoned or RequiresReview operation is never resumed automatically.
+                        CrescendarrGuard.Emit(_logger, $"RECOVERY_SKIP op={Path.GetFileName(opRoot)} outcome={terminal}");
+                        continue;
+                    case RecordState.Invalid:
+                        CrescendarrGuard.Emit(_logger, $"RECOVERY_REFUSED op={Path.GetFileName(opRoot)} invalid outcome record: {outcomeWhy}");
+                        failures.Add($"{Path.GetFileName(opRoot)}=InvalidOutcomeRecord");
+                        continue;
+                }
+
+                if (Disk.Probe(Path.Combine(opRoot, "journal.json")) == Disk.PathState.Absent && !store.Indexed.Contains(Path.GetFileName(opRoot)))
+                {
+                    // Never published: no destructive step was ever taken for it (the index follows publication).
+                    CrescendarrGuard.Emit(_logger, $"RECOVERY_SKIP op={Path.GetFileName(opRoot)} unpublished");
                     continue;
                 }
 
@@ -440,6 +481,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             var manifest = context.Manifest;
             var nativeCount = 0;
+            // W1 review E: an operation is indexed (protected against selective loss) before ANY path, including recovery and
+            // operator approval, can take a destructive step for it.
+            if (!JournalRoot.RecordOperation(context.Root, _appFolder.AppDataFolder, context.OperationId))
+                return JournalUnavailable + ":the operation could not be recorded in the journal index";
             string Review(string reason)
             {
                 if (manifest.Status == OperationStatus.Active)
@@ -456,6 +501,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             for (var guard = 0; guard < 1000; guard++)
             {
                 context.Manifest = manifest;
+
+                // W1 review E: the journal store can be lost DURING an operation; stop before the next step, write nothing.
+                var journal = JournalRoot.Read(context.Root, _appFolder.AppDataFolder);
+                if (journal.Blocks) return JournalUnavailable + ":journal store " + journal.Status + ": " + journal.Why;
 
                 // PR #42 review: revalidate the FRESH artist MusicBrainz identity before every step.
                 var freshArtist = _artists.GetArtist(context.Artist.Id);
@@ -848,6 +897,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 outcome = outcome[..colon];
             }
 
+            if (outcome == JournalUnavailable)
+            {
+                // Nothing may be written into a store that is lost or no longer ours; the album stays blocked.
+                CrescendarrGuard.Emit(_logger, $"IMPORT_OUTCOME op={context.OperationId} outcome={JournalUnavailable} detail=\"{detail}\" downloadSettled=false");
+                return false;
+            }
+
             if (outcome == Completed)
             {
                 var verified = VerifyAlbumLyrics(context);
@@ -871,7 +927,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 Disk.WriteDurable(Path.Combine(context.OperationRoot, "outcome.json"), JsonSerializer.Serialize(new
                 {
-                    outcome, detail,
+                    operationId = context.OperationId, outcome, detail,
                     operationComplete = outcome == Completed,
                     success = outcome == Completed,
                     downloadSettled = false,
@@ -1012,20 +1068,32 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
         /// <summary>Operation IDs for this album that are not finished (no outcome, or an outcome other than Completed/Abandoned).</summary>
-        private static List<string> UnfinishedOperations(string root, int albumId)
+        private static List<string> UnfinishedOperations(string root, string appData, int albumId)
         {
-            var ops = Path.Combine(root, "crescendarr", "ops");
             var result = new List<string>();
-            if (!Directory.Exists(ops)) return result;
-            foreach (var opRoot in Directory.GetDirectories(ops))
+            // W1: a lost or unreadable journal store may hide an unfinished operation for ANY album: block them all.
+            var store = JournalRoot.Read(root, appData);
+            if (store.Blocks) return new List<string> { "journal-store-" + store.Status.ToString().ToLowerInvariant() };
+            foreach (var opRoot in store.Operations)
             {
-                var operation = Path.Combine(opRoot, "operation.json");
-                if (!File.Exists(operation) || JsonDocument.Parse(File.ReadAllText(operation)).RootElement.GetProperty("albumId").GetInt32() != albumId) continue;
-                var outcome = Path.Combine(opRoot, "outcome.json");
-                // M19: an operator RESOLUTION releases the album block (it is not import completion or settlement).
-                var finished = (File.Exists(outcome) && JsonDocument.Parse(File.ReadAllText(outcome)).RootElement.GetProperty("outcome").GetString() is Completed or Abandoned) ||
-                    File.Exists(Path.Combine(opRoot, "resolution.json"));
-                if (!finished) result.Add(Path.GetFileName(opRoot));
+                var id = Path.GetFileName(opRoot);
+                // W1 review B: ownership must be PROVEN. Missing or invalid metadata of a published (journal present) or indexed
+                // operation may hide ANY album: block them all. Only an unindexed folder without a journal is unpublished.
+                switch (OperationRecords.Operation(opRoot, out var owner, out var why))
+                {
+                    case RecordState.Invalid:
+                        return new List<string> { $"operation-unreadable-{id} ({why})" };
+                    case RecordState.Absent:
+                        if (store.Indexed.Contains(id) || Disk.Probe(Path.Combine(opRoot, "journal.json")) != Disk.PathState.Absent)
+                            return new List<string> { $"operation-metadata-lost-{id}" };
+                        continue;
+                }
+
+                var state = OperationState(opRoot);
+                if (state == "Unreadable") return new List<string> { $"operation-unreadable-{id}" };
+                if (owner != albumId) continue;
+                // M19: a VALID operator resolution releases the album block (not import completion or settlement).
+                if (state is not (Completed or Abandoned or "Resolved")) result.Add(id);
             }
 
             return result;
