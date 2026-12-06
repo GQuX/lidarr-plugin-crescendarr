@@ -2,6 +2,53 @@
 
 **Nothing is published or tagged.** This records the evidence for the release-preparation PR. Per your instruction, the **final merged release commit** gets its own release-candidate validation (the same gates, re-run on `main`) before you approve publication. Write-enabled stays **NO-GO**, and fingerprinting stays blocked (option C).
 
+## 0. Final code head and the review corrections (2026-12-06)
+
+**Final code head:** `4240205`. Commits after it change only this document. **All 68 checks are green at `4240205`.**
+
+| Workflow | Run |
+|---|---|
+| M25 | 47595561120 |
+| M27 | 47595561268 |
+| Running-Lidarr scale | 47595561141 |
+| 3.2.x smoke | 47595561139 |
+| Isolation and disk specs | 47595561299 |
+| Native characterization | 47595561161 |
+| M24 | 47595561318 |
+| M23 | 47595561248 |
+
+**Your decisions:**
+- the documented memory ranges are accepted for beta 2 (inventory Off by default), and a longer memory soak is a separate, non-blocking investigation;
+- the 35-day window is accepted for **historical** observations only, never as proof of current availability;
+- servarr-independent CI is desirable but non-blocking;
+- fingerprinting and writer functionality stay disabled.
+
+**Availability-rotation consistency fixes (your review):**
+1. **Later findings are persisted.**
+   - A file that embedded-tag inspection finds resized, missing or unreachable now has that finding written into the rotation state (`AvailabilityRotation.RecordLater`), and the state is saved again.
+   - The run's earlier observation cannot reappear on the next run.
+   - Spec **V09**.
+2. **Unavailable storage suppresses history.**
+   - Every root folder of an eligible copy is checked in each run: one bounded stat per root, on the same worker and under the same rules (`BoundedProbe.ProbeRoots`).
+   - Copies on a root that does not answer as available, or after the worker got stuck, are **Unavailable for this run**, including copies outside the rotation window. No earlier observation may claim availability for them.
+   - The stored history is kept, with its date, for later runs.
+   - Specs **V10** and *Beta 2 bounded probe: every root is checked per run…*.
+3. **Honest counters.**
+   - `confirmedThisRun` counts definite answers only.
+   - `uncheckableThisRun` counts copies answered Unavailable. They are recorded so nothing older is believed instead, and they are never counted as checked.
+   - `unreachedThisRun` counts copies the run never reached. Such a copy keeps its earlier evidence **with its earlier date**, and the decision states "observed in an earlier run".
+   - The report notes say all of this.
+   - Spec **V11**.
+
+**What did not change:** the file budget (2,000), the rotation strategy and zero action-eligible space.
+
+**Evidence:**
+- Core specs **130/130**. Mutation-checked: disabling `RecordLater` fails V09, and disabling the suppression fails V10.
+- Linux disk specs green in CI (run 47595561299).
+- The M25 inventory lane's coverage report on the final head shows the new counters: `confirmedThisRun=10, uncheckableThisRun=0, historySuppressedStorageUnavailable=0`.
+- The running-Lidarr scale run at `4240205` (47595561141) reproduces the earlier results on healthy storage, run by run: undecided 1,352 / 828 / 858 at 10k and 47,511 / 46,938 / 46,371 at 250k; `confirmedThisRun` equals the copies answered; no suppression. The database phase is 0.4 / 2.6 / 4.1 / 9.4 s at 10k / 50k / 100k / 250k.
+- Release package at `4240205`: `Crescendarr-v0.25.0-audit-beta.2.net8.0.zip` SHA-256 `e569c758…61fe2`; reproducible DLL `83305726…`.
+
 ## 1. Approved decisions and where they are implemented
 | Decision | Implementation |
 |---|---|
@@ -91,7 +138,7 @@ The library is cloned from the stock-seeded M25 fixture (MusicBrainz ids remappe
 ## 7. Release checklist (status at the PR head; repeat on the merged commit)
 1. [x] D1–D8 decided; #88 merged (`691e7b9`).
 2. [x] Release-preparation implementation (#90): version, opt-in inventory, rotation, release-surface exclusion, docs.
-3. [x] Core specs 127/127, including 8 rotation specs (mutation-checked).
+3. [x] Core specs 130/130, including 11 rotation specs (mutation-checked), and the review's three consistency fixes (§0).
 4. [x] M25 green: release scan, foundation scan, reproducible DLL and packages, inventory lanes including Off-skips.
 5. [x] M27 lifecycle from the **published** beta 1: upgrade, rollback with new state, re-upgrade, uninstall and reinstall (the fresh-defaults step is re-run after its harness fix).
 6. [x] Running-Lidarr scale: database phase fixed; memory documented.
@@ -102,8 +149,7 @@ The library is cloned from the stock-seeded M25 fixture (MusicBrainz ids remappe
 11. [ ] After publication: resume the fingerprint PR merge order (#85, #81, #83, #86), which stays blocked from operational use under option C.
 
 ## 8. Remaining items for your approval or attention
-- **Merge #90** (and #89 and #91, which are documentation).
-- **Memory:** accept the documented ranges for beta 2 (inventory Off by default), or require a soak test first.
-- **Rotation freshness window (35 days):** confirm it, or prefer a shorter one. Shorter means more copies stay undecided in very large libraries.
-- **Infrastructure:** stock Lidarr's dependence on `lidarr.servarr.com` makes health assertions flaky when that service is down. Making the lanes hermetic (a local mock of servarr) is optional CI work.
-- **Publication** remains your separate decision after step 8.
+- **Merge #90** at its final head (this commit), and the documentation PRs #89 and #91, which are ready for review.
+- **After the merge:** RC validation of the exact merged commit (step 8), then your separate publication decision.
+- **Non-blocking, by your decision:** the memory soak; servarr-independent CI.
+- **Separate and independent:** W1 slice 1 (draft #92, writer prototype only; write-enabled stays NO-GO).
