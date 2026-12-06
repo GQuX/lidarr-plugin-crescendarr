@@ -80,6 +80,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public override bool UpdateScheduledTask => false;
     }
 
+    /// <summary>W1: explicit operator re-initialization of a lost or unreadable journal store (phrase plus attestation).</summary>
+    public sealed class CrescendarrReinitializeJournalCommand : Command
+    {
+        public string Confirmation { get; set; } = string.Empty;
+        public string Attestation { get; set; } = string.Empty;
+        public override bool RequiresDiskAccess => true;
+        public override bool SendUpdatesToClient => true;
+        public override bool UpdateScheduledTask => false;
+    }
+
     /// <summary>All guard conditions, enforced at startup AND at the start of every command.</summary>
     public static class CrescendarrGuard
     {
