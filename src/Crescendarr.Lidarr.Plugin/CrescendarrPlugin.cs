@@ -15,9 +15,17 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 {
     public sealed class CrescendarrPlugin : Plugin
     {
+#if ADDONLY_BUILD
+        // The published plugin identity, exactly as the audit build declares it: stock Lidarr lists the installed plugin in
+        // System > Plugins and offers its updates only when Name/Owner/GithubUrl match the repository (beta 1 defect).
+        public override string Name => "lidarr-plugin-crescendarr";
+        public override string Owner => "GQuX";
+        public override string GithubUrl => "https://github.com/GQuX/lidarr-plugin-crescendarr";
+#else
         public override string Name => "Crescendarr (EXPERIMENTAL disposable-host vertical slice)";
         public override string Owner => "Crescendarr project";
         public override string GithubUrl => string.Empty;
+#endif
     }
 
     /// <summary>Read-only: observe completed items of the configured synthetic blackhole and plan each one.</summary>

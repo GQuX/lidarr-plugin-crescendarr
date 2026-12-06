@@ -13,6 +13,17 @@
          upgrade path, automatic import/recovery and lyric salvage COMPILED OUT. Add-only is the only behaviour. -->
     <DefineConstants Condition="'$(CrescendarrAddOnlyBuild)' == 'true'">$(DefineConstants);ADDONLY_BUILD</DefineConstants>
   </PropertyGroup>
+  <!-- Add-only build only: the published version identity (as the audit build), read by stock System > Plugins. -->
+  <PropertyGroup Condition="'$(CrescendarrAddOnlyBuild)' == 'true'">
+    <CrescendarrVersion Condition="'$(CrescendarrVersion)' == ''">0.26.0</CrescendarrVersion>
+    <CrescendarrChannel Condition="'$(CrescendarrChannel)' == ''">addonly-beta.2</CrescendarrChannel>
+    <CrescendarrCommit Condition="'$(CrescendarrCommit)' == ''">unknown</CrescendarrCommit>
+    <Version>$(CrescendarrVersion)</Version>
+    <AssemblyVersion>$(CrescendarrVersion).0</AssemblyVersion>
+    <FileVersion>$(CrescendarrVersion).0</FileVersion>
+    <InformationalVersion>$(CrescendarrVersion)-$(CrescendarrChannel)+$(CrescendarrCommit)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
   <Target Name="RejectUnconfiguredBuild" BeforeTargets="ResolveReferences">
     <Error Condition="'$(CrescendarrDisposableHostBuild)' != 'true' and '$(CrescendarrAddOnlyBuild)' != 'true'" Text="EXPERIMENTAL: pass -p:CrescendarrDisposableHostBuild=true on a disposable CI host. Never build or install for a real Lidarr." />
     <Error Condition="'$(LidarrBinDir)' == ''" Text="Set -p:LidarrBinDir=/ABSOLUTE/PATH/TO/DISPOSABLE/LIDARR/BIN" />

@@ -146,3 +146,10 @@ The upgrade step places the candidate DLL in the stock installer's folder. Insta
 3. A green `addonly-build.yml` (scan, packaging, lanes, lifecycle) at the candidate commit.
 4. #72 remains open until the matrix is green on the final head. The residual risk (a freeze inside stock I/O holds the import) must be stated in the release notes.
 5. Owner approval of the candidate (commit, run, artifact, checksums), then publication per the procedure.
+
+## 8. Known limitation of the published v0.26.0-addonly-beta.1
+
+- **Symptom:** after installation, beta 1 is **not listed** in System > Plugins (the post-publication check recorded `UPDATE_INSTALLED_LISTING []`). Its plugin identity was the experimental one, with name "Crescendarr (EXPERIMENTAL disposable-host vertical slice)", owner "Crescendarr project" and an empty GitHub URL, and its assembly version was not stamped.
+- **What still works:** installing, updating to beta 1 from audit beta 2, uninstalling by repository URL, and every guard. They are verified by the lifecycle lane and the post-publication check.
+- **Consequence:** Lidarr cannot offer a later release as an update to beta 1 from System > Plugins. Users reinstall from the repository URL (System > Plugins > Install, `https://github.com/GQuX/lidarr-plugin-crescendarr`) once a fixed build is published. **Reinstall only with no unresolved operation**: System > Status must show no Crescendarr operation that needs an operator, and no journal-store error. Run recovery or resolve the operation first; replacing the build while an operation is unresolved is unsupported, as for rollback.
+- **Fix (next patch, not published):** the Add-only build declares the audit build's identity exactly (`lidarr-plugin-crescendarr`, `GQuX`, `https://github.com/GQuX/lidarr-plugin-crescendarr`) and stamps `0.26.0-addonly-beta.2`. The lifecycle lane asserts the System > Plugins entry and its version. Beta 1's tag and assets are unchanged.

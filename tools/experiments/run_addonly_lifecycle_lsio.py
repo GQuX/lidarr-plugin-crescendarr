@@ -90,6 +90,13 @@ def run(bin_dir: Path, addonly: Path, seeder: Path, image: str, base: Path) -> N
         check(tree(lane.data / "crescendarr-audit") == audit_state and files_state(library) == library_before, "audit state and library unchanged by the upgrade")
         listed = host.api("GET", "notification")
         note(f"LIFECYCLE_NOTIFICATIONS {[n.get('implementation') for n in listed]}")
+        # Regression (beta 1 published without its repository identity): the installed Add-only build must be listed in
+        # System > Plugins with the repository identity and its version, so stock can offer its future updates.
+        installed = [p for p in host.api("GET", "system/plugins") if p.get("name") == "lidarr-plugin-crescendarr"]
+        note(f"LIFECYCLE_PLUGIN_LISTING {installed}")
+        check(len(installed) == 1 and installed[0].get("owner") == "GQuX" and installed[0].get("githubUrl") == "https://github.com/GQuX/lidarr-plugin-crescendarr"
+              and installed[0].get("installedVersion") == "0.26.0.0 (addonly-beta.2)",
+              "System > Plugins lists the installed Add-only build as GQuX/lidarr-plugin-crescendarr 0.26.0.0 (addonly-beta.2)")
 
         # 3. explicit configuration, approval, an interrupted add, the rollback warning, recovery
         plan = ready_plan(lane, host)          # performs the operator's release configuration (release guard)
