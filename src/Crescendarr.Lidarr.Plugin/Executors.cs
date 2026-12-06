@@ -140,7 +140,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return;
             }
 
-            var outcome = RunImport(message.DownloadId, message.PlanId);
+            var outcome = RunImport(message.DownloadId, message.PlanId, message.AddOnly);
             if (outcome != Completed && outcome != Refused) throw new CommandFailedException($"Crescendarr import ended {outcome}.");
         }
 
@@ -148,7 +148,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// The ONE import path (manual command and M20 automatic cycle): re-observes, requires the exact approved plan ID,
         /// and returns Completed, Refused, RequiresReview or OperatorApprovalRequired. Must run inside a disk-access command.
         /// </summary>
-        private string RunImport(string downloadId, string planId)
+        private string RunImport(string downloadId, string planId, bool addOnly = false)
         {
             // #72 latch: never start an operation while an earlier storage probe is still blocked in the kernel.
             if (StorageGate.Latched is { } latched)
@@ -206,6 +206,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return Refuse(downloadId, $"an earlier writer operation is unresolved [{string.Join(",", unresolved)}]; at most one writer operation exists at a time: recover or resolve it first", observed);
             }
 
+            // Guarded manual Add-only: checked on the observed plan BEFORE any staging copy, so a refusal leaves nothing.
+            if (addOnly && AddOnlyProblem(observed) is { } addOnlyProblem)
+            {
+                return Refuse(downloadId, "Add-only: " + addOnlyProblem, observed);
+            }
+
             if (Disk.Occupied(opRoot) || Disk.Occupied(staging))
             {
                 return Refuse(downloadId, "operation already exists; only the recovery command may continue it", observed);
@@ -235,7 +241,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (staged.Blocked != null || staged.Plan?.PlanId != plan.PlanId)
                 throw new CommandFailedException($"Staged copies did not reproduce the approved plan ({staged.Blocked}).");
 
-            var selected = staged.Plan.Decisions.Where(d => d.Action is MergeAction.Upgrade or MergeAction.AddMissing).ToList();
+            var selected = staged.Plan.Decisions.Where(d => addOnly ? d.Action == MergeAction.AddMissing : d.Action is MergeAction.Upgrade or MergeAction.AddMissing).ToList();
+            if (addOnly)
+            {
+                var skipped = staged.Plan.Decisions.Where(d => d.Action == MergeAction.Upgrade).Select(d => d.CandidateKey).ToList();
+                CrescendarrGuard.Emit(_logger, $"ADD_ONLY selected=[{string.Join(",", selected.Select(d => d.CandidateKey))}] upgradesSkipped=[{string.Join(",", skipped)}] replaced=0 recycled=0");
+            }
             var selectedStock = selected.Select(d => staged.ByCandidate[d.CandidateKey]).ToList();
 
             // 3. Read-only stock edition gate (M14 preflight) over the exact decisions to be imported.
@@ -1133,6 +1144,33 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             return WriterReservation.TryAcquire(root, command, out why);
+        }
+
+        /// <summary>
+        /// Guarded manual Add-only pre-flight. Stock settings that could interleave a scan with an add or change monitoring
+        /// must be off (named exactly); the plan must add at least one track; every selected candidate must map to exactly
+        /// ONE track that has NO file. Null when allowed.
+        /// </summary>
+        private string AddOnlyProblem(Observation observed)
+        {
+            var settings = new List<string>();
+            if (_config.EnableCompletedDownloadHandling) settings.Add("Completed Download Handling (EnableCompletedDownloadHandling) must be Off");
+            if (_config.RescanAfterRefresh != NzbDrone.Core.Configuration.RescanAfterRefreshType.Never) settings.Add($"Rescan Artist Folder after Refresh (RescanAfterRefresh) must be Never (is {_config.RescanAfterRefresh})");
+            if (_config.WatchLibraryForChanges) settings.Add("Watch Root Folders for file changes (WatchLibraryForChanges) must be Off");
+            if (_config.AutoUnmonitorPreviouslyDownloadedTracks) settings.Add("Unmonitor deleted tracks (AutoUnmonitorPreviouslyDownloadedTracks) must be Off");
+            if (string.IsNullOrWhiteSpace(_config.RecycleBin)) settings.Add("Recycle Bin (RecycleBin) must be set");
+            if (settings.Count > 0) return "stock settings: " + string.Join("; ", settings);
+
+            var adds = observed.Plan.Decisions.Where(d => d.Action == MergeAction.AddMissing).ToList();
+            if (adds.Count == 0) return "the approved plan adds no missing track";
+            foreach (var decision in adds)
+            {
+                var item = observed.ByCandidate[decision.CandidateKey].Item;
+                if (item.Tracks.Count != 1) return $"candidate {decision.CandidateKey} maps to {item.Tracks.Count} tracks (multi-recording file): review";
+                if (item.Tracks[0].TrackFileId != 0) return $"candidate {decision.CandidateKey}: track {item.Tracks[0].Id} already has a file (not missing)";
+            }
+
+            return null;
         }
 
         /// <summary>Every operation that is published (or indexed) and neither completed, abandoned nor validly resolved.</summary>

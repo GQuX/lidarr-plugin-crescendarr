@@ -39,7 +39,7 @@ from run_disposable_m17 import (Failure, Host, check, configure_and_seed, db_sta
                                 install, library_view, note, plan_until_completed, print_view, sha, status, STATUS)
 
 LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan", "three-alias", "three-lyric-negatives",
-         "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced", "three-journal-admission")
+         "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced", "three-journal-admission", "three-addonly")
 GOOD = "Crescendarr Synthetic Album [good]"
 MP3_256, FLAC = 3, 6
 
@@ -687,6 +687,69 @@ def lane_journal_admission(lane: Lane) -> None:
         host.stop()
 
 
+def lane_addonly(lane: Lane) -> None:
+    """Guarded manual Add-only (design docs/architecture/writer-guarded-manual-addonly.md) on the real daemon.
+    Fixture: track 1 upgradable (MP3-256 incoming), track 2 superior FLAC (kept), track 3 missing (added)."""
+    host = lane.boot()
+    try:
+        plan = ready_plan(lane, host)
+        body = dict(import_body(plan), addOnly=True)
+        library = lane.base / "library"
+        recycle = lane.base / "recycle"
+        staging = lane.base / "crescendarr" / "staging"
+
+        # 1. Stock defaults (RescanAfterRefresh=Always, WatchLibraryForChanges=on): refused BEFORE anything is staged.
+        before, frozen = files_state(library), lane.view("addonly-before")
+        start = len(host.text())
+        result = host.command(body)
+        text = host.text()[start:]
+        note("ADDONLY_PREFLIGHT " + (re.findall(r"IMPORT_REFUSED[^\n]*", text) or ["(none)"])[-1][:400])
+        check("RescanAfterRefresh" in text and "WatchLibraryForChanges" in text and "IMPORT_REFUSED" in text, "Add-only refuses with the exact stock setting names")
+        check(files_state(library) == before and lane.view("addonly-refused") == frozen and not (staging.exists() and any(staging.iterdir())),
+              "the pre-flight refusal changed nothing and staged nothing")
+
+        media = host.api("GET", "config/mediamanagement")
+        media.update({"rescanAfterRefresh": "never", "watchLibraryForChanges": False, "autoUnmonitorPreviouslyDownloadedTracks": False})
+        host.api("PUT", f"config/mediamanagement/{media['id']}", media)
+        note("ADDONLY_SETTINGS rescanAfterRefresh=never watchLibraryForChanges=false autoUnmonitorPreviouslyDownloadedTracks=false recycleBin=set")
+
+        # 2. The guarded add: only the missing track; nothing replaced or recycled.
+        recycled_before = sorted(str(p.relative_to(recycle)) for p in recycle.rglob("*") if p.is_file()) if recycle.exists() else []
+        start = len(host.text())
+        result = host.command(body)
+        text = host.text()[start:]
+        note("ADDONLY " + " | ".join(re.findall(r"(?:ADD_ONLY|IMPORT_OUTCOME)[^\n]*", text))[:600])
+        check(status(result) == "completed" and "outcome=Completed" in text, "the Add-only import completed")
+        check("replaced=0 recycled=0" in text and "upgradesSkipped=[" in text and "upgradesSkipped=[]" not in text, "the plan's upgrade was skipped and reported")
+        view = lane.view("addonly-after")
+        one, two = lane.track(1), lane.track(2)
+        check(view[1]["sha"] == one["sha"] and Path(view[1]["path"]) == Path(one["path"]) and view[1]["trackFileId"] == one["trackFileId"],
+              "track 1 (upgradable) keeps its ORIGINAL bytes, path and track-file row")
+        check(view[2]["sha"] == two["sha"] and view[2]["trackFileId"] == two["trackFileId"], "track 2 (superior FLAC) is untouched")
+        check(all(sha(lane.lyric(n)) == lane.track(n)["lyricSha"] for n in (1, 2)), "every existing lyric keeps its original bytes")
+        check(view[3]["trackFileId"] > 0 and Path(view[3]["path"]) == lane.audio(3) and view[3]["sha"] == lane.incoming[lane.audio(3).name], "track 3 (missing) was added from the incoming bytes")
+        recycled_after = sorted(str(p.relative_to(recycle)) for p in recycle.rglob("*") if p.is_file()) if recycle.exists() else []
+        check(recycled_after == recycled_before, f"nothing was recycled ({recycled_after})")
+        check({p.name: sha(p) for p in (lane.watch / GOOD).iterdir()} == lane.incoming, "the completed download is left intact (no settlement)")
+
+        # 3. A stock rescan afterwards changes nothing else.
+        settled = files_state(library)
+        stock_scan(lane, host, "addonly-after-scan")
+        rescanned = lane.view("addonly-rescanned")
+        check(files_state(library) == settled and all(rescanned[n]["sha"] == view[n]["sha"] and rescanned[n]["lyrics"] == view[n]["lyrics"] for n in (1, 2, 3)),
+              "a stock rescan after the add changes no file, row or lyric registration")
+
+        # 4. The same (now stale) approval cannot be replayed.
+        start = len(host.text())
+        host.command(body)
+        text = host.text()[start:]
+        note("ADDONLY_STALE " + (re.findall(r"IMPORT_REFUSED[^\n]*", text) or ["(none)"])[-1][:300])
+        check("IMPORT_REFUSED" in text and "OPERATION_PUBLISHED" not in text and files_state(library) == settled, "a stale Add-only approval is refused with zero change")
+        note("ADDONLY_COMPLETE added=[3] kept=[1,2] replaced=0 recycled=0 lyricsPreserved=True rescanStable=True")
+    finally:
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> None:
     lane = prepare(bin_dir, plugin, seeder, base, "twelve" if name.startswith("twelve") else "three")
     {
@@ -700,6 +763,7 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "three-journal-removed": lambda: lane_journal_lost(lane, "removed"),
         "three-journal-replaced": lambda: lane_journal_lost(lane, "replaced"),
         "three-journal-admission": lambda: lane_journal_admission(lane),
+        "three-addonly": lambda: lane_addonly(lane),
     }[name]()
     note(f"M18_LANE_COMPLETE {name}")
 

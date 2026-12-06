@@ -33,6 +33,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
         public string DownloadId { get; set; } = string.Empty;
         public string PlanId { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Guarded manual Add-only (design docs/architecture/writer-guarded-manual-addonly.md): import ONLY the missing tracks
+        /// of the explicitly approved plan; never replace, never recycle. Requires the stock settings pre-flight to pass.
+        /// </summary>
+        public bool AddOnly { get; set; }
         public override bool RequiresDiskAccess => true;
         public override bool SendUpdatesToClient => true;
         public override bool UpdateScheduledTask => false;
