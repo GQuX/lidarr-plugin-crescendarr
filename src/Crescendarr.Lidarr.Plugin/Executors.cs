@@ -66,6 +66,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public string Staging;
         public OperationManifest Manifest;
         public string LibraryIdentity;
+
+        /// <summary>Guarded manual Add-only: persisted in operation.json ("mode") so that recovery keeps the restriction.</summary>
+        public bool AddOnly;
+        public string DownloadId;
         public string StorageProblem;
         public List<string> Salvaged = new List<string>();
         public List<string> SalvageSkipped = new List<string>();
@@ -103,13 +107,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly IExtraFileService<LyricFile> _lyrics;
         private readonly NzbDrone.Core.Notifications.INotificationFactory _notifications;
         private readonly IAppFolderInfo _appFolder;
+        private readonly NzbDrone.Core.History.IHistoryService _history;
         private readonly Logger _logger;
 
         public CrescendarrImportExecutor(HostAdapter adapter, IRootFolderService rootFolders, IConfigService config, IImportApprovedTracks importer,
             IBuildFileNames fileNames, IArtistService artists, IAlbumService albums, IReleaseService releases, ITrackService tracks,
             ITrackRepository trackRepository, IAlbumRepository albumRepository, IMediaFileService mediaFiles, IExtraFileService<LyricFile> lyrics,
-            NzbDrone.Core.Notifications.INotificationFactory notifications, IAppFolderInfo appFolder, Logger logger)
+            NzbDrone.Core.Notifications.INotificationFactory notifications, IAppFolderInfo appFolder, NzbDrone.Core.History.IHistoryService history, Logger logger)
         {
+            _history = history;
             _appFolder = appFolder;
             _notifications = notifications;
             _adapter = adapter;
@@ -257,7 +263,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var context = new OperationContext
             {
                 Root = root, OperationId = operationId, OperationRoot = opRoot, Artist = staged.Artist, Album = staged.Album,
-                ArtistMbid = staged.Artist.Metadata.Value.ForeignArtistId, Staging = staging, LibraryIdentity = Disk.MountIdentity(staged.Artist.Path)
+                ArtistMbid = staged.Artist.Metadata.Value.ForeignArtistId, Staging = staging, LibraryIdentity = Disk.MountIdentity(staged.Artist.Path),
+                AddOnly = addOnly, DownloadId = item.DownloadId
             };
             var artistRoot = staged.Artist.Path.TrimEnd('/');
             var upgrades = new List<TrackBinding>();
@@ -317,6 +324,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             Disk.WriteDurable(Path.Combine(opRoot, "operation.json"), JsonSerializer.Serialize(new
             {
                 operationId, planId = plan.PlanId, downloadId = item.DownloadId, clientId, staging, downloadFolder = observed.Folder,
+                mode = addOnly ? "add-only" : "full",
                 candidates = observed.IncomingSha,
                 artistId = staged.Artist.Id, albumId = staged.Album.Id, artistMbid = staged.Artist.Metadata.Value.ForeignArtistId,
                 storage = new { library = Disk.MountIdentity(artistRoot), operations = Disk.MountIdentity(opRoot) },
@@ -463,6 +471,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             context.Album = _albums.GetAlbum(operation.GetProperty("albumId").GetInt32());
             context.Artist = _artists.GetArtist(operation.GetProperty("artistId").GetInt32());
             context.ArtistMbid = operation.GetProperty("artistMbid").GetString();
+            // Add-only survives restarts: the restriction is read from the operation record, never from a command parameter.
+            context.AddOnly = operation.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String && mode.GetString() == "add-only";
+            if (operation.TryGetProperty("mode", out var anyMode) && !(anyMode.ValueKind == JsonValueKind.String && anyMode.GetString() is "add-only" or "full"))
+                return RequiresReviewWithoutJournal(context, "operation record has an unknown mode");
+            context.DownloadId = operation.TryGetProperty("downloadId", out var dl) && dl.ValueKind == JsonValueKind.String ? dl.GetString() : null;
             if (operation.TryGetProperty("storage", out var storage) && storage.TryGetProperty("library", out var library) && library.ValueKind == JsonValueKind.String)
                 context.LibraryIdentity = library.GetString();
             var downloadFolder = operation.GetProperty("downloadFolder").GetString();
@@ -635,6 +648,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         break;
                     case RecoveryAction.InvokeNativeUpgrade:
                     {
+                        if (context.AddOnly)
+                            return Review($"add-only operation: track {trackId} would be REPLACED; an Add-only operation (or its recovery) never upgrades");
                         if (!context.StagedDecisionByTrack.ContainsKey(trackId) && context.LoadStagedDecisions != null && !context.LoadStagedDecisions())
                             return Review("completed download changed or vanished; cannot re-stage the replacement");
                         if (!context.StagedDecisionByTrack.TryGetValue(trackId, out var decision) || !SafeDecision(context, decision, binding.IncomingPath, binding.Incoming))
@@ -665,6 +680,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                             return Review($"addition {trackId}: stock destination differs from the bound destination");
                         Disk.RequireConfined(context.Root, Path.GetDirectoryName(add.DestinationPath), "addition destination folder");
                         if (Disk.Occupied(add.DestinationPath)) return Review($"addition {trackId}: destination occupied (refusing to overwrite)");
+                        if (context.AddOnly && AddOnlyStepProblem(context, trackId) is { } stale)
+                            return Review($"add-only: {stale}; nothing was added for track {trackId}");
                         manifest = JournalEngine.MarkAdditionInFlight(manifest, trackId);
                         Save(context.OperationRoot, manifest);
                         List<ImportResult> results;
@@ -959,6 +976,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 outcome = outcome[..colon];
             }
 
+            if (context.AddOnly && context.Manifest != null)
+            {
+                // #7 honesty: which additions now have a file, which do not; never a claim beyond that.
+                var added = context.Manifest.Binding.Additions.Where(a => _tracks.GetTrack(a.TrackId).TrackFileId > 0).Select(a => a.TrackId).ToList();
+                var pending = context.Manifest.Binding.Additions.Select(a => a.TrackId).Except(added).ToList();
+                CrescendarrGuard.Emit(_logger, $"ADD_ONLY_RESULT op={context.OperationId} outcome={outcome} added=[{string.Join(",", added)}] notAdded=[{string.Join(",", pending)}] replaced=0 " +
+                    (outcome == Completed ? "state=Completed" : pending.Count > 0 && added.Count > 0 ? "state=PartialApplied" : added.Count == 0 ? "state=NothingAdded" : "state=" + outcome));
+            }
+
             if (outcome == JournalUnavailable)
             {
                 // Nothing may be written into a store that is lost or no longer ours; the album stays blocked.
@@ -1153,14 +1179,41 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// </summary>
         private string AddOnlyProblem(Observation observed)
         {
+            if (StockImported(observed.Item?.DownloadId) is { } imported) return imported;
+            return AddOnlySettingsProblem() is { } settingsProblem ? "stock settings: " + settingsProblem : AddOnlyPlanProblem(observed);
+        }
+
+        /// <summary>Stock already imported (all or part of) this download: its History says so.</summary>
+        private string StockImported(string downloadId)
+        {
+            if (string.IsNullOrEmpty(downloadId)) return null;
+            var imported = _history.FindByDownloadId(downloadId)
+                .Where(h => h.EventType is NzbDrone.Core.History.EntityHistoryEventType.DownloadImported or NzbDrone.Core.History.EntityHistoryEventType.TrackFileImported)
+                .ToList();
+            return imported.Count == 0 ? null : $"stock Lidarr already imported this download (History: {string.Join(",", imported.Select(h => h.EventType).Distinct())})";
+        }
+
+        /// <summary>Re-validated immediately before EVERY native add: settings, the track is still missing, stock did not import.</summary>
+        private string AddOnlyStepProblem(OperationContext context, int trackId)
+        {
+            if (AddOnlySettingsProblem() is { } settings) return "stock settings changed after approval: " + settings;
+            if (_tracks.GetTrack(trackId).TrackFileId != 0) return $"track {trackId} gained a file after approval (a stock import or rescan raced the operation)";
+            return StockImported(context.DownloadId);
+        }
+
+        private string AddOnlySettingsProblem()
+        {
             var settings = new List<string>();
             if (_config.EnableCompletedDownloadHandling) settings.Add("Completed Download Handling (EnableCompletedDownloadHandling) must be Off");
             if (_config.RescanAfterRefresh != NzbDrone.Core.Configuration.RescanAfterRefreshType.Never) settings.Add($"Rescan Artist Folder after Refresh (RescanAfterRefresh) must be Never (is {_config.RescanAfterRefresh})");
             if (_config.WatchLibraryForChanges) settings.Add("Watch Root Folders for file changes (WatchLibraryForChanges) must be Off");
             if (_config.AutoUnmonitorPreviouslyDownloadedTracks) settings.Add("Unmonitor deleted tracks (AutoUnmonitorPreviouslyDownloadedTracks) must be Off");
             if (string.IsNullOrWhiteSpace(_config.RecycleBin)) settings.Add("Recycle Bin (RecycleBin) must be set");
-            if (settings.Count > 0) return "stock settings: " + string.Join("; ", settings);
+            return settings.Count > 0 ? string.Join("; ", settings) : null;
+        }
 
+        private string AddOnlyPlanProblem(Observation observed)
+        {
             var adds = observed.Plan.Decisions.Where(d => d.Action == MergeAction.AddMissing).ToList();
             if (adds.Count == 0) return "the approved plan adds no missing track";
             foreach (var decision in adds)
