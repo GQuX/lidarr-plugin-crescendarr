@@ -1,5 +1,7 @@
 # Audit beta 2: inventory scale benchmarks (synthetic), 2026-12-06
 
+> **Superseded in part (2026-12-06):** these are the SYNTHETIC pure-Core results. The running-Lidarr measurements in PR #90 (`docs/release-gates/beta2-release-candidate.md` §5) supersede the memory and responsiveness figures here: peak Lidarr memory was about 2× the synthetic retained heap (about 1.0–1.6 GB at 100k, 2.2–3.3 GB at 250k). They also found a second scale defect: the database phase, quadratic through per-artist stock queries (26 min at 250k), which is fixed in #90 (25 s per run). Probe-window starvation (finding 4) is fixed in #90 by rotating availability coverage (D7).
+
 **Harness:** `tools/benchmarks/inventory` (added in PR #88). Run it in a disposable Linux container; it creates and deletes its own sparse files and never touches a real library.
 
 ```sh
