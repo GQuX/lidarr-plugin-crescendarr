@@ -9,6 +9,9 @@ internal static class JournalRootSpecs
         ("W1 journal root: never used is the only 'nothing to recover'; a used store whose folder vanished is LOST and blocks", NeverUsedVersusLost),
         ("W1 journal root: unreadable (permission, corrupt or foreign marker, file in place) blocks; legacy unmarked stores still list their operations", Unreadable),
         ("W1 journal identity: an empty replacement or a substituted journal blocks; partial initialization and older stores complete safely", Identity),
+        ("W1 operation index: deleting ONE operation (folder or journal) is Lost; recording needs a present store; migration keeps the index", OperationIndex),
+        ("W1 crash states: every point of the initialization sequence reopens safely; an interrupted index write keeps the old index", CrashStates),
+        ("W1 independent processes: initialize, index and loss are seen identically by separate restarted processes", IndependentProcesses),
     };
 
     private static void Check(bool condition, string message)
@@ -122,6 +125,117 @@ internal static class JournalRootSpecs
             Directory.CreateDirectory(box.Ops);
             Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Unreadable, "after migration an empty replacement is detected too");
         }
+    }
+
+    private static void Publish(Box box, string id)
+    {
+        Directory.CreateDirectory(Path.Combine(box.Ops, id));
+        File.WriteAllText(Path.Combine(box.Ops, id, "journal.json"), "{}");
+    }
+
+    private static void OperationIndex()
+    {
+        using var box = new Box();
+        Check(!JournalRoot.RecordOperation(box.Root, box.AppData, "op-x"), "nothing is recorded before the store is initialized");
+        Check(JournalRoot.MarkInUse(box.Root, box.AppData), "initialize");
+        Publish(box, "op-1");
+        Publish(box, "op-2");
+        Check(JournalRoot.RecordOperation(box.Root, box.AppData, "op-1") && JournalRoot.RecordOperation(box.Root, box.AppData, "op-2"), "record two operations");
+        Check(JournalRoot.RecordOperation(box.Root, box.AppData, "op-1"), "recording twice is idempotent");
+        var present = JournalRoot.Read(box.Root, box.AppData);
+        Check(present.Status == JournalRootStatus.Present && present.Operations.Count == 2, "both listed");
+
+        File.Delete(Path.Combine(box.Ops, "op-2", "journal.json"));
+        var noJournal = JournalRoot.Read(box.Root, box.AppData);
+        Check(noJournal.Status == JournalRootStatus.Lost && noJournal.Blocks && noJournal.Why.Contains("op-2", StringComparison.Ordinal) && noJournal.Operations.Count == 0,
+            "an indexed operation without its journal is LOST (never Unpublished): " + noJournal.Why);
+        Directory.Delete(Path.Combine(box.Ops, "op-2"), recursive: true);
+        var gone = JournalRoot.Read(box.Root, box.AppData);
+        Check(gone.Status == JournalRootStatus.Lost && gone.Why.Contains("op-2", StringComparison.Ordinal), "an indexed operation whose folder was deleted is LOST: " + gone.Why);
+        Check(!JournalRoot.MarkInUse(box.Root, box.AppData) && !JournalRoot.RecordOperation(box.Root, box.AppData, "op-3"), "no new operation while one is lost");
+
+        // A first-slice marker (root only) with operations on disk: migration records the identity and keeps any index.
+        using var old = new Box();
+        Publish(old, "op-a");
+        Directory.CreateDirectory(Path.GetDirectoryName(JournalRoot.MarkerPath(old.AppData))!);
+        File.WriteAllText(JournalRoot.MarkerPath(old.AppData), "{\"Schema\":1,\"Root\":" + System.Text.Json.JsonSerializer.Serialize(Path.GetFullPath(old.Root)) + ",\"Operations\":[\"op-a\"]}");
+        Check(JournalRoot.MarkInUse(old.Root, old.AppData), "migrate");
+        Directory.Delete(Path.Combine(old.Ops, "op-a"), recursive: true);
+        Check(JournalRoot.Read(old.Root, old.AppData).Status == JournalRootStatus.Lost, "the migrated marker kept its index");
+    }
+
+    private static void CrashStates()
+    {
+        // Crash after the folder, before the identity: no marker, folder without identity (reads like a pre-W1 store).
+        using (var box = new Box())
+        {
+            Directory.CreateDirectory(box.Ops);
+            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Present, "folder-only reopens");
+            Check(JournalRoot.MarkInUse(box.Root, box.AppData) && JournalRoot.Read(box.Root, box.AppData).StoreId != null, "and completes");
+        }
+
+        // Crash leaving a temporary file from an interrupted durable write of the marker: the old marker stays authoritative.
+        using (var box = new Box())
+        {
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            Publish(box, "op-1");
+            JournalRoot.RecordOperation(box.Root, box.AppData, "op-1");
+            var before = File.ReadAllText(JournalRoot.MarkerPath(box.AppData));
+            File.WriteAllText(JournalRoot.MarkerPath(box.AppData) + ".tmp-crash", "{ torn");
+            Check(File.ReadAllText(JournalRoot.MarkerPath(box.AppData)) == before && JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Present,
+                "a leftover partial write does not change the marker");
+            Directory.Delete(Path.Combine(box.Ops, "op-1"), recursive: true);
+            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Lost, "and the recorded index still protects the operation");
+        }
+
+        // A torn marker itself (should a durable write ever be bypassed): unreadable, blocking, never re-initialized.
+        using (var box = new Box())
+        {
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            File.WriteAllText(JournalRoot.MarkerPath(box.AppData), "{\"Schema\":1,\"Ro");
+            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Unreadable && !JournalRoot.MarkInUse(box.Root, box.AppData), "a torn marker blocks and is never overwritten");
+        }
+    }
+
+    private static string Child(string action, Box box, string arg = "")
+    {
+        var host = Environment.ProcessPath!;
+        var info = new System.Diagnostics.ProcessStartInfo(host) { RedirectStandardOutput = true, UseShellExecute = false };
+        if (Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase)) info.ArgumentList.Add(typeof(JournalRootSpecs).Assembly.Location);
+        foreach (var a in new[] { "--w1-child", action, box.Root, box.AppData, arg }) info.ArgumentList.Add(a);
+        using var process = System.Diagnostics.Process.Start(info)!;
+        var output = process.StandardOutput.ReadToEnd().Trim();
+        process.WaitForExit();
+        return output;
+    }
+
+    /// <summary>Child-process entry: one W1 action in a fresh process; prints the result.</summary>
+    public static int ChildMain(string[] args)
+    {
+        var (action, root, appData, arg) = (args[1], args[2], args[3], args.Length > 4 ? args[4] : "");
+        Console.WriteLine(action switch
+        {
+            "read" => JournalRoot.Read(root, appData).Status.ToString(),
+            "mark" => JournalRoot.MarkInUse(root, appData).ToString(),
+            "record" => JournalRoot.RecordOperation(root, appData, arg).ToString(),
+            _ => "unknown",
+        });
+        return 0;
+    }
+
+    private static void IndependentProcesses()
+    {
+        using var box = new Box();
+        Check(Child("read", box) == "NeverUsed", "fresh process: never used");
+        Check(Child("mark", box) == "True", "process A initializes");
+        Publish(box, "op-1");
+        Check(Child("record", box, "op-1") == "True", "process B records an operation");
+        Check(Child("read", box) == "Present", "process C reopens it");
+        Directory.Delete(Path.Combine(box.Ops, "op-1"), recursive: true);
+        Check(Child("read", box) == "Lost" && Child("mark", box) == "False", "process D sees the deleted operation as lost and starts nothing");
+        Directory.Delete(box.Ops, recursive: true);
+        Directory.CreateDirectory(box.Ops);
+        Check(Child("read", box) == "Unreadable" && Child("mark", box) == "False", "process E sees an empty replacement and never initializes it");
     }
 
     private static void Unreadable()

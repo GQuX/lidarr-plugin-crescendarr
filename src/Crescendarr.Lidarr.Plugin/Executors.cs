@@ -295,6 +295,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             };
             var manifest = JournalEngine.Begin(binding);
             Save(opRoot, manifest);
+            // W1: index the published operation in the journal marker BEFORE the first destructive step, so that a later
+            // loss of this operation folder alone is detected (Lost) instead of silently forgetting the album.
+            if (!JournalRoot.RecordOperation(root, _appFolder.AppDataFolder, operationId))
+                throw new CommandFailedException("The operation could not be recorded in the journal index; no destructive step was taken (recovery will review it).");
             context.Manifest = manifest;
             CrescendarrGuard.Emit(_logger, $"OPERATION_PUBLISHED op={operationId} upgrades={upgrades.Count} additions={additions.Count} kept={kept.Count} albumLyricBackups={albumLyrics.Count}");
 

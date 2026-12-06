@@ -8,8 +8,9 @@ internal static class Program
 {
     private static string root = string.Empty;
 
-    public static int Main()
+    public static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--w1-child") return JournalRootSpecs.ChildMain(args);
         var specs = new (string Name, Action Test)[]
         {
             ("Streaming Sha equals whole-buffer SHA-256 on a multi-chunk file", StreamingSha),

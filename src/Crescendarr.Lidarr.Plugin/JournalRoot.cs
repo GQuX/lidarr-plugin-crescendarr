@@ -20,6 +20,11 @@
 //   - Partial initialization (crash between the identity and the marker): the folder has an identity but there is no
 //     marker. It reads Present (no information was lost) and the next MarkInUse completes the marker from the folder's id.
 //   - Stores created before W1 (a folder without identity, no marker) read Present and are migrated on the next use.
+//   - OPERATION INDEX (append-only, in the marker): every operation id is recorded right after its write-ahead journal is
+//     published and before its first destructive step. Operation folders are never deleted by the writer, so an indexed
+//     operation whose folder or journal.json is gone is LOST (selective deletion of one operation, which the store id
+//     alone cannot detect). A crash between publication and indexing leaves an unindexed but present operation, which
+//     recovery handles as before.
 // Operator re-initialization after a loss is explicit and documented (design part A); this code never does it.
 using System.Text;
 using System.Text.Json;
@@ -46,6 +51,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             public string Root { get; set; } = string.Empty;
             public string StoreId { get; set; } = string.Empty;
             public DateTime CreatedUtc { get; set; }
+            public List<string> Operations { get; set; } = new List<string>();
         }
 
         private sealed class Identity
@@ -108,6 +114,17 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     return Blocked(JournalRootStatus.Unreadable, $"the journal folder belongs to another journal store ({identity.StoreId}, expected {marked.StoreId}): it was substituted");
             }
 
+            foreach (var indexed in marked?.Operations ?? new List<string>())
+            {
+                var opRoot = Path.Combine(ops, indexed);
+                var folderState = Disk.Probe(opRoot);
+                var journalState = folderState == Disk.PathState.Directory ? Disk.Probe(Path.Combine(opRoot, "journal.json")) : Disk.PathState.Absent;
+                if (folderState == Disk.PathState.Error || journalState == Disk.PathState.Error)
+                    return Blocked(JournalRootStatus.Unreadable, $"operation {indexed} cannot be examined (I/O error, stale mount or permission)");
+                if (folderState != Disk.PathState.Directory || journalState != Disk.PathState.File)
+                    return Blocked(JournalRootStatus.Lost, $"operation {indexed} was recorded but its {(folderState != Disk.PathState.Directory ? "folder" : "journal")} is gone: its album may be in an interrupted state");
+            }
+
             try
             {
                 var operations = Directory.GetDirectories(ops).OrderBy(d => d, StringComparer.Ordinal).ToList();
@@ -148,10 +165,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     var marker = new Marker { Schema = 1, Root = Path.GetFullPath(root), StoreId = storeId, CreatedUtc = DateTime.UtcNow };
                     Disk.WriteDurable(MarkerPath(appData), Encoding.UTF8.GetBytes(JsonSerializer.Serialize(marker)), replace: false);
                 }
-                else if (current.StoreId == null)
+                else if (current.StoreId == null || ReadMarker(appData) is { StoreId.Length: 0 })
                 {
-                    // A marker from the first W1 slice (root only, no id) is completed with the folder's new identity.
-                    var marker = new Marker { Schema = 1, Root = Path.GetFullPath(root), StoreId = storeId, CreatedUtc = DateTime.UtcNow };
+                    // A marker from the first W1 slice (root only, no id) is completed with the folder's identity.
+                    var marker = ReadMarker(appData) ?? new Marker { Schema = 1, Root = Path.GetFullPath(root), CreatedUtc = DateTime.UtcNow };
+                    marker.StoreId = storeId;
                     Disk.WriteDurable(MarkerPath(appData), Encoding.UTF8.GetBytes(JsonSerializer.Serialize(marker)), replace: true);
                 }
 
@@ -162,6 +180,30 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return false;
             }
         }
+
+        /// <summary>
+        /// Append <paramref name="operationId"/> to the operation index. Called after the operation's journal is published and
+        /// before its first destructive step; false (do not proceed) when the store is not Present or the index cannot be written.
+        /// </summary>
+        public static bool RecordOperation(string root, string appData, string operationId)
+        {
+            if (Read(root, appData).Status != JournalRootStatus.Present) return false;
+            try
+            {
+                var marker = ReadMarker(appData);
+                if (marker == null || marker.StoreId.Length == 0) return false;
+                if (!marker.Operations.Contains(operationId, StringComparer.Ordinal)) marker.Operations.Add(operationId);
+                Disk.WriteDurable(MarkerPath(appData), Encoding.UTF8.GetBytes(JsonSerializer.Serialize(marker)), replace: true);
+                return ReadMarker(appData)?.Operations.Contains(operationId, StringComparer.Ordinal) == true;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        private static Marker? ReadMarker(string appData) =>
+            Disk.Probe(MarkerPath(appData)) == Disk.PathState.File && TryReadJson<Marker>(MarkerPath(appData), out var marker, out _) ? marker : null;
 
         private static bool TryReadJson<T>(string path, out T? value, out string why) where T : class
         {
