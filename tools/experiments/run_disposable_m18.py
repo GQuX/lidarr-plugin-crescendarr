@@ -599,10 +599,13 @@ def lane_journal_lost(lane: Lane, mode: str) -> None:
         note(f"HEALTH {[m[:200] for m in health if 'Crescendarr' in m]}")
         check(any("journal store" in m for m in health), "health shows a journal-store error")
 
+        fresh = plan_until_completed(host, GOOD)
         start = len(host.text())
-        result = host.command(import_body(plan))
+        result = host.command({"name": "CrescendarrImport", "downloadId": field(fresh, "download"), "planId": field(fresh, "planId") or "none"})
         attempt = host.text()[start:]
         note("IMPORT_WHILE_UNRESOLVED " + status(result) + " " + (re.findall(r"IMPORT_REFUSED[^\n]*", attempt) or ["(none)"])[-1][:300])
+        check(f"journal-store-{'lost' if mode == 'removed' else 'unreadable'}" in attempt and "IMPORT_REFUSED" in attempt,
+              f"a FRESH import for the album is refused because of the journal store (fresh disposition={field(fresh, 'disposition')})")
         check("NATIVE_IMPORT" not in attempt and "OPERATION_PUBLISHED" not in attempt, "a new import for the album was not started")
         check(files_state(library) == before, "zero library change while the journal store is " + mode)
         check(not (ops / "store.json").exists(), "the replacement folder was never initialized as a new journal")
@@ -613,8 +616,16 @@ def lane_journal_lost(lane: Lane, mode: str) -> None:
         shutil.move(str(hold), str(ops))
         note("JOURNAL_RESTORED original ops folder moved back")
         host = lane.boot()
+        # With the journal back, the established M18/M19 path resumes: the placed file has no row, so recovery stops for
+        # typed operator approval (no scan was run), and the approved register-placed completes the operation.
         state, text = recover(host)
-        check(state == "completed" and "outcome=Completed" in text, "with the original journal restored, recovery completes")
+        check(state == "failed" and "outcome=OperatorApprovalRequired" in text, "with the original journal restored, recovery resumes and stops for operator approval")
+        op = lane.op_root().name
+        allowed, token, _ = propose(host, op, "register-placed")
+        check(allowed and token, "register-placed is proposable on the restored journal")
+        result, text = approve(host, op, "register-placed", token)
+        note("RECOVERY " + host.wait_log(r"IMPORT_OUTCOME[^\n]*outcome=Completed[^\n]*").group(0))
+        check(result == "applied", "the approved registration completed the operation")
         final = verify_consistent(lane, f"after-journal-{mode}-restore", [1], 2, [3])
         host = replay_and_restart(lane, host, final, "after-replay")
     finally:
