@@ -248,6 +248,11 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
 
             Download("Crescendarr Synthetic Album [good]", ReleaseMbid, 2);
             Download("Crescendarr Synthetic Album [wrong edition]", AltReleaseMbid, 3);
+            // Add-only: an AMBIGUOUS candidate set (a second file claims track 3): must never import.
+            Download("Crescendarr Synthetic Album [ambiguous]", ReleaseMbid, 2);
+            var duplicate = Path.Combine(prepared, "Crescendarr Synthetic Album [ambiguous]", "03 - Synthetic Track 3 (second copy).mp3");
+            File.WriteAllBytes(duplicate, SilentMp3(256, Seconds(3), out _));
+            Tag(duplicate, 3, ReleaseMbid, Uuid(2, 3));
 
             // M29: downloads WITHOUT embedded MusicBrainz IDs, as ordinary Usenet releases often are. Title/number/disc/
             // album/artist tags only; the remix variant changes the titles; the conflict variant carries a wrong recording ID.
