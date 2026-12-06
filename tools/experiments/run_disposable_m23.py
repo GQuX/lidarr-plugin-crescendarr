@@ -416,8 +416,11 @@ def lane_72m(lane: Lane, boundary: str, after: str) -> None:
                 commands[name] = f"api-unavailable:{type(error).__name__}"
         note(f"MATRIX_WHILE_FROZEN boundary={point} outcomes={[o[:160] for o in outcomes]} published={text.count('OPERATION_PUBLISHED')} "
              f"natives={text.count('NATIVE_IMPORT ')} commands={commands} refusals={re.findall(r'(?:IMPORT_REFUSED|CYCLE_REFUSED|WRITER_REFUSED)[^\n]{0,160}', text)}")
-        check(not any("outcome=Completed" in o for o in outcomes), "while frozen, nothing reported Completed")
-        check(text.count("OPERATION_PUBLISHED") == 1, "while the first operation is unresolved, no second operation was published")
+        # before-finish: every mutation finished BEFORE the freeze; a verified Completed is honest there, nowhere else.
+        if not point.startswith("before-finish"):
+            check(not any("outcome=Completed" in o for o in outcomes), "while frozen, nothing reported Completed")
+        published = set(re.findall(r"OPERATION_PUBLISHED op=([0-9a-f-]+)", text))   # every line is logged twice
+        check(len(published) == 1, f"while the first operation is unresolved, no second operation was published ({published})")
 
         if after == "resume":
             SHARE.signal_server(signal.SIGCONT)
@@ -456,7 +459,7 @@ def lane_72m(lane: Lane, boundary: str, after: str) -> None:
 
         state, final = finish_recovery(lane, host, f"{point}-{after}")
         text = host.text()
-        check(text.count("OPERATION_PUBLISHED") <= 1 or after in ("kill", "sigterm"), "no second operation was ever published")
+        check(len(set(re.findall(r"OPERATION_PUBLISHED op=([0-9a-f-]+)", text))) <= 1, "no second operation was ever published")
         check(all(sha(lane.lyric(n)) == s for n, s in before_lyrics.items()), "every album lyric still has its original bytes")
         op = lane.op_root()
         journal_state = json.loads((op / "outcome.json").read_text()).get("outcome") if (op / "outcome.json").exists() else "(no terminal outcome)"
