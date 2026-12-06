@@ -158,7 +158,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public int CycleMinutes { get; set; }
 
         [FieldDefinition(4, Label = "Recording inventory", Type = FieldType.Select, SelectOptions = typeof(CrescendarrRecordingInventory),
-            HelpText = "Off (default) never runs it. Daily writes a catalog-level duplicate report to crescendarr-audit/recordings about 10 minutes after Lidarr starts and then once a day. It reads Lidarr's database and checks at most 2,000 files' availability per run (rotating through your library across runs). While it runs, Lidarr's memory grows noticeably (measured: about 1 GB more at 100,000 tracks and 2 GB more at 250,000 tracks), then drops back. It never changes anything.")]
+            HelpText = "Off (default) never runs it. Daily writes a catalog-level duplicate report to crescendarr-audit/recordings about 10 minutes after Lidarr starts and then once a day. It reads Lidarr's database and checks at most 2,000 files' availability per run (rotating through your library across runs). While it runs, Lidarr uses noticeably more memory (measured peaks: about 1-1.6 GB at 100,000 tracks and 2-3.3 GB at 250,000 tracks); the runtime may keep some of it afterwards. It never changes anything.")]
         public int RecordingInventory { get; set; }
 
         [FieldDefinition(5, Label = "Audio inspection (recording inventory)", Type = FieldType.Select, SelectOptions = typeof(CrescendarrAudioInspection),

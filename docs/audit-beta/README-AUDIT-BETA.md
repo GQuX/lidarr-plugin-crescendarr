@@ -118,9 +118,9 @@ Space is reported in separate figures: *theoretical*, *blocked while monitored*,
 
 - **The download preview** is light: it reads only the selected clients' completed downloads.
 - **The recording inventory (opt-in)** reads Lidarr's whole catalog from its database and holds it in memory while it runs:
-  - **measured inside a running Lidarr:** peak memory about 0.5 GB at 10,000 tracks, 0.9 GB at 50,000, 1.25 GB at 100,000 and 2.4 GB at 250,000, against about 0.25 GB idle. It is released when the run finishes;
+  - **measured inside a running Lidarr** (three runs back to back): peak memory about 0.4–0.5 GB at 10,000 tracks, 0.7–1.1 GB at 50,000, 1.0–1.6 GB at 100,000 and 2.2–3.3 GB at 250,000, against about 0.25–0.35 GB idle. Lidarr's .NET runtime does not always return this memory to the system right away, so consecutive runs showed higher peaks;
   - leave it **Off** on hosts with little memory;
-  - it runs as one queued Lidarr command, once a day. Other Lidarr commands and the web interface stayed as responsive as when idle during the measured runs.
+  - it runs as one queued Lidarr command, once a day. During the measured runs other Lidarr commands ran at their usual speed, and the web API stayed responsive (95th percentile under 0.2 s while the inventory ran, a few milliseconds when idle).
 - The release-gate document `docs/release-gates/beta2-release-candidate.md` records the measured database time, memory and responsiveness.
 
 ## Upgrade, roll back, uninstall
