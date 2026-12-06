@@ -40,6 +40,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public static readonly TimeSpan PerProbe = TimeSpan.FromSeconds(2);
         public static readonly TimeSpan ProbeTotal = TimeSpan.FromSeconds(60);
 
+        /// <summary>Beta 2: the per-run root-folder check (one bounded stat per root).</summary>
+        public static readonly TimeSpan RootTotal = TimeSpan.FromSeconds(20);
+
         private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
 
         private readonly INotificationFactory _notifications;
@@ -122,16 +125,23 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var rotationPath = Path.Combine(state, "recordings", "availability-observations.json");
             var (rotationState, rotationReset) = AvailabilityRotation.Deserialize(File.Exists(rotationPath) ? File.ReadAllText(rotationPath) : null);
             var plan = AvailabilityRotation.Plan(eligible, rotationState, ProbeBudget);
+            // Every root folder of an eligible copy is checked in THIS run (one bounded stat each). Copies on a root that does
+            // not answer as available (or after the worker got stuck) may not use an earlier run's observation: their
+            // storage is unavailable or unknown now, so history never supports a current availability claim for them.
+            var rootStates = BoundedProbe.Shared.ProbeRoots(rootOf.Values, PerProbe, RootTotal);
             var requests = plan.Requests.Select(c => new ProbeRequest(c.TrackFileId, c.Path, c.Size, rootOf[c.TrackFileId])).ToList();
             var probe = BoundedProbe.Shared.Run(requests, PerProbe, ProbeTotal, ProbeBudget);
             var answers = probe.Answers.ToDictionary(a => a.Key, a => Enum.Parse<Availability>(a.Value.ToString()));
-            var rotation = AvailabilityRotation.Apply(plan, eligible, rotationState, answers, runUtc);
+            var historyUnusable = rootOf.Where(p => probe.WorkerStuck || !rootStates.TryGetValue(p.Value, out var s) || s != ProbeAnswer.Available)
+                .Select(p => p.Key).ToHashSet();
+            var rotation = AvailabilityRotation.Apply(plan, eligible, rotationState, answers, runUtc, historyUnusable);
             // Saved before anything else: a run interrupted from here on repeats nothing it already observed; one interrupted
             // before this point simply probes the same window again (conservative).
             Disk.WriteDurable(rotationPath, AvailabilityRotation.Serialize(rotation.State), replace: true);
             var availability = new Dictionary<int, Availability>(rotation.Availability);
             foreach (var id in outsideRoots) availability[id] = Availability.Unavailable;
-            var result = RecordingInventory.Build(input with { FileAvailability = availability, AvailabilityObservedUtc = rotation.ObservedUtc, ObservationRunUtc = runUtc }, ranking);
+            var observedAt = new Dictionary<int, DateTime>(rotation.ObservedUtc);
+            var result = RecordingInventory.Build(input with { FileAvailability = availability, AvailabilityObservedUtc = observedAt, ObservationRunUtc = runUtc }, ranking);
 
             // Phase 3 (M31b, opt-in): embedded-tag evidence for duplicate candidates only, on the same single worker.
             InspectionReport inspection = null;
@@ -143,17 +153,29 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 var cache = AudioEvidenceInspector.LoadCache(cachePath);
                 inspection = new AudioEvidenceInspector(BoundedProbe.Shared, StockTagReader.Read).Inspect(candidates, cache, settings.AudioInspectionBudget, AudioEvidenceInspector.Total);
                 Disk.WriteDurable(cachePath, AudioEvidenceInspector.Serialize(cache), replace: true);
-                // M31b-1.1: a file found changed during inspection keeps no stale 'Available' from the M31a probe.
-                foreach (var (id, observed) in inspection.AvailabilityChanges ?? new Dictionary<int, Availability>()) availability[id] = observed;
+                // M31b-1.1: a file found changed during inspection keeps no stale 'Available' from the M31a probe. Beta 2: the
+                // change is also written into the rotation state (and saved again), so the earlier observation cannot reappear
+                // on the next run.
+                var changes = inspection.AvailabilityChanges ?? new Dictionary<int, Availability>();
+                foreach (var (id, observed) in changes)
+                {
+                    availability[id] = observed;
+                    observedAt[id] = runUtc;
+                }
+
+                if (changes.Count > 0)
+                    Disk.WriteDurable(rotationPath, AvailabilityRotation.Serialize(AvailabilityRotation.RecordLater(rotation.State, eligible, changes, runUtc)), replace: true);
                 var identities = Identities(input, result, inspection.Readings);
-                result = RecordingInventory.Build(input with { FileAvailability = availability, FileIdentity = identities, AvailabilityObservedUtc = rotation.ObservedUtc, ObservationRunUtc = runUtc }, ranking);
+                result = RecordingInventory.Build(input with { FileAvailability = availability, FileIdentity = identities, AvailabilityObservedUtc = observedAt, ObservationRunUtc = runUtc }, ranking);
             }
 
             var notes = new List<string>(probe.Notes);
             if (outsideRoots.Count > 0) notes.Add($"{outsideRoots.Count} cop(ies) lie outside every configured root folder: treated as unknown");
             if (rotationReset != null) notes.Add(rotationReset);
-            notes.Add($"availability coverage: this run checked {rotation.Counters["observedThisRun"]} of {rotation.Counters["eligibleFiles"]} eligible copies " +
-                $"({rotation.Counters["windowGroups"]} of {rotation.Counters["eligibleGroups"]} recordings); {rotation.Counters["usableFromEarlierRuns"]} copies use an earlier run's " +
+            notes.Add($"availability coverage: this run confirmed {rotation.Counters["confirmedThisRun"]} of {rotation.Counters["eligibleFiles"]} eligible copies " +
+                $"({rotation.Counters["windowGroups"]} of {rotation.Counters["eligibleGroups"]} recordings in this run's window); {rotation.Counters["uncheckableThisRun"]} could not be checked and " +
+                $"{rotation.Counters["unreachedThisRun"]} were not reached (both stay unknown); {rotation.Counters["historySuppressedStorageUnavailable"]} copies on storage that is unavailable now " +
+                $"ignore earlier observations; {rotation.Counters["usableFromEarlierRuns"]} copies use an earlier run's " +
                 $"observation (at most {AvailabilityRotation.MaxObservationAge.TotalDays:0} days old); {rotation.Counters["neverObserved"] + rotation.Counters["expiredObservations"]} have no current observation and stay undecided; " +
                 $"full passes completed: {rotation.Counters["completedCycles"]}");
             WriteReports(state, input, result, paths, notes, probe, rotation.Counters, dbSeconds, clock.Elapsed.TotalSeconds, message.Reason, settings, inspection);

@@ -112,9 +112,13 @@ public static class AvailabilityRotation
     /// <summary>
     /// Record this run's answers and derive the availability the inventory may use. <paramref name="answers"/> holds the
     /// probe's answer per requested file; a requested file without an answer, or answered NotProbed, was never reached.
+    /// <paramref name="historyUnusable"/>: files whose storage is KNOWN to be unavailable (or unknown) in this run, for
+    /// example because their root folder did not answer. An earlier run's observation of such a file never supports a
+    /// current availability claim: the file is Unavailable for this run, whatever was observed before (its stored history
+    /// is kept for later runs). A file answered in this run is judged by that answer.
     /// </summary>
     public static RotationOutcome Apply(RotationPlan plan, ImmutableArray<RotationGroup> eligible, AvailabilityRotationState previous,
-        IReadOnlyDictionary<int, Availability> answers, DateTime nowUtc)
+        IReadOnlyDictionary<int, Availability> answers, DateTime nowUtc, IReadOnlySet<int>? historyUnusable = null)
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(previous);
@@ -129,13 +133,18 @@ public static class AvailabilityRotation
                 .ToDictionary(o => o.Key, o => o.Value),
         };
 
-        int observedNow = 0, unreached = 0;
+        // Answered = the probe returned something for the copy this run. CONFIRMED = a definite storage answer (available,
+        // missing, size mismatch, reached through a link). An Unavailable answer means the copy could NOT be checked: it is
+        // recorded (so nothing older is believed instead) but it is never counted as checked.
+        int confirmedNow = 0, uncheckable = 0, unreached = 0;
         bool Reached(RotationCopy c) => answers.TryGetValue(c.TrackFileId, out var a) && a != Availability.NotProbed;
         foreach (var copy in plan.Requests)
         {
             if (!Reached(copy)) { unreached++; continue; }
-            state.Observations[copy.TrackFileId] = new AvailabilityObservation { Path = copy.Path, Size = copy.Size, Answer = answers[copy.TrackFileId], ObservedUtc = nowUtc };
-            observedNow++;
+            var answer = answers[copy.TrackFileId];
+            state.Observations[copy.TrackFileId] = new AvailabilityObservation { Path = copy.Path, Size = copy.Size, Answer = answer, ObservedUtc = nowUtc };
+            if (answer == Availability.Unavailable) uncheckable++;
+            else confirmedNow++;
         }
 
         // Advance the cursor past the fully answered prefix of the window only.
@@ -162,10 +171,20 @@ public static class AvailabilityRotation
 
         var availability = new Dictionary<int, Availability>();
         var observedUtc = new Dictionary<int, DateTime>();
-        int earlier = 0, expired = 0, never = 0;
+        int earlier = 0, expired = 0, never = 0, suppressed = 0;
         foreach (var copy in copies.Values)
         {
-            if (!state.Observations.TryGetValue(copy.TrackFileId, out var o)) { never++; continue; }
+            var hasCurrent = state.Observations.TryGetValue(copy.TrackFileId, out var o) && o.ObservedUtc >= nowUtc;
+            if (!hasCurrent && historyUnusable != null && historyUnusable.Contains(copy.TrackFileId))
+            {
+                // Storage known unavailable now: no older observation may claim availability for this run.
+                availability[copy.TrackFileId] = Availability.Unavailable;
+                observedUtc[copy.TrackFileId] = nowUtc;
+                suppressed++;
+                continue;
+            }
+
+            if (o == null) { never++; continue; }
             if (nowUtc - o.ObservedUtc > MaxObservationAge) { expired++; continue; }
             availability[copy.TrackFileId] = o.Answer;
             observedUtc[copy.TrackFileId] = o.ObservedUtc;
@@ -178,14 +197,34 @@ public static class AvailabilityRotation
             ["eligibleFiles"] = plan.EligibleFiles,
             ["windowGroups"] = plan.Window.Length,
             ["windowFiles"] = plan.Requests.Count(),
-            ["observedThisRun"] = observedNow,
+            ["observedThisRun"] = confirmedNow + uncheckable,
+            ["confirmedThisRun"] = confirmedNow,
+            ["uncheckableThisRun"] = uncheckable,
             ["unreachedThisRun"] = unreached,
             ["usableFromEarlierRuns"] = earlier,
+            ["historySuppressedStorageUnavailable"] = suppressed,
             ["expiredObservations"] = expired,
             ["neverObserved"] = never,
             ["completedCycles"] = state.CompletedCycles,
         };
         return new RotationOutcome(state, availability, observedUtc, counters);
+    }
+
+    /// <summary>
+    /// Record observations made LATER in the same run (for example by embedded-tag inspection, which stats each file it
+    /// reads): a file found changed, missing or unreachable replaces its stored observation, so the earlier answer cannot
+    /// reappear on the next run. Files that are not eligible are ignored. Returns the same state object, updated.
+    /// </summary>
+    public static AvailabilityRotationState RecordLater(AvailabilityRotationState state, ImmutableArray<RotationGroup> eligible,
+        IReadOnlyDictionary<int, Availability> observed, DateTime nowUtc)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(observed);
+        var copies = eligible.SelectMany(g => g.Copies).GroupBy(c => c.TrackFileId).ToDictionary(g => g.Key, g => g.First());
+        foreach (var (id, answer) in observed)
+            if (copies.TryGetValue(id, out var copy) && answer != Availability.NotProbed)
+                state.Observations[id] = new AvailabilityObservation { Path = copy.Path, Size = copy.Size, Answer = answer, ObservedUtc = nowUtc };
+        return state;
     }
 
     private static void Advance(AvailabilityRotationState state, ImmutableArray<RotationGroup> eligible, int start, int taken)

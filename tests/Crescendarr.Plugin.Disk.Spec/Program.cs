@@ -23,6 +23,7 @@ internal static class Program
             ("Probe distinguishes absent, file and directory", ProbeStates),
             ("M31a bounded probe: available files, one worker thread", BoundedAvailable),
             ("M31a bounded probe: an unreachable root makes its files unknown without per-file calls", BoundedRootDown),
+            ("Beta 2 bounded probe: every root is checked per run; unreachable, frozen and stuck roots are never reported available", BoundedRootStates),
             ("M31a bounded probe: a frozen call returns within the deadline, latches stuck, never spawns a second thread", BoundedFrozen),
             ("M31a bounded probe: per-run stat budget and total deadline leave the rest NotProbed (unknown)", BoundedBudget),
             ("M31a bounded probe: real files on disk (missing, size mismatch, symlink, available)", BoundedRealFiles),
@@ -201,6 +202,30 @@ internal static class Program
         var report = probe.Run(Requests("/nas", 4), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10), 100);
         Check(report.Answers.Values.All(a => a == ProbeAnswer.Unavailable) && fileCalls == 0, "root down: every copy unknown, no file stat issued");
         Check(report.Notes.Any(n => n.Contains("never treated as absent", StringComparison.Ordinal)), "the note says unknown, not absent");
+    }
+
+    private static void BoundedRootStates()
+    {
+        using var frozen = new ManualResetEventSlim(false);
+        var probe = new BoundedProbe(root => root switch
+        {
+            "/up" => ProbeAnswer.Available,
+            "/wfrozen" => frozen.Wait(TimeSpan.FromSeconds(10)) ? ProbeAnswer.Available : ProbeAnswer.Available,
+            _ => ProbeAnswer.Unavailable,
+        }, _ => ProbeAnswer.Available);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var states = probe.ProbeRoots(new[] { "/up", "/down", "/up", "/wfrozen", "/zlast" }, TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(20));
+        Check(clock.Elapsed < TimeSpan.FromSeconds(3), $"bounded ({clock.ElapsedMilliseconds} ms)");
+        // Roots are checked in ordinal order; a stuck worker makes every later root unknown (see below).
+        Check(states.Count == 4 && states["/up"] == ProbeAnswer.Available && states["/down"] == ProbeAnswer.Unavailable,
+            "each distinct root is checked once; a root that does not answer as available is not available");
+        Check(states["/wfrozen"] == ProbeAnswer.Unavailable && probe.Stuck && states["/zlast"] == ProbeAnswer.Unavailable,
+            "a frozen root times out as unavailable, latches the worker, and later roots are unavailable without any call");
+        frozen.Set();
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (probe.Stuck && waited.Elapsed < TimeSpan.FromSeconds(5)) Thread.Sleep(20);
+        Check(probe.ProbeRoots(new[] { "/up" }, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5))["/up"] == ProbeAnswer.Available && probe.ThreadsCreated == 1,
+            "once the call returns, the same single worker answers again");
     }
 
     private static void BoundedFrozen()

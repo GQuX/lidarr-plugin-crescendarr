@@ -15,6 +15,9 @@ internal static class RotationSpecs
         ("V06 rotation: observations older than the maximum age are treated as never probed", Expiry),
         ("V07 rotation + inventory: earlier-run evidence is labelled with its date; an unobserved copy keeps the group undecided; action-eligible stays 0", FreshnessInInventory),
         ("V08 rotation: state round-trips; corrupt or foreign-schema state restarts from nothing (nothing assumed available)", StateFile),
+        ("V09 rotation: a change found later in the run (tag inspection) replaces the stored observation; the old answer never reappears", LaterObservations),
+        ("V10 rotation: storage unavailable now suppresses earlier observations for every file on it, including outside the window; history is kept for later runs", UnavailableStorage),
+        ("V11 rotation: a copy that could not be checked is never counted as checked and keeps its earlier date; only definite answers count as confirmed", HonestCounters),
     };
 
     private static void Check(bool condition, string message)
@@ -213,6 +216,64 @@ internal static class RotationSpecs
         var undecided = partial.Groups.Single();
         Check(undecided.Decision == GroupDecision.Undecided && undecided.Copies.All(c => c.Role == "Undecided"), "an unobserved copy keeps the whole group undecided");
         Check(partial.Space.TheoreticalCopies == 0 && partial.Space.ActionEligibleCopies == 0, "no space is claimed for it");
+    }
+
+    private static void LaterObservations()
+    {
+        var groups = Groups(2, 2);
+        var (state, _, _) = Run(groups, new AvailabilityRotationState(), 4, T0);
+        var resized = groups[0].Copies[0].TrackFileId;
+        var vanished = groups[1].Copies[1].TrackFileId;
+        // Tag inspection (later in the same run) found one copy resized and one gone.
+        AvailabilityRotation.RecordLater(state, groups, new Dictionary<int, Availability> { [resized] = Availability.SizeMismatch, [vanished] = Availability.Missing, [999] = Availability.Missing }, T0);
+        var (saved, _) = AvailabilityRotation.Deserialize(AvailabilityRotation.Serialize(state));
+        Check(!saved.Observations.ContainsKey(999), "a file that is not eligible is not recorded");
+        // Next run: nothing new is probed for those groups (budget too small for any group).
+        var plan = AvailabilityRotation.Plan(groups, saved, 1);
+        var next = AvailabilityRotation.Apply(plan, groups, saved, new Dictionary<int, Availability>(), T0.AddDays(1));
+        Check(next.Availability[resized] == Availability.SizeMismatch && next.Availability[vanished] == Availability.Missing,
+            "after saving and reloading, the later finding stands; the run's earlier Available does not reappear");
+        Check(next.Availability[groups[0].Copies[1].TrackFileId] == Availability.Available, "untouched copies keep their observation");
+    }
+
+    private static void UnavailableStorage()
+    {
+        var groups = Groups(2, 2, 2);
+        var (state, _, _) = Run(groups, new AvailabilityRotationState(), 6, T0);   // day 0: everything Available
+        var down = groups[1].Copies.Concat(groups[2].Copies).Select(c => c.TrackFileId).ToHashSet();   // their root is down today
+        var plan = AvailabilityRotation.Plan(groups, state, 2);   // window: the first group only (on the healthy root)
+        Check(plan.Window.Single().Key == groups[0].Key, "today's window covers only the healthy root's group");
+        var today = AvailabilityRotation.Apply(plan, groups, state, AllAvailable(plan), T0.AddDays(1), down);
+        Check(down.All(id => today.Availability[id] == Availability.Unavailable && today.ObservedUtc[id] == T0.AddDays(1)),
+            "files on unavailable storage, OUTSIDE the window, are Unavailable today: day-0 history does not claim availability");
+        Check(today.Counters["historySuppressedStorageUnavailable"] == 4 && today.Counters["usableFromEarlierRuns"] == 0, "the suppression is counted");
+        Check(groups[0].Copies.All(c => today.Availability[c.TrackFileId] == Availability.Available), "the healthy root's files are judged by today's answers");
+        Check(down.All(id => today.State.Observations[id].Answer == Availability.Available && today.State.Observations[id].ObservedUtc == T0),
+            "the stored history itself is kept (dated day 0) for when the storage answers again");
+        var recovered = AvailabilityRotation.Apply(AvailabilityRotation.Plan(groups, today.State, 1), groups, today.State, new Dictionary<int, Availability>(), T0.AddDays(2));
+        Check(down.All(id => recovered.Availability[id] == Availability.Available && recovered.ObservedUtc[id] == T0),
+            "once the storage answers, the dated history may support decisions again (labelled as earlier-run evidence)");
+        // A file answered in THIS run on a root marked unusable keeps its own answer.
+        var mixed = AvailabilityRotation.Apply(plan, groups, state, AllAvailable(plan), T0.AddDays(1), groups[0].Copies.Select(c => c.TrackFileId).ToHashSet());
+        Check(groups[0].Copies.All(c => mixed.Availability[c.TrackFileId] == Availability.Available), "a copy answered in this run is judged by that answer");
+    }
+
+    private static void HonestCounters()
+    {
+        var groups = Groups(3);
+        var (state, _, _) = Run(groups, new AvailabilityRotationState(), 3, T0);   // day 0: all three Available
+        var plan = AvailabilityRotation.Plan(groups, state, 3);
+        var ids = groups[0].Copies.Select(c => c.TrackFileId).ToArray();
+        // Day 1: one confirmed, one could not be checked (timed out), one never reached (time budget).
+        var outcome = AvailabilityRotation.Apply(plan, groups, state,
+            new Dictionary<int, Availability> { [ids[0]] = Availability.Available, [ids[1]] = Availability.Unavailable, [ids[2]] = Availability.NotProbed }, T0.AddDays(1));
+        Check(outcome.Counters["confirmedThisRun"] == 1 && outcome.Counters["uncheckableThisRun"] == 1 && outcome.Counters["unreachedThisRun"] == 1,
+            $"only the definite answer counts as confirmed ({string.Join(",", outcome.Counters.Select(c => c.Key + "=" + c.Value))})");
+        Check(outcome.Availability[ids[1]] == Availability.Unavailable, "the copy that could not be checked is Unavailable now, not its earlier Available");
+        Check(outcome.Availability[ids[2]] == Availability.Available && outcome.ObservedUtc[ids[2]] == T0,
+            "the copy that was not reached keeps its day-0 evidence WITH its day-0 date: never shown as freshly checked");
+        Check(outcome.ObservedUtc[ids[0]] == T0.AddDays(1), "the confirmed copy carries today's date");
+        Check(outcome.State.CursorKey == groups[0].Key, "the cursor stays at a group with an unreached copy");
     }
 
     private static void StateFile()

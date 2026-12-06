@@ -112,6 +112,26 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
         /// <summary>
+        /// Beta 2: the current state of each root folder (one bounded stat-only call per root, on the same worker and with
+        /// the same rules as <see cref="Run"/>). Anything but Available (unreachable, timed out, not probed in the time
+        /// budget, worker stuck) means the root's storage is not known to be available in this run.
+        /// </summary>
+        public IReadOnlyDictionary<string, ProbeAnswer> ProbeRoots(IEnumerable<string> roots, TimeSpan perProbe, TimeSpan total)
+        {
+            var result = new Dictionary<string, ProbeAnswer>(StringComparer.Ordinal);
+            var clock = Stopwatch.StartNew();
+            foreach (var root in roots.Distinct(StringComparer.Ordinal).OrderBy(r => r, StringComparer.Ordinal))
+            {
+                var remaining = total - clock.Elapsed;
+                result[root] = Stuck ? ProbeAnswer.Unavailable
+                    : remaining < MinimumSlice ? ProbeAnswer.NotProbed
+                    : Execute(() => _rootProbe(root), Min(perProbe, remaining), perProbe, out _);
+            }
+
+            return result;
+        }
+
+        /// <summary>
         /// Waits at most <paramref name="timeout"/>. A probe is only ever queued to an IDLE worker, so nothing piles up behind an
         /// unfinished call. Only a probe that overran the full per-probe timeout latches the worker as stuck; one cut short by
         /// the run's total budget is NotProbed (unknown; the worker finishes it and becomes idle again).

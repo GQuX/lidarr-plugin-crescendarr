@@ -101,6 +101,8 @@ Space is reported in separate figures: *theoretical*, *blocked while monitored*,
 - It checks **at most 2,000 files per run** and **rotates** through your library across runs. In a large library a full pass therefore takes several days: for example about 24 daily runs for 250,000 tracks.
 - A check from an **earlier run** may support a decision for up to **35 days**, as long as the file's path and size are unchanged. Such decisions say so, with the date (*"observed in an earlier run (oldest …); recheck before acting"*).
 - Copies not checked yet, or whose check expired, keep their recording **undecided**, never *redundant*.
+- Every run also checks each root folder. If a root folder does not answer, earlier checks of its files are **not** used in that run: those copies are unknown until the folder answers again. A copy found changed or missing by embedded-tag inspection replaces its earlier check immediately.
+- Earlier checks are history, not proof that a file is available now; the report keeps their dates.
 - `inventory.md` states how many copies were checked this run, how many rely on earlier runs and how many have no current check.
 
 **Embedded-tag inspection (opt-in):**
