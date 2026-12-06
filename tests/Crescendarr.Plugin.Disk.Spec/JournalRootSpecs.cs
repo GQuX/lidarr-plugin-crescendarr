@@ -20,6 +20,7 @@ internal static class JournalRootSpecs
         ("W1 independent processes: initialize, index and loss are seen identically by separate restarted processes", IndependentProcesses),
         ("W1 operator re-initialization: bound to the INSPECTED state; attested; conservative; archives, never deletes", Reinitialization),
         ("W1 concurrency: simultaneous index updates in one process are all recorded exactly once", ConcurrentIndex),
+        ("W1 instances: one Lidarr instance owns a journal; simultaneous first initialization by two instances never yields two owners", Instances),
         ("W1 journal root: unreadable (permission, corrupt or foreign marker, file in place) blocks", Unreadable),
     };
 
@@ -79,6 +80,22 @@ internal static class JournalRootSpecs
 
     private static string RootJson(Box box) => JsonSerializer.Serialize(Path.GetFullPath(box.Root));
 
+    /// <summary>This box's instance id (created as the plugin would, if absent).</summary>
+    private static string Instance(Box box)
+    {
+        var path = JournalRoot.InstancePath(box.AppData);
+        if (!File.Exists(path))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, "{\"Schema\":1,\"InstanceId\":\"" + Guid.NewGuid().ToString("N") + "\"}");
+        }
+
+        return JsonDocument.Parse(File.ReadAllText(path)).RootElement.GetProperty("InstanceId").GetString()!;
+    }
+
+    private static string IdentityJson(Box box, string storeId, string extra = "") =>
+        "{\"Schema\":1,\"StoreId\":\"" + storeId + "\",\"InstanceId\":\"" + Instance(box) + "\"" + extra + "}";
+
     private static void NeverUsedVersusLost()
     {
         using var box = new Box();
@@ -115,7 +132,7 @@ internal static class JournalRootSpecs
         using (var box = new Box())
         {
             JournalRoot.MarkInUse(box.Root, box.AppData);
-            File.WriteAllText(JournalRoot.IdentityPath(box.Root), "{\"Schema\":1,\"StoreId\":\"" + new string('9', 32) + "\"}");
+            File.WriteAllText(JournalRoot.IdentityPath(box.Root), IdentityJson(box, new string('9', 32)));
             var substituted = JournalRoot.Read(box.Root, box.AppData);
             Check(substituted.Status == JournalRootStatus.Unreadable && substituted.Why.Contains("substituted", StringComparison.Ordinal), "a substituted journal blocks: " + substituted.Why);
         }
@@ -124,7 +141,7 @@ internal static class JournalRootSpecs
         using (var box = new Box())
         {
             Directory.CreateDirectory(box.Ops);
-            File.WriteAllText(JournalRoot.IdentityPath(box.Root), "{\"Schema\":1,\"StoreId\":\"" + new string('a', 32) + "\"}");
+            File.WriteAllText(JournalRoot.IdentityPath(box.Root), IdentityJson(box, new string('a', 32)));
             Check(box.Status == JournalRootStatus.Present, "identity without marker and WITHOUT operations is incomplete initialization");
             Check(JournalRoot.MarkInUse(box.Root, box.AppData) && JournalRoot.Read(box.Root, box.AppData).StoreId == new string('a', 32), "the next use completes the marker from the folder's id");
         }
@@ -202,19 +219,24 @@ internal static class JournalRootSpecs
         MarkerCase("array instead of object", _ => "[]");
         MarkerCase("oversized (above 8 MiB)", b => Valid(b, extra: ",\"Pad\":\"" + new string('x', 8 * 1024 * 1024) + "\""));
 
-        void IdentityCase(string label, string json)
+        void IdentityCase(string label, Func<Box, string> json)
         {
             using var box = new Box();
             JournalRoot.MarkInUse(box.Root, box.AppData);
-            File.WriteAllText(JournalRoot.IdentityPath(box.Root), json);
+            var id = JournalRoot.Read(box.Root, box.AppData).StoreId!;
+            File.WriteAllText(JournalRoot.IdentityPath(box.Root), IdentityJson(box, id));
+            Check(box.Status == JournalRootStatus.Present, $"identity {label}: control is Present");
+            File.WriteAllText(JournalRoot.IdentityPath(box.Root), json(box).Replace("ID", id, StringComparison.Ordinal));
             Check(box.Status == JournalRootStatus.Unreadable, $"identity {label}: blocks");
         }
 
-        IdentityCase("missing StoreId", "{\"Schema\":1}");
-        IdentityCase("schema 0", "{\"Schema\":0,\"StoreId\":\"" + new string('a', 32) + "\"}");
-        IdentityCase("short StoreId", "{\"Schema\":1,\"StoreId\":\"abc\"}");
-        IdentityCase("unknown field", "{\"Schema\":1,\"StoreId\":\"" + new string('a', 32) + "\",\"X\":1}");
-        IdentityCase("oversized", "{\"Schema\":1,\"StoreId\":\"" + new string('a', 32) + "\",\"Pad\":\"" + new string('x', 5000) + "\"}");
+        IdentityCase("missing StoreId", b => "{\"Schema\":1,\"InstanceId\":\"" + Instance(b) + "\"}");
+        IdentityCase("missing InstanceId", _ => "{\"Schema\":1,\"StoreId\":\"ID\"}");
+        IdentityCase("another instance", _ => "{\"Schema\":1,\"StoreId\":\"ID\",\"InstanceId\":\"" + new string('e', 32) + "\"}");
+        IdentityCase("schema 0", b => IdentityJson(b, "ID").Replace("\"Schema\":1", "\"Schema\":0", StringComparison.Ordinal));
+        IdentityCase("short StoreId", b => IdentityJson(b, "abc"));
+        IdentityCase("unknown field", b => IdentityJson(b, "ID", ",\"X\":1"));
+        IdentityCase("oversized", b => IdentityJson(b, "ID", ",\"Pad\":\"" + new string('x', 5000) + "\""));
 
         // Foreign entries in the journal folder (confinement of operation ids).
         using (var box = new Box())
@@ -440,7 +462,7 @@ internal static class JournalRootSpecs
         using (var box = new Box())
         {
             JournalRoot.MarkInUse(box.Root, box.AppData);
-            File.WriteAllText(JournalRoot.IdentityPath(box.Root), "{\"Schema\":1,\"StoreId\":\"" + new string('7', 32) + "\"}");
+            File.WriteAllText(JournalRoot.IdentityPath(box.Root), IdentityJson(box, new string('7', 32)));
             Check(!JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializeConfirmation(box.Root, box.AppData)!, Attest).Done && File.Exists(JournalRoot.IdentityPath(box.Root)),
                 "a substituted journal is refused and left in place");
         }
@@ -452,6 +474,68 @@ internal static class JournalRootSpecs
             Check(!JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializeConfirmation(box.Root, box.AppData)!, Attest).Done && Directory.Exists(Path.Combine(box.Ops, "unknown-thing")),
                 "foreign entries are refused and nothing is deleted");
         }
+    }
+
+    private static void Instances()
+    {
+        // Simultaneous first initialization: two AppData folders (two instances) race for one EMPTY journal root.
+        for (var round = 0; round < 25; round++)
+        {
+            using var box = new Box();
+            var other = Path.Combine(box.Base, "appdata-2");
+            Directory.CreateDirectory(other);
+            var results = new bool[2];
+            var start = new Barrier(2);
+            var threads = new[] { box.AppData, other }.Select((appData, i) => new Thread(() =>
+            {
+                start.SignalAndWait();
+                results[i] = JournalRoot.MarkInUse(box.Root, appData);
+            })).ToList();
+            threads.ForEach(x => x.Start());
+            threads.ForEach(x => x.Join());
+            var a = JournalRoot.Read(box.Root, box.AppData).Status;
+            var b = JournalRoot.Read(box.Root, other).Status;
+            Check(!(a == JournalRootStatus.Present && b == JournalRootStatus.Present), $"round {round}: never two owners (A={a}, B={b})");
+            Check((a == JournalRootStatus.Present) ^ (b == JournalRootStatus.Present), $"round {round}: exactly one instance owns the journal (A={a}, B={b})");
+            var loser = a == JournalRootStatus.Present ? other : box.AppData;
+            Check(JournalRoot.Read(box.Root, loser).Why.Contains("another Lidarr instance", StringComparison.Ordinal) && !JournalRoot.MarkInUse(box.Root, loser), $"round {round}: the other instance is refused and cannot initialize");
+        }
+
+        // The same race between two separate PROCESSES.
+        for (var round = 0; round < 5; round++)
+        {
+            using var box = new Box();
+            var other = Path.Combine(box.Base, "appdata-2");
+            Directory.CreateDirectory(other);
+            var outcomes = new[] { box.AppData, other }.AsParallel().Select(appData => ChildIn("mark", box.Root, appData)).ToList();
+            var owners = new[] { box.AppData, other }.Count(appData => JournalRoot.Read(box.Root, appData).Status == JournalRootStatus.Present);
+            Check(owners == 1, $"process round {round}: exactly one owner ({string.Join(",", outcomes)})");
+        }
+
+        // A lost AppData (new instance identity): the established journal is refused, never adopted silently.
+        using (var box = new Box())
+        {
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            Publish(box, A);
+            JournalRoot.RecordOperation(box.Root, box.AppData, A);
+            Directory.Delete(box.AppData, recursive: true);
+            Directory.CreateDirectory(box.AppData);
+            Check(box.Status == JournalRootStatus.Unreadable && !JournalRoot.MarkInUse(box.Root, box.AppData), "a lost AppData cannot reopen or re-initialize implicitly");
+            var (done, why) = JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializeConfirmation(box.Root, box.AppData)!, "operator verified every album of the library on 2026-12-06");
+            Check(done && box.Status == JournalRootStatus.Present && JournalRoot.Read(box.Root, box.AppData).Indexed.Contains(A), "explicit attested re-initialization adopts it for this instance: " + why);
+        }
+    }
+
+    private static string ChildIn(string action, string root, string appData)
+    {
+        var host = Environment.ProcessPath!;
+        var info = new System.Diagnostics.ProcessStartInfo(host) { RedirectStandardOutput = true, UseShellExecute = false };
+        if (Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase)) info.ArgumentList.Add(typeof(JournalRootSpecs).Assembly.Location);
+        foreach (var a in new[] { "--w1-child", action, root, appData, "" }) info.ArgumentList.Add(a);
+        using var process = System.Diagnostics.Process.Start(info)!;
+        var output = process.StandardOutput.ReadToEnd().Trim();
+        process.WaitForExit();
+        return output;
     }
 
     private static void ConcurrentIndex()

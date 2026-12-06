@@ -604,7 +604,7 @@ def lane_journal_lost(lane: Lane, mode: str) -> None:
         result = host.command({"name": "CrescendarrImport", "downloadId": field(fresh, "download"), "planId": field(fresh, "planId") or "none"})
         attempt = host.text()[start:]
         note("IMPORT_WHILE_UNRESOLVED " + status(result) + " " + (re.findall(r"IMPORT_REFUSED[^\n]*", attempt) or ["(none)"])[-1][:300])
-        check(f"journal-store-{'lost' if mode == 'removed' else 'unreadable'}" in attempt and "IMPORT_REFUSED" in attempt,
+        check(f"journal store {'Lost' if mode == 'removed' else 'Unreadable'}" in attempt and "IMPORT_REFUSED" in attempt,
               f"a FRESH import for the album is refused because of the journal store (fresh disposition={field(fresh, 'disposition')})")
         check("NATIVE_IMPORT" not in attempt and "OPERATION_PUBLISHED" not in attempt, "a new import for the album was not started")
         check(files_state(library) == before, "zero library change while the journal store is " + mode)
@@ -659,7 +659,8 @@ def lane_journal_admission(lane: Lane) -> None:
         text = host.text()[start:]
         note("ADMISSION " + " | ".join(re.findall(r"(?:WRITER_REFUSED|RECOVERY_REFUSED|IMPORT_REFUSED)[^\n]*", text))[:900])
         check(state == "failed" and "RECOVERY_REFUSED" in text, "recovery refused with a corrupt marker")
-        check(text.count("WRITER_REFUSED command=propose") == 1 and text.count("WRITER_REFUSED command=approve") == 1,
+        # Every CRESCENDARR line is logged twice (stdout and Lidarr's logger): presence, not a count.
+        check("WRITER_REFUSED command=propose" in text and "WRITER_REFUSED command=approve" in text,
               "operator propose AND approve are refused by the journal admission (no bypass through operator actions)")
         check("REGISTER_PLACED" not in text and "APPROVAL_APPLIED" not in text and "NATIVE_IMPORT" not in text, "no operator or import mutation ran")
         check(files_state(library) == before and lane.view("after-admission") == frozen, "zero library and row change")
