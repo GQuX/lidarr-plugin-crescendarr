@@ -86,7 +86,7 @@ def run(bin_dir: Path, addonly: Path, seeder: Path, image: str, base: Path) -> N
         text = host.text().rsplit("WRITER_BUILD_READY", 1)[-1]
         note("LIFECYCLE_UPGRADED " + (re.findall(r"CRESCENDARR READY[^\n]*", host.text()) or ["(none)"])[-1][:240])
         check("READY configured=false" in text, "after the upgrade the Add-only build is INERT until the operator opts in (safe default)")
-        check(not (library / "crescendarr").exists() and not (lane.data / "crescendarr-writer" / "journal-store.json").exists(), "no writer state was created by the upgrade")
+        check(not (base / "crescendarr").exists() and not (lane.data / "crescendarr-writer" / "journal-store.json").exists(), "no writer state was created by the upgrade")
         check(tree(lane.data / "crescendarr-audit") == audit_state and files_state(library) == library_before, "audit state and library unchanged by the upgrade")
         listed = host.api("GET", "notification")
         note(f"LIFECYCLE_NOTIFICATIONS {[n.get('implementation') for n in listed]}")
@@ -124,7 +124,7 @@ def run(bin_dir: Path, addonly: Path, seeder: Path, image: str, base: Path) -> N
         host.command({"name": "CheckHealth"})
         check(not any("operation(s) need an operator" in h.get("message", "") for h in host.api("GET", "health")), "nothing is unresolved before the rollback")
         writer_state = tree(lane.data / "crescendarr-writer")
-        journal = tree(library / "crescendarr")
+        journal = tree(base / "crescendarr")
         library_added = files_state(library)
 
         # 4. rollback to audit beta 2 (resolved state only)
@@ -132,7 +132,7 @@ def run(bin_dir: Path, addonly: Path, seeder: Path, image: str, base: Path) -> N
         put(beta2, folder)
         host.start("CRESCENDARR AUDIT_BUILD_READY")
         check("AUDIT_CYCLE_SUMMARY" in cycle(host), "audit beta 2 runs again after the rollback")
-        check(tree(lane.data / "crescendarr-writer") == writer_state and tree(library / "crescendarr") == journal, "the rollback preserved every writer state file")
+        check(tree(lane.data / "crescendarr-writer") == writer_state and tree(base / "crescendarr") == journal, "the rollback preserved every writer state file")
         check(files_state(library) == library_added, "the rollback changed nothing in the library")
 
         # 5. re-upgrade: the journal reopens
@@ -152,7 +152,7 @@ def run(bin_dir: Path, addonly: Path, seeder: Path, image: str, base: Path) -> N
         after = host.text().rsplit("Application started", 1)[-1] if "Application started" in host.text() else host.text()[-20000:]
         check("WRITER_BUILD_READY" not in after.split("CONTAINER_STOPPED")[-1], "no Crescendarr code runs after uninstall")
         check(files_state(library) == library_added, "uninstall changed nothing in the library")
-        check(tree(lane.data / "crescendarr-writer") != {} and tree(library / "crescendarr") != {}, "writer state files remain after uninstall (the operator decides)")
+        check(tree(lane.data / "crescendarr-writer") != {} and tree(base / "crescendarr") != {}, "writer state files remain after uninstall (the operator decides)")
         note("ADDONLY_LIFECYCLE_COMPLETE beta2 -> addonly (inert) -> approve -> interrupted -> recovery -> rollback -> re-upgrade -> uninstall")
     finally:
         host.stop()

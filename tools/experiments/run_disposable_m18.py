@@ -42,7 +42,7 @@ from run_disposable_m17 import (Failure, Host, check, configure_and_seed, db_sta
 LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan", "three-alias", "three-lyric-negatives",
          "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced", "three-journal-admission", "three-addonly", "three-addonly-history-ambiguous", "three-addonly-config-change",
          "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval",
-         "three-addonly-foreign-journal", "three-addonly-tamper", "three-addonly-ui")
+         "three-addonly-foreign-journal", "three-addonly-tamper", "three-addonly-ui", "three-addonly-sibling-root")
 GOOD = "Crescendarr Synthetic Album [good]"
 MP3_256, FLAC = 3, 6
 
@@ -915,6 +915,8 @@ def lane_addonly_rescan_queued(lane: Lane) -> None:
 
 def second_plan(lane: Lane, host: Host) -> str:
     check(lane.seed.get("second"), "the fixture seeded a second album")
+    if "WRITER_BUILD_READY" in host.text():
+        release_configure(lane, host)
     if not (lane.watch / SECOND).exists():
         shutil.move(str(lane.base / "prepared" / SECOND), str(lane.watch / SECOND))
     plan = plan_until_completed(host, SECOND)
@@ -1035,12 +1037,16 @@ def lane_addonly_approval(lane: Lane) -> None:
         plan = ready_plan(lane, host)
         addonly_settings(host)
         library = lane.base / "library"
+        # Stock validates Connect settings only for providers with notification events enabled, so mode 2 (GuardedAuto,
+        # automatic imports) can be STORED. The plugin validates at every use: invalid settings make it inert.
+        writer_connect(host, 2)
+        mark = len(host.text())
+        host.command({"name": "CrescendarrCycle", "reason": "guardedauto-injected"})
+        injected = host.text()[mark:]
+        check("NATIVE_IMPORT" not in injected and "OPERATION_PUBLISHED" not in injected and "APPROVAL_ACCEPTED" not in injected,
+              "a stored GuardedAuto mode runs nothing (invalid settings are inert in the Add-only build)")
+        note("ADDONLY_GUARDEDAUTO_INERT stored mode=2 ran nothing")
         writer_connect(host, 1)
-        try:
-            writer_connect(host, 2)
-            check(False, "GuardedAuto (automatic imports) must not be accepted by the Add-only build")
-        except Failure as error:
-            note("ADDONLY_GUARDEDAUTO_REJECTED " + str(error)[:200])
         start = len(host.text())
         host.command({"name": "CrescendarrCycle", "reason": "approval-lane"})
         check("NATIVE_IMPORT" not in host.text()[start:] and "OPERATION_PUBLISHED" not in host.text()[start:], "the cycle is read-only: it proposes, it never imports")
@@ -1237,6 +1243,46 @@ def lane_addonly_ui(lane: Lane) -> None:
         host.stop()
 
 
+def lane_addonly_sibling_root(lane: Lane) -> None:
+    """Release boundary: two SIBLING Lidarr root folders inside the data root, only one approved. The album lives in the
+    unapproved one: planning-based imports and recovery must refuse it with zero change."""
+    host = lane.boot()
+    try:
+        plan = ready_plan(lane, host)               # approves <base>/library
+        addonly_settings(host)
+        (lane.faults / "pause-after-native-1").write_text("armed\n")
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        host.wait_log(r"FAULT_PAUSED after-native-1", deadline=240, start=start)
+        host.kill()                                  # an interrupted add inside <base>/library
+    except BaseException:
+        host.stop()
+        raise
+    host = lane.boot()
+    try:
+        sibling = lane.base / "library2"
+        sibling.mkdir()
+        existing = host.api("GET", "rootfolder")[0]
+        body = {k: existing[k] for k in ("defaultMetadataProfileId", "defaultQualityProfileId", "defaultMonitorOption", "defaultNewItemMonitorOption", "defaultTags") if k in existing}
+        body.update({"name": "Sibling library", "path": str(sibling)})
+        host.api("POST", "rootfolder", body)
+        writer_connect(host, 1, extra={"libraryRoot": str(sibling)})   # only the SIBLING is approved now
+        note(f"SIBLING_ROOTS approved={sibling} album lives in {lane.base / 'library'} (not approved)")
+        library = lane.base / "library"
+        before, frozen = files_state(library), lane.view("sibling-before")
+        start = len(host.text())
+        recover(host)
+        fresh = plan_until_completed(host, GOOD)
+        host.command({"name": "CrescendarrImport", "downloadId": field(fresh, "download"), "planId": field(fresh, "planId") or "none"})
+        text = host.text()[start:]
+        note("SIBLING_REFUSALS " + " | ".join(re.findall(r"(?:JOURNAL_REVIEW|IMPORT_REFUSED|IMPORT_OUTCOME)[^\n]*", text))[:700])
+        check("outside the approved library root" in text, "the unapproved sibling library is refused (recovery and import)")
+        check("NATIVE_IMPORT" not in text and "OPERATION_PUBLISHED" not in text, "no native import, no new operation")
+        check(files_state(library) == before and lane.view("sibling-after") == frozen, "zero change in the unapproved library")
+    finally:
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> None:
     fixture = "twelve" if name.startswith("twelve") else "three-second-album" if name in ("three-addonly-partial", "three-addonly-recovery") else "three"
     lane = prepare(bin_dir, plugin, seeder, base, fixture)
@@ -1262,6 +1308,7 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "three-addonly-foreign-journal": lambda: lane_addonly_foreign_journal(lane),
         "three-addonly-tamper": lambda: lane_addonly_tamper(lane),
         "three-addonly-ui": lambda: lane_addonly_ui(lane),
+        "three-addonly-sibling-root": lambda: lane_addonly_sibling_root(lane),
     }[name]()
     note(f"M18_LANE_COMPLETE {name}")
 

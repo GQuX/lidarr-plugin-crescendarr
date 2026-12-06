@@ -78,10 +78,19 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             value is { Length: 36 } && Guid.TryParseExact(value, "D", out var parsed) && parsed.ToString("D") == value;
 
         /// <summary>The library root recorded in this instance's marker (for warnings while the plugin is disabled), or null.</summary>
-        public static string? RecordedRoot(string appData)
+        public static string? RecordedRoot(string appData) => RecordedRoot(appData, out _);
+
+        /// <summary>
+        /// The recorded root, or null. <paramref name="unknown"/> is true when a marker exists but cannot be examined, read or
+        /// parsed: the writer state is then UNKNOWN and must be treated as possibly unresolved (never as "nothing to warn").
+        /// </summary>
+        public static string? RecordedRoot(string appData, out bool unknown)
         {
             var path = MarkerPath(appData);
-            if (Disk.Probe(path) != Disk.PathState.File || !TryReadBounded(path, MaxMarkerBytes, out var text, out _) || !TryParseMarker(text!, out var marker, out _)) return null;
+            var state = Disk.Probe(path);
+            unknown = state is not Disk.PathState.Absent;
+            if (state != Disk.PathState.File || !TryReadBounded(path, MaxMarkerBytes, out var text, out _) || !TryParseMarker(text!, out var marker, out _)) return null;
+            unknown = false;
             return marker!.Root;
         }
 

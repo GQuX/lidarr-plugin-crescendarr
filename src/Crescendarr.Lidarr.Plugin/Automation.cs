@@ -319,7 +319,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
 #if ADDONLY_BUILD
                 // Disabled or unconfigured: the rollback warning must still be shown while an operation is unresolved.
-                var recorded = JournalRoot.RecordedRoot(_appFolder.AppDataFolder);
+                var recorded = JournalRoot.RecordedRoot(_appFolder.AppDataFolder, out var unknown);
+                if (unknown)
+                    return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Error, HealthCheckReason.ServerNotification,
+                        "Crescendarr (disabled): the writer journal marker in AppData is unreadable or corrupt, so unresolved operations cannot be ruled out. DO NOT roll back to the audit-only build or uninstall (unsupported); re-enable Add-only and resolve the journal state first.");
                 if (recorded != null)
                 {
                     var known = JournalRoot.Read(recorded, _appFolder.AppDataFolder);

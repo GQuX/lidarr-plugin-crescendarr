@@ -565,6 +565,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var nativeCount = 0;
             // W1 review E: an operation is indexed (protected against selective loss) before ANY path, including recovery and
             // operator approval, can take a destructive step for it.
+            if (LibraryBoundaryProblem(manifest.Binding.ArtistRoot) is { } outsideLibrary)
+                return Review(outsideLibrary);
             if (!JournalRoot.RecordOperation(context.Root, _appFolder.AppDataFolder, context.OperationId))
                 return JournalUnavailable + ":the operation could not be recorded in the journal index";
             string Review(string reason)
@@ -1244,6 +1246,23 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
         }
 
+        /// <summary>
+        /// Add-only build: a library path must lie inside the SELECTED library root (not merely inside the data root, which
+        /// may contain sibling Lidarr root folders that were not approved). Null in the full writer.
+        /// </summary>
+        private static string LibraryBoundaryProblem(string path)
+        {
+#if ADDONLY_BUILD
+            var library = CrescendarrGuard.ReleaseSettings?.LibraryRoot;
+            if (string.IsNullOrEmpty(library) || !Path.IsPathFullyQualified(library)) return "no approved library root is configured";
+            var root = Path.GetFullPath(library).TrimEnd('/');
+            var full = Path.GetFullPath(path ?? "/").TrimEnd('/');
+            if (!Disk.IsUnder(root, full) || Disk.HasLinkInChain(full, root))
+                return $"{full} is outside the approved library root {root} (or reached through a link)";
+#endif
+            return null;
+        }
+
         private string AddOnlyProblem(Observation observed)
         {
             if (StockImported(observed.Item?.DownloadId) is { } imported) return imported;
@@ -1278,6 +1297,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// <summary>Re-validated immediately before EVERY native add: settings, the track is still missing, stock did not import.</summary>
         private string AddOnlyStepProblem(OperationContext context, int trackId)
         {
+            if (context.Manifest != null && context.Manifest.IsAddition(trackId) &&
+                LibraryBoundaryProblem(context.Manifest.AdditionBindingFor(trackId).DestinationPath) is { } outside) return outside;
             if (AddOnlySettingsProblem() is { } settings) return "stock settings changed after approval: " + settings;
             if (_tracks.GetTrack(trackId).TrackFileId != 0) return $"track {trackId} gained a file after approval (a stock import or rescan raced the operation)";
             return StockImported(context.DownloadId);
@@ -1365,6 +1386,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             var artistRoot = o.Artist.Path.TrimEnd('/');
             if (!Disk.IsUnder(root, artistRoot) || Disk.HasLinkInChain(artistRoot, root)) return "artist folder escapes the root or is reached through a link";
+            if (LibraryBoundaryProblem(artistRoot) is { } outside) return outside;
             if (Disk.Probe(artistRoot) != Disk.PathState.Directory) return "artist folder is not reachable as a directory (unmounted or unavailable storage)";
             // M23: a read-only or failing library must be refused BEFORE any destructive step (stock recycles first).
             if (Disk.WriteProbeProblem(artistRoot) is { } notWritable) return "library is not writable: " + notWritable;
