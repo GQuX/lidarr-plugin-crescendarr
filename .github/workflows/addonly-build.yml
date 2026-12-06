@@ -76,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [three-addonly, three-addonly-history-ambiguous, three-addonly-config-change, three-addonly-rescan-queued, three-addonly-partial, three-addonly-recovery, three-addonly-never-upgrade, three-addonly-approval]
+        scenario: [three-addonly, three-addonly-history-ambiguous, three-addonly-config-change, three-addonly-rescan-queued, three-addonly-partial, three-addonly-recovery, three-addonly-never-upgrade, three-addonly-approval, three-addonly-foreign-journal, three-addonly-tamper, three-addonly-ui]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -107,6 +107,17 @@ jobs:
             dotnet build "$project" -c Release --nologo --output "${RUNNER_TEMP}/out-$name" \
               -p:CrescendarrDisposableHostBuild=true -p:CrescendarrAddOnlyBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
           done
+      - name: Full writer DLL (only to create a foreign journal) and the browser (only for the UI lane)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj -c Release --nologo --output "${RUNNER_TEMP}/full-writer" \
+            -p:CrescendarrDisposableHostBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}" >/dev/null
+          echo "CRESCENDARR_FULL_WRITER_DLL=${RUNNER_TEMP}/full-writer/Lidarr.Plugin.Crescendarr.dll" >> "$GITHUB_ENV"
+          if [ "${{ matrix.scenario }}" = three-addonly-ui ]; then
+            python3 -m pip install --quiet playwright==1.49.1
+            python3 -m playwright install --with-deps chromium >/dev/null
+          fi
       - name: Real daemon vertical slice (${{ matrix.scenario }})
         shell: bash
         run: |

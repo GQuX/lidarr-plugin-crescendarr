@@ -41,7 +41,8 @@ from run_disposable_m17 import (Failure, Host, check, configure_and_seed, db_sta
 
 LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan", "three-alias", "three-lyric-negatives",
          "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced", "three-journal-admission", "three-addonly", "three-addonly-history-ambiguous", "three-addonly-config-change",
-         "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval")
+         "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval",
+         "three-addonly-foreign-journal", "three-addonly-tamper", "three-addonly-ui")
 GOOD = "Crescendarr Synthetic Album [good]"
 MP3_256, FLAC = 3, 6
 
@@ -1067,6 +1068,148 @@ def lane_addonly_approval(lane: Lane) -> None:
         host.stop()
 
 
+def swap_plugin(lane: Lane, dll: Path) -> None:
+    target = next((lane.data / "plugins").rglob("Lidarr.Plugin.Crescendarr.dll"))
+    shutil.copyfile(dll, target)
+    note(f"PLUGIN_SWAPPED {dll.name} sha={sha(target)[:12]}")
+
+
+def lane_addonly_foreign_journal(lane: Lane) -> None:
+    """Finding 1: an interrupted FULL-writer (upgrade) operation must not be recovered, registered or linked by the Add-only
+    build. The full writer DLL creates the operation; the Add-only build is then installed in its place."""
+    full = Path(os.environ["CRESCENDARR_FULL_WRITER_DLL"])
+    addonly = next((lane.data / "plugins").rglob("Lidarr.Plugin.Crescendarr.dll"))
+    addonly_copy = lane.base / "addonly-plugin.dll"
+    shutil.copyfile(addonly, addonly_copy)
+    swap_plugin(lane, full)
+    host = lane.boot()
+    try:
+        plan = ready_plan(lane, host)
+        crash_at_post_move(lane, host, plan, 1)   # an UPGRADE (track 1) interrupted after stock's move, before its row
+    except BaseException:
+        host.stop()
+        raise
+    swap_plugin(lane, addonly_copy)
+    host = lane.boot()
+    try:
+        check("WRITER_BUILD_READY" in host.text(), "the Add-only build now runs")
+        library = lane.base / "library"
+        before, frozen = files_state(library), lane.view("foreign-before")
+        start = len(host.text())
+        state, _ = recover(host)
+        op = lane.op_root().name
+        allowed, token, _ = propose(host, op, "register-placed")
+        host.command({"name": "CrescendarrApprove", "operationId": op, "action": "register-placed", "token": token or "0" * 32})
+        host.command({"name": "CrescendarrApprove", "operationId": op, "action": "link-placed-row", "token": "0" * 32})
+        text = host.text()[start:]
+        note("FOREIGN_JOURNAL " + " | ".join(re.findall(r"(?:JOURNAL_REVIEW|RECOVERY_[A-Z]+|REGISTER_PLACED[A-Z_]*|LINK_PLACED[A-Z_]*|APPROVAL_[A-Z]+|IMPORT_OUTCOME)[^\n]*", text))[:900])
+        check("only Add-only operations" in text or "not add-only" in text, "the Add-only build refuses a full-writer journal")
+        check("NATIVE_IMPORT" not in text and "REGISTER_PLACED op=" not in text and "APPROVAL_APPLIED" not in text, "no native import, registration or link ran")
+        check(files_state(library) == before and lane.view("foreign-after") == frozen, "zero library and row change")
+    finally:
+        host.stop()
+
+
+def lane_addonly_tamper(lane: Lane) -> None:
+    """Finding 3: Completed only after final verification; a linked row alone is not proof. The added file's bytes are
+    replaced just before the final verification: the result must not be Completed."""
+    host = lane.boot()
+    try:
+        plan = ready_plan(lane, host)
+        addonly_settings(host)
+        (lane.base / "faults" / "pause-before-finish").write_text("armed\n")
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        host.wait_log(r"FAULT_PAUSED before-finish", deadline=240, start=start)
+        added = lane.audio(3)
+        check(added.exists(), "track 3 was placed before the final verification")
+        added.write_bytes(added.read_bytes()[:-512] + b"\0" * 512)
+        note("TAMPER track 3 bytes replaced after its row was linked")
+        (lane.base / "faults" / "release-before-finish").write_text("go\n")
+        host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=240)
+        text = host.text()[start:]
+        note("TAMPER_RESULT " + " | ".join(re.findall(r"(?:ADD_ONLY_RESULT|IMPORT_OUTCOME)[^\n]*", text))[:500])
+        check("outcome=Completed" not in text and "state=Completed" not in text, "a linked row with the wrong bytes is NOT reported Completed")
+        check("notAdded=[" in text and "notAdded=[]" not in text, "the unproven addition is reported as not added")
+    finally:
+        host.stop()
+
+
+def ui_page():
+    from playwright.sync_api import sync_playwright
+    play = sync_playwright().start()
+    browser = play.chromium.launch()
+    return play, browser, browser.new_page()
+
+
+def ui_health_text(page) -> str:
+    page.goto(f"http://127.0.0.1:{m17.PORT}/system/status", wait_until="networkidle")
+    page.wait_for_timeout(1500)
+    return page.inner_text("body")
+
+
+def ui_type_code(page, code: str) -> None:
+    """Settings > Connect > Crescendarr: type the code into "Approve Add-only (code)" and Save, as an operator does."""
+    page.goto(f"http://127.0.0.1:{m17.PORT}/settings/connect", wait_until="networkidle")
+    page.get_by_text("Crescendarr", exact=True).first.click()
+    page.locator('input[name="approveCode"]').fill(code)
+    page.get_by_role("button", name="Save").click()
+    page.wait_for_timeout(1500)
+
+
+def lane_addonly_ui(lane: Lane) -> None:
+    """The approval AND recovery interface through the actual Lidarr web UI (headless Chromium): System > Status shows the
+    proposal and its code; the operator types it in Settings > Connect > Crescendarr; after an interrupted add the health
+    message shows a recovery code, typed the same way."""
+    host = lane.boot()
+    play = browser = None
+    try:
+        plan = ready_plan(lane, host)
+        addonly_settings(host)
+        writer_connect(host, 1)
+        play, browser, page = ui_page()
+        host.command({"name": "CrescendarrCycle", "reason": "ui-propose"})
+        host.command({"name": "CheckHealth"})
+        status_text = ui_health_text(page)
+        code = re.search(r"approve with code ([0-9A-F]{6})", status_text)
+        note("UI_STATUS " + (re.findall(r"Crescendarr Add-only:[^\n]*", status_text) or ["(none)"])[0][:400])
+        check(code is not None and "can ADD" in status_text and "upgrades excluded" in status_text, "System > Status shows what would be added, untouched, excluded, and the code")
+        (lane.base / "faults" / "pause-after-native-1").write_text("armed\n")
+        ui_type_code(page, code.group(1))
+        start = len(host.text())
+        host.push({"name": "CrescendarrCycle", "reason": "ui-approve"})
+        host.wait_log(r"FAULT_PAUSED after-native-1", deadline=300, start=start)
+        check("APPROVAL_ACCEPTED code=" + code.group(1) in host.text()[start:], "the code typed in the UI approved exactly that proposal")
+        host.kill()
+    except BaseException:
+        if browser:
+            browser.close()
+            play.stop()
+        host.stop()
+        raise
+    host = lane.boot()
+    try:
+        host.command({"name": "CrescendarrCycle", "reason": "ui-recovery-code"})
+        host.command({"name": "CheckHealth"})
+        status_text = ui_health_text(page)
+        recovery = re.search(r"To run recovery, type code ([0-9A-F]{6})", status_text)
+        note("UI_RECOVERY_STATUS " + (re.findall(r"Crescendarr: \d+ operation[^\n]*", status_text) or ["(none)"])[0][:400])
+        check(recovery is not None, "System > Status shows the interrupted operation and a recovery code")
+        ui_type_code(page, recovery.group(1))
+        start = len(host.text())
+        host.command({"name": "CrescendarrCycle", "reason": "ui-recover"})
+        check("RECOVERY_APPROVED code=" + recovery.group(1) in host.text()[start:], "the recovery code typed in the UI queued the recovery")
+        host.wait_log(r"IMPORT_OUTCOME[^\n]*outcome=Completed", start=start, deadline=300)
+        check("state=Completed" in host.text()[start:], "recovery completed the Add-only operation (verified)")
+        album_untouched(lane, "ui-recovered")
+        check(lane.view("ui-recovered")[3]["trackFileId"] > 0, "track 3 was added")
+        note("UI_LANE_COMPLETE approval and recovery through the Lidarr web UI")
+    finally:
+        browser.close()
+        play.stop()
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> None:
     fixture = "twelve" if name.startswith("twelve") else "three-second-album" if name in ("three-addonly-partial", "three-addonly-recovery") else "three"
     lane = prepare(bin_dir, plugin, seeder, base, fixture)
@@ -1089,6 +1232,9 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "three-addonly-recovery": lambda: lane_addonly_recovery(lane),
         "three-addonly-never-upgrade": lambda: lane_addonly_never_upgrade(lane),
         "three-addonly-approval": lambda: lane_addonly_approval(lane),
+        "three-addonly-foreign-journal": lambda: lane_addonly_foreign_journal(lane),
+        "three-addonly-tamper": lambda: lane_addonly_tamper(lane),
+        "three-addonly-ui": lambda: lane_addonly_ui(lane),
     }[name]()
     note(f"M18_LANE_COMPLETE {name}")
 

@@ -487,6 +487,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (operation.TryGetProperty("mode", out var anyMode) && !(anyMode.ValueKind == JsonValueKind.String && anyMode.GetString() is "add-only" or "full"))
                 return RequiresReviewWithoutJournal(context, "operation record has an unknown mode");
             context.DownloadId = operation.TryGetProperty("downloadId", out var dl) && dl.ValueKind == JsonValueKind.String ? dl.GetString() : null;
+#if ADDONLY_BUILD
+            if (!context.AddOnly) return RequiresReviewWithoutJournal(context, "this Add-only build recovers only Add-only operations (the stored mode is not add-only)");
+            if (!context.Manifest.Binding.Tracks.IsDefaultOrEmpty) return RequiresReviewWithoutJournal(context, "the journal holds upgrade bindings: not recoverable by the Add-only build");
+#endif
             if (operation.TryGetProperty("storage", out var storage) && storage.TryGetProperty("library", out var library) && library.ValueKind == JsonValueKind.String)
                 context.LibraryIdentity = library.GetString();
             var downloadFolder = operation.GetProperty("downloadFolder").GetString();
@@ -832,6 +836,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         private bool RegisterPlaced(OperationContext context, OperationManifest manifest, int trackId)
         {
+            if (AddOnlyOperatorProblem(context, manifest, trackId) is { } refused)
+            {
+                CrescendarrGuard.Emit(_logger, $"REGISTER_PLACED_REFUSED op={context.OperationId} track={trackId} reason=\"{refused}\"");
+                return false;
+            }
+
             var (destination, incoming) = manifest.IsAddition(trackId)
                 ? (manifest.AdditionBindingFor(trackId).DestinationPath, manifest.AdditionBindingFor(trackId).Incoming)
                 : (manifest.BindingFor(trackId).DestinationPath, manifest.BindingFor(trackId).Incoming);
@@ -866,6 +876,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// <summary>Operator-approved: link the track to the row the stock importer inserted before the crash.</summary>
         private bool LinkPlacedRow(OperationContext context, OperationManifest manifest, int trackId, int rowId)
         {
+            if (AddOnlyOperatorProblem(context, manifest, trackId) is { } refused)
+            {
+                CrescendarrGuard.Emit(_logger, $"LINK_PLACED_REFUSED op={context.OperationId} track={trackId} reason=\"{refused}\"");
+                return false;
+            }
+
             var (destination, incoming) = manifest.IsAddition(trackId)
                 ? (manifest.AdditionBindingFor(trackId).DestinationPath, manifest.AdditionBindingFor(trackId).Incoming)
                 : (manifest.BindingFor(trackId).DestinationPath, manifest.BindingFor(trackId).Incoming);
@@ -996,15 +1012,6 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 outcome = outcome[..colon];
             }
 
-            if (context.AddOnly && context.Manifest != null)
-            {
-                // #7 honesty: which additions now have a file, which do not; never a claim beyond that.
-                var added = context.Manifest.Binding.Additions.Where(a => _tracks.GetTrack(a.TrackId).TrackFileId > 0).Select(a => a.TrackId).ToList();
-                var pending = context.Manifest.Binding.Additions.Select(a => a.TrackId).Except(added).ToList();
-                CrescendarrGuard.Emit(_logger, $"ADD_ONLY_RESULT op={context.OperationId} outcome={outcome} added=[{string.Join(",", added)}] notAdded=[{string.Join(",", pending)}] replaced=0 " +
-                    (outcome == Completed ? "state=Completed" : pending.Count > 0 && added.Count > 0 ? "state=PartialApplied" : added.Count == 0 ? "state=NothingAdded" : "state=" + outcome));
-            }
-
             if (outcome == JournalUnavailable)
             {
                 // Nothing may be written into a store that is lost or no longer ours; the album stays blocked.
@@ -1021,6 +1028,22 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     outcome = RequiresReview;
                     detail = verified;
                 }
+            }
+
+            if (context.AddOnly && context.Manifest != null && outcome != JournalUnavailable)
+            {
+                // #7 honesty, AFTER final verification: an addition counts only when its track's file row points at the bound
+                // destination AND the file there has the bound incoming bytes. A linked row alone proves nothing.
+                var proven = context.Manifest.Binding.Additions.Where(a => AdditionProven(context, a)).Select(a => a.TrackId).ToList();
+                var notProven = context.Manifest.Binding.Additions.Select(a => a.TrackId).Except(proven).ToList();
+                if (outcome == Completed && notProven.Count > 0)
+                {
+                    outcome = RequiresReview;
+                    detail = $"additions not proven by path and bytes: [{string.Join(",", notProven)}]";
+                }
+
+                CrescendarrGuard.Emit(_logger, $"ADD_ONLY_RESULT op={context.OperationId} outcome={outcome} added=[{string.Join(",", proven)}] notAdded=[{string.Join(",", notProven)}] replaced=0 " +
+                    (outcome == Completed ? "state=Completed" : proven.Count > 0 && notProven.Count > 0 ? "state=PartialApplied" : proven.Count == 0 ? "state=NothingAdded" : "state=" + outcome));
             }
 
             // Completion cleanup: operation-owned staged copies only. Backups, journal and the completed download stay.
@@ -1199,6 +1222,21 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// must be off (named exactly); the plan must add at least one track; every selected candidate must map to exactly
         /// ONE track that has NO file. Null when allowed.
         /// </summary>
+        private bool AdditionProven(OperationContext context, AdditionBinding add)
+        {
+            try
+            {
+                var fileId = _tracks.GetTrack(add.TrackId).TrackFileId;
+                if (fileId <= 0) return false;
+                var row = _mediaFiles.Get(fileId);
+                return row != null && row.Path == add.DestinationPath && Disk.IsRegularFile(context.Root, add.DestinationPath) && Disk.Sha(add.DestinationPath) == add.Incoming.Sha256;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
         private string AddOnlyProblem(Observation observed)
         {
             if (StockImported(observed.Item?.DownloadId) is { } imported) return imported;
@@ -1213,6 +1251,21 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 .Where(h => h.EventType is NzbDrone.Core.History.EntityHistoryEventType.DownloadImported or NzbDrone.Core.History.EntityHistoryEventType.TrackFileImported)
                 .ToList();
             return imported.Count == 0 ? null : $"stock Lidarr already imported this download (History: {string.Join(",", imported.Select(h => h.EventType).Distinct())})";
+        }
+
+        /// <summary>
+        /// Operator host-row actions on an Add-only operation (always, in the Add-only build): only for an ADDITION binding, and
+        /// only after the same fresh checks as the addition step (settings, the track is still missing, stock did not import).
+        /// </summary>
+        private string AddOnlyOperatorProblem(OperationContext context, OperationManifest manifest, int trackId)
+        {
+#if ADDONLY_BUILD
+            if (!context.AddOnly) return "this Add-only build acts only on Add-only operations";
+#else
+            if (!context.AddOnly) return null;
+#endif
+            if (!manifest.IsAddition(trackId)) return $"track {trackId} is not an addition of this Add-only operation";
+            return AddOnlyStepProblem(context, trackId);
         }
 
         /// <summary>Re-validated immediately before EVERY native add: settings, the track is still missing, stock did not import.</summary>
@@ -1241,8 +1294,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             foreach (var decision in adds)
             {
                 var item = observed.ByCandidate[decision.CandidateKey].Item;
-                if (item.Tracks.Count != 1) return $"candidate {decision.CandidateKey} maps to {item.Tracks.Count} tracks (multi-recording file): review";
-                if (item.Tracks[0].TrackFileId != 0) return $"candidate {decision.CandidateKey}: track {item.Tracks[0].Id} already has a file (not missing)";
+                var first = item.Tracks.FirstOrDefault();
+                if (AddOnlyRules.CandidateProblem(new AddCandidate(decision.CandidateKey, item.Tracks.Count, first?.Id ?? 0, first?.TrackFileId ?? 0)) is { } problem) return problem;
             }
 
             return null;
