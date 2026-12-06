@@ -75,7 +75,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     }
 
     public sealed partial class CrescendarrImportExecutor : IExecute<CrescendarrImportCommand>, IExecute<CrescendarrRecoverCommand>,
-        IExecute<CrescendarrOperatorStatusCommand>, IExecute<CrescendarrProposeCommand>, IExecute<CrescendarrApproveCommand>
+        IExecute<CrescendarrOperatorStatusCommand>, IExecute<CrescendarrProposeCommand>, IExecute<CrescendarrApproveCommand>, IExecute<CrescendarrReinitializeJournalCommand>
     {
         private const string Completed = "Completed";
         private const string RequiresReview = "RequiresReview";

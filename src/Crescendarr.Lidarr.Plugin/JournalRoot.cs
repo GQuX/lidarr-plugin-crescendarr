@@ -202,6 +202,91 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
         }
 
+        public static string ReinitializePhrase(string root) => "REINITIALIZE JOURNAL " + Path.GetFullPath(root);
+
+        /// <summary>
+        /// EXPLICIT operator recovery after a Lost or Unreadable journal store (docs/operator-guide.md, "Journal store lost").
+        /// Requires the exact phrase <see cref="ReinitializePhrase"/> and a written attestation that the library was verified;
+        /// the attestation is recorded as the operator's statement, not as proof. Conservative: refuses while storage cannot
+        /// be examined, and refuses a journal folder holding a foreign identity or unknown operation folders (the operator moves
+        /// it aside first). Never deletes anything: the old marker is archived with the attestation and the lost operation ids.
+        /// </summary>
+        public static (bool Done, string Why) Reinitialize(string root, string appData, string confirmation, string attestation)
+        {
+            if (!string.Equals(confirmation, ReinitializePhrase(root), StringComparison.Ordinal))
+                return (false, $"confirmation must be exactly \"{ReinitializePhrase(root)}\"");
+            if (string.IsNullOrWhiteSpace(attestation) || attestation.Trim().Length < 20)
+                return (false, "an attestation of at least 20 characters is required (what was verified in the library, by whom)");
+            var current = Read(root, appData);
+            if (!current.Blocks) return (false, $"the journal store is {current.Status}: there is nothing to re-initialize");
+
+            var ops = OpsFolder(root);
+            var markerPath = MarkerPath(appData);
+            var markerState = Disk.Probe(markerPath);
+            var folder = Disk.Probe(ops);
+            if (markerState is Disk.PathState.Error or Disk.PathState.Directory || folder is Disk.PathState.Error or Disk.PathState.File)
+                return (false, "the journal storage still cannot be examined (I/O error, permission, or a file or folder in the wrong place): fix access first");
+            var identityState = folder == Disk.PathState.Directory ? Disk.Probe(IdentityPath(root)) : Disk.PathState.Absent;
+            if (identityState is not (Disk.PathState.Absent or Disk.PathState.File))
+                return (false, "the journal store identity cannot be examined: fix access first");
+
+            var rawMarker = markerState == Disk.PathState.File ? SafeReadText(markerPath) : null;
+            var marked = ReadMarker(appData);
+            Identity? identity = null;
+            if (identityState == Disk.PathState.File && !TryReadJson(IdentityPath(root), out identity, out _))
+                return (false, "the journal folder holds an unreadable identity: move the folder aside, then retry");
+
+            List<string> keep = new List<string>(), lost = new List<string>();
+            string storeId;
+            try
+            {
+                if (identity != null)
+                {
+                    if (marked == null || !string.Equals(marked.StoreId, identity.StoreId, StringComparison.Ordinal))
+                        return (false, $"the journal folder belongs to another journal store ({identity.StoreId}): move it aside, then retry");
+                    storeId = identity.StoreId;
+                    foreach (var id in marked.Operations)
+                        (Disk.Probe(Path.Combine(ops, id, "journal.json")) == Disk.PathState.File ? keep : lost).Add(id);
+                }
+                else
+                {
+                    if (folder == Disk.PathState.Directory && Directory.EnumerateFileSystemEntries(ops).Any())
+                        return (false, "the journal folder has no identity but is not empty: move it aside, then retry");
+                    storeId = Guid.NewGuid().ToString("N");
+                    lost.AddRange(marked?.Operations ?? new List<string>());
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(markerPath)!);
+                var archive = Path.Combine(Path.GetDirectoryName(markerPath)!, $"journal-store.reinitialized-{DateTime.UtcNow:yyyyMMddTHHmmssfffZ}.json");
+                Disk.WriteDurable(archive, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+                {
+                    utc = DateTime.UtcNow, root = Path.GetFullPath(root), previousStatus = current.Status.ToString(), previousWhy = current.Why,
+                    previousMarker = rawMarker, lostOperations = lost, keptOperations = keep, newStoreId = storeId,
+                    attestation = attestation.Trim(), note = "operator statement, not proof",
+                })), replace: false);
+
+                if (folder == Disk.PathState.Absent) Directory.CreateDirectory(ops);
+                if (identity == null)
+                    Disk.WriteDurable(IdentityPath(root), Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new Identity { Schema = 1, StoreId = storeId })), replace: false);
+                var fresh = new Marker { Schema = 1, Root = Path.GetFullPath(root), StoreId = storeId, CreatedUtc = DateTime.UtcNow, Operations = keep };
+                Disk.WriteDurable(markerPath, Encoding.UTF8.GetBytes(JsonSerializer.Serialize(fresh)), replace: markerState == Disk.PathState.File);
+                var after = Read(root, appData);
+                return after.Status == JournalRootStatus.Present
+                    ? (true, $"journal store re-initialized (id {storeId}); lost operations acknowledged: [{string.Join(",", lost)}]; record archived: {archive}")
+                    : (false, "re-initialization did not produce a present store: " + after.Why);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                return (false, "re-initialization failed: " + error.GetType().Name);
+            }
+        }
+
+        private static string? SafeReadText(string path)
+        {
+            try { return File.ReadAllText(path); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
+        }
+
         private static Marker? ReadMarker(string appData) =>
             Disk.Probe(MarkerPath(appData)) == Disk.PathState.File && TryReadJson<Marker>(MarkerPath(appData), out var marker, out _) ? marker : null;
 

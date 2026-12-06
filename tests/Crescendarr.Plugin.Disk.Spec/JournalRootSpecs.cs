@@ -12,6 +12,7 @@ internal static class JournalRootSpecs
         ("W1 operation index: deleting ONE operation (folder or journal) is Lost; recording needs a present store; migration keeps the index", OperationIndex),
         ("W1 crash states: every point of the initialization sequence reopens safely; an interrupted index write keeps the old index", CrashStates),
         ("W1 independent processes: initialize, index and loss are seen identically by separate restarted processes", IndependentProcesses),
+        ("W1 operator re-initialization: exact phrase and attestation; only on a blocked store; conservative refusals; archives, never deletes", Reinitialization),
     };
 
     private static void Check(bool condition, string message)
@@ -236,6 +237,61 @@ internal static class JournalRootSpecs
         Directory.Delete(box.Ops, recursive: true);
         Directory.CreateDirectory(box.Ops);
         Check(Child("read", box) == "Unreadable" && Child("mark", box) == "False", "process E sees an empty replacement and never initializes it");
+    }
+
+    private static void Reinitialization()
+    {
+        const string Attest = "operator verified every album of the library on 2026-12-06";
+        // Refusals: wrong phrase, short attestation, a healthy store.
+        using (var box = new Box())
+        {
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            var phrase = JournalRoot.ReinitializePhrase(box.Root);
+            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, phrase, Attest).Done, "a Present store is never re-initialized");
+            Directory.Delete(box.Ops, recursive: true);
+            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, "REINITIALIZE JOURNAL", Attest).Done, "the phrase must name the root exactly");
+            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, phrase, "ok").Done, "an attestation is required");
+            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Lost, "refusals change nothing");
+
+            // Lost folder: re-initialized with a NEW identity; the old marker is archived with the attestation.
+            var (done, why) = JournalRoot.Reinitialize(box.Root, box.AppData, phrase, Attest);
+            var after = JournalRoot.Read(box.Root, box.AppData);
+            var archives = Directory.GetFiles(Path.GetDirectoryName(JournalRoot.MarkerPath(box.AppData))!, "journal-store.reinitialized-*.json");
+            Check(done && after.Status == JournalRootStatus.Present && archives.Length == 1 && File.ReadAllText(archives[0]).Contains("verified every album", StringComparison.Ordinal),
+                "a lost store is re-initialized and the attestation archived: " + why);
+            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, phrase, Attest).Done, "and a second attempt is refused (store is Present again)");
+        }
+
+        // One lost operation: identity kept, the surviving operation stays indexed, the lost id is acknowledged.
+        using (var box = new Box())
+        {
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            var id = JournalRoot.Read(box.Root, box.AppData).StoreId;
+            Publish(box, "op-1");
+            Publish(box, "op-2");
+            JournalRoot.RecordOperation(box.Root, box.AppData, "op-1");
+            JournalRoot.RecordOperation(box.Root, box.AppData, "op-2");
+            Directory.Delete(Path.Combine(box.Ops, "op-2"), recursive: true);
+            var (done, why) = JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializePhrase(box.Root), Attest);
+            Check(done && why.Contains("[op-2]", StringComparison.Ordinal) && JournalRoot.Read(box.Root, box.AppData).StoreId == id, "identity kept; op-2 acknowledged: " + why);
+            Directory.Delete(Path.Combine(box.Ops, "op-1"), recursive: true);
+            Check(JournalRoot.Read(box.Root, box.AppData).Status == JournalRootStatus.Lost, "the surviving operation is still protected by the index");
+        }
+
+        // Conservative refusals: a substituted journal, and an unidentified folder that is not empty, must be moved aside.
+        using (var box = new Box())
+        {
+            JournalRoot.MarkInUse(box.Root, box.AppData);
+            File.WriteAllText(JournalRoot.IdentityPath(box.Root), "{\"Schema\":1,\"StoreId\":\"" + new string('7', 32) + "\"}");
+            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializePhrase(box.Root), Attest).Done && File.Exists(JournalRoot.IdentityPath(box.Root)),
+                "a substituted journal is refused and left in place");
+            File.Delete(JournalRoot.IdentityPath(box.Root));
+            Directory.CreateDirectory(Path.Combine(box.Ops, "op-unknown"));
+            Check(!JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializePhrase(box.Root), Attest).Done && Directory.Exists(Path.Combine(box.Ops, "op-unknown")),
+                "an unidentified, non-empty journal folder is refused and nothing is deleted");
+            Directory.Delete(Path.Combine(box.Ops, "op-unknown"));
+            Check(JournalRoot.Reinitialize(box.Root, box.AppData, JournalRoot.ReinitializePhrase(box.Root), Attest).Done, "an EMPTY replacement folder can be re-initialized explicitly");
+        }
     }
 
     private static void Unreadable()

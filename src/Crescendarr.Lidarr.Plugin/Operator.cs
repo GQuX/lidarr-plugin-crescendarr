@@ -34,10 +34,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
             var ops = Path.Combine(root, "crescendarr", "ops");
             var rows = new List<object>();
-            if (Directory.Exists(ops))
+            // W1: the journal store is read TYPED; a lost or unreadable store is reported, never shown as "no operations".
+            var store = JournalRoot.Read(root, _appFolder.AppDataFolder);
+            CrescendarrGuard.Emit(_logger, $"OPERATOR_STATUS journalStore={store.Status} why=\"{store.Why}\"");
+            if (store.Status == JournalRootStatus.Present)
             {
                 Disk.RequireConfined(root, ops, "operation folder");
-                foreach (var opRoot in Directory.GetDirectories(ops).OrderBy(d => d, StringComparer.Ordinal))
+                foreach (var opRoot in store.Operations)
                 {
                     var context = new OperationContext { Root = root, OperationId = Path.GetFileName(opRoot), OperationRoot = opRoot };
                     var state = OperationState(opRoot);
@@ -65,7 +68,17 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             Disk.WriteDurable(Disk.RequireConfined(root, Path.Combine(root, "crescendarr", "status.json"), "status file"),
-                JsonSerializer.Serialize(new { utc = DateTime.UtcNow, operations = rows }, new JsonSerializerOptions { WriteIndented = true }), replace: true);
+                JsonSerializer.Serialize(new { utc = DateTime.UtcNow, journalStore = new { status = store.Status.ToString(), store.Why }, operations = rows }, new JsonSerializerOptions { WriteIndented = true }), replace: true);
+        }
+
+        /// <summary>W1: explicit, attested operator re-initialization of a LOST or UNREADABLE journal store.</summary>
+        public void Execute(CrescendarrReinitializeJournalCommand message)
+        {
+            var root = CrescendarrGuard.RequireRoot();
+            CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
+            var (done, why) = JournalRoot.Reinitialize(root, _appFolder.AppDataFolder, message.Confirmation ?? string.Empty, message.Attestation ?? string.Empty);
+            CrescendarrGuard.Emit(_logger, $"JOURNAL_REINITIALIZE done={done} why=\"{why}\"");
+            if (!done) throw new CommandFailedException("Journal store NOT re-initialized: " + why);
         }
 
         public void Execute(CrescendarrProposeCommand message)
