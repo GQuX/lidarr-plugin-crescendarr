@@ -243,6 +243,17 @@ def stall_sample(pid: int, label: str) -> dict:
     return {"alive": exists, "dstate": sum(1 for r in blocked if r[1] == "D"), "cifsFrames": sum(1 for r in blocked if any(k in r[3] for k in ("cifs", "smb2")))}
 
 
+def recover_after_latch(host, attempts: int = 12) -> tuple[str, str]:
+    """Recovery, retried only while the #72 latch refuses it (the stuck probe thread returns once the share is back)."""
+    for attempt in range(attempts):
+        state, text = recover(host)
+        if "RECOVERY_REFUSED a storage probe" not in text:
+            return state, text
+        note(f"STALL_LATCH recovery refused while the probe thread is still blocked (attempt {attempt + 1})")
+        time.sleep(5)
+    return state, text
+
+
 def lane_72(lane: Lane, after: str) -> None:
     mode = "hard" if os.environ.get("CRESCENDARR_CIFS_HARD") == "1" else "soft"
     note(f"STALL_SETUP mount={mode} after={after} boundary=after-native-1 (post native import, before lyric relink)")
@@ -280,6 +291,12 @@ def lane_72(lane: Lane, after: str) -> None:
                           "no kernel wait observed: blocked or slow managed code")
         note(f"STALL_CLASSIFICATION mount={mode} {classification}")
         check(not outcome or "outcome=Completed" not in outcome[-1], "while the share was frozen the operation did NOT report Completed")
+        gate = re.findall(r"STORAGE_UNAVAILABLE[^\n]*gate=[^\n]*", text)
+        note("STALL_GATE " + (gate[-1][:300] if gate else "(no gate line)"))
+        if after == "resume":
+            # #72 fix: the bounded pre-step probe returns the command while the share is still frozen.
+            check(bool(outcome) and "StorageUnavailable" in outcome[-1] and outcome_at is not None and outcome_at < 60,
+                  f"the import returned StorageUnavailable WHILE frozen, within the gate deadline (after {outcome_at} s)")
 
         if after == "kill":
             killed_at = time.monotonic()
@@ -298,14 +315,14 @@ def lane_72(lane: Lane, after: str) -> None:
                 host.process.wait(timeout=180)
                 note(f"STALL_KILL exited after the share resumed ({time.monotonic() - killed_at:.1f} s after SIGKILL)")
             host = lane.boot()
-            state, recovered = recover(host)
+            state, recovered = recover_after_latch(host)
             note("STALL_RECOVERY " + (re.findall(r"IMPORT_OUTCOME[^\n]*", recovered) or ["(none)"])[-1][:300] + f" command={state}")
         else:
             SHARE.signal_server(signal.SIGCONT)
             note("SMB_SERVER_RESUMED (SIGCONT)")
             resumed = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=420).group(0)
             note(f"STALL_AFTER_RESUME {resumed[:300]} totalSecondsSinceFreeze={time.monotonic() - frozen_at:.1f}")
-            state, recovered = recover(host)
+            state, recovered = recover_after_latch(host)
             note("STALL_RECOVERY " + (re.findall(r"IMPORT_OUTCOME[^\n]*", recovered) or ["(none)"])[-1][:300] + f" command={state}")
         final = verify_consistent(lane, f"after-72-{after}", [1], 2, [3])
         check(all(sha(lane.lyric(n)) == s for n, s in before_lyrics.items()), "every album lyric still has its original bytes")

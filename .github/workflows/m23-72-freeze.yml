@@ -11,6 +11,7 @@ on:
     paths:
       - 'tools/experiments/run_disposable_m23.py'
       - 'tools/experiments/cifs_fixture.py'
+      - 'src/Crescendarr.Lidarr.Plugin/**'
       - '.github/workflows/m23-72-freeze.yml'
   workflow_dispatch:
 
