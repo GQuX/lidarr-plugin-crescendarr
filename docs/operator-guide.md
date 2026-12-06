@@ -1,5 +1,7 @@
 # Crescendarr operator guide (EXPERIMENTAL, disposable hosts only)
 
+> This guide covers the **experimental writer prototype** (disposable CI hosts only; write-enabled is NO-GO). For the published **audit-only beta** see [audit-beta/README-AUDIT-BETA.md](audit-beta/README-AUDIT-BETA.md).
+
 **Production write-enabled is NO-GO.** The plugin is inert unless all of these are present:
 - `CRESCENDARR_M17_OPT_IN=DISPOSABLE_SYNTHETIC_ONLY`;
 - `CI=true` and `GITHUB_ACTIONS=true`;

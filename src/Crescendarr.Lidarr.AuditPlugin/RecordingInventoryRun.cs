@@ -40,6 +40,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public static readonly TimeSpan PerProbe = TimeSpan.FromSeconds(2);
         public static readonly TimeSpan ProbeTotal = TimeSpan.FromSeconds(60);
 
+        /// <summary>Beta 2: the per-run root-folder check (one bounded stat per root).</summary>
+        public static readonly TimeSpan RootTotal = TimeSpan.FromSeconds(20);
+
         private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
 
         private readonly INotificationFactory _notifications;
@@ -48,14 +51,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly IReleaseService _releases;
         private readonly ITrackService _tracks;
         private readonly ITrackRepository _trackRepository;
-        private readonly IMediaFileService _mediaFiles;
-        private readonly IExtraFileService<LyricFile> _lyrics;
+        private readonly IMediaFileRepository _mediaFiles;
+        private readonly ILyricFileRepository _lyrics;
         private readonly IRootFolderService _rootFolders;
         private readonly IAppFolderInfo _appFolder;
         private readonly Logger _logger;
 
         public CrescendarrRecordingInventoryExecutor(INotificationFactory notifications, IArtistService artists, IAlbumService albums, IReleaseService releases,
-            ITrackService tracks, ITrackRepository trackRepository, IMediaFileService mediaFiles, IExtraFileService<LyricFile> lyrics,
+            ITrackService tracks, ITrackRepository trackRepository, IMediaFileRepository mediaFiles, ILyricFileRepository lyrics,
             IRootFolderService rootFolders, IAppFolderInfo appFolder, Logger logger)
         {
             _notifications = notifications;
@@ -80,6 +83,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return;
             }
 
+            // Beta 2: opt-in. Off (the default, and what every beta 1 configuration reads as) never runs, however pushed.
+            if (settings.RecordingInventory != (int)CrescendarrRecordingInventory.Daily)
+            {
+                AuditLog.Emit(_logger, "AUDIT_RECORDINGS_SKIPPED reason=\"recording inventory is Off\"");
+                return;
+            }
+
             var state = AuditBarrier.Initialise(_appFolder, _rootFolders);
             var clock = Stopwatch.StartNew();
             AuditLog.Emit(_logger, $"AUDIT_RECORDINGS_START reason={message.Reason}");
@@ -89,27 +99,49 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var ranking = new ProfileRanking(profiles, tokens);
             var dbSeconds = clock.Elapsed.TotalSeconds;
 
-            // Phase 2: bounded, isolated stat-only probe of copies in recordings with two or more files.
+            // Phase 2: bounded, isolated stat-only probe of copies a verdict depends on (recordings with several copies, or one
+            // copy and appearances on several releases). Beta 2 (D7): ROTATING coverage. Each run probes the next window of
+            // whole recording groups within the same per-run budget, and earlier runs' observations (path and size unchanged,
+            // younger than AvailabilityRotation.MaxObservationAge) may support a decision, which then says so with the date.
+            var runUtc = DateTime.UtcNow;
             var preliminary = RecordingInventory.Build(input, ranking);
             var roots = _rootFolders.All().Select(r => Path.GetFullPath(r.Path).TrimEnd('/')).OrderByDescending(r => r.Length).ToList();
-            // Copies that a verdict depends on: recordings with several copies, or with a copy and appearances on several releases.
-            var wanted = preliminary.Groups.Where(g => g.Copies.Length > 1 || (g.Copies.Length == 1 && g.Appearances.Select(a => a.AlbumId).Distinct().Count() > 1))
-                .SelectMany(g => g.Copies).Select(c => c.TrackFileId).Distinct().OrderBy(i => i).ToList();
-            var availability = new Dictionary<int, Availability>();
-            var requests = new List<ProbeRequest>();
+            var dependent = preliminary.Groups.Where(g => g.Copies.Length > 1 || (g.Copies.Length == 1 && g.Appearances.Select(a => a.AlbumId).Distinct().Count() > 1)).ToList();
+            var wanted = dependent.SelectMany(g => g.Copies).Select(c => c.TrackFileId).Distinct().ToList();
+            var outsideRoots = new HashSet<int>();
+            var rootOf = new Dictionary<int, string>();
             var fileById = input.Files.ToDictionary(f => f.TrackFileId);
             foreach (var id in wanted)
             {
-                var file = fileById[id];
-                var full = Path.GetFullPath(file.Path);
+                var full = Path.GetFullPath(fileById[id].Path);
                 var root = roots.FirstOrDefault(r => Disk.IsUnder(r, full));
-                if (root == null) availability[id] = Availability.Unavailable;
-                else requests.Add(new ProbeRequest(id, full, file.Size, root));
+                if (root == null) outsideRoots.Add(id);
+                else rootOf[id] = root;
             }
 
+            var eligible = AvailabilityRotation.Normalize(dependent.Select(g => new RotationGroup(g.Key,
+                g.Copies.Where(c => rootOf.ContainsKey(c.TrackFileId)).Select(c => new RotationCopy(c.TrackFileId, Path.GetFullPath(fileById[c.TrackFileId].Path), fileById[c.TrackFileId].Size))
+                    .GroupBy(c => c.TrackFileId).Select(c => c.First()).ToImmutableArray())));
+            var rotationPath = Path.Combine(state, "recordings", "availability-observations.json");
+            var (rotationState, rotationReset) = AvailabilityRotation.Deserialize(File.Exists(rotationPath) ? File.ReadAllText(rotationPath) : null);
+            var plan = AvailabilityRotation.Plan(eligible, rotationState, ProbeBudget);
+            // Every root folder of an eligible copy is checked in THIS run (one bounded stat each). Copies on a root that does
+            // not answer as available (or after the worker got stuck) may not use an earlier run's observation: their
+            // storage is unavailable or unknown now, so history never supports a current availability claim for them.
+            var rootStates = BoundedProbe.Shared.ProbeRoots(rootOf.Values, PerProbe, RootTotal);
+            var requests = plan.Requests.Select(c => new ProbeRequest(c.TrackFileId, c.Path, c.Size, rootOf[c.TrackFileId])).ToList();
             var probe = BoundedProbe.Shared.Run(requests, PerProbe, ProbeTotal, ProbeBudget);
-            foreach (var (id, answer) in probe.Answers) availability[id] = Enum.Parse<Availability>(answer.ToString());
-            var result = RecordingInventory.Build(input with { FileAvailability = availability }, ranking);
+            var answers = probe.Answers.ToDictionary(a => a.Key, a => Enum.Parse<Availability>(a.Value.ToString()));
+            var unavailableRoots = BoundedProbe.UnavailableRoots(rootOf.Values, rootStates, probe);
+            var historyUnusable = rootOf.Where(p => unavailableRoots.Contains(p.Value)).Select(p => p.Key).ToHashSet();
+            var rotation = AvailabilityRotation.Apply(plan, eligible, rotationState, answers, runUtc, historyUnusable);
+            // Saved before anything else: a run interrupted from here on repeats nothing it already observed; one interrupted
+            // before this point simply probes the same window again (conservative).
+            Disk.WriteDurable(rotationPath, AvailabilityRotation.Serialize(rotation.State), replace: true);
+            var availability = new Dictionary<int, Availability>(rotation.Availability);
+            foreach (var id in outsideRoots) availability[id] = Availability.Unavailable;
+            var observedAt = new Dictionary<int, DateTime>(rotation.ObservedUtc);
+            var result = RecordingInventory.Build(input with { FileAvailability = availability, AvailabilityObservedUtc = observedAt, ObservationRunUtc = runUtc }, ranking);
 
             // Phase 3 (M31b, opt-in): embedded-tag evidence for duplicate candidates only, on the same single worker.
             InspectionReport inspection = null;
@@ -121,24 +153,43 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 var cache = AudioEvidenceInspector.LoadCache(cachePath);
                 inspection = new AudioEvidenceInspector(BoundedProbe.Shared, StockTagReader.Read).Inspect(candidates, cache, settings.AudioInspectionBudget, AudioEvidenceInspector.Total);
                 Disk.WriteDurable(cachePath, AudioEvidenceInspector.Serialize(cache), replace: true);
-                // M31b-1.1: a file found changed during inspection keeps no stale 'Available' from the M31a probe.
-                foreach (var (id, observed) in inspection.AvailabilityChanges ?? new Dictionary<int, Availability>()) availability[id] = observed;
+                // M31b-1.1: a file found changed during inspection keeps no stale 'Available' from the M31a probe. Beta 2: the
+                // change is also written into the rotation state (and saved again), so the earlier observation cannot reappear
+                // on the next run.
+                var changes = inspection.AvailabilityChanges ?? new Dictionary<int, Availability>();
+                foreach (var (id, observed) in changes)
+                {
+                    availability[id] = observed;
+                    observedAt[id] = runUtc;
+                }
+
+                if (changes.Count > 0)
+                    Disk.WriteDurable(rotationPath, AvailabilityRotation.Serialize(AvailabilityRotation.RecordLater(rotation.State, eligible, changes, runUtc)), replace: true);
                 var identities = Identities(input, result, inspection.Readings);
-                result = RecordingInventory.Build(input with { FileAvailability = availability, FileIdentity = identities }, ranking);
+                result = RecordingInventory.Build(input with { FileAvailability = availability, FileIdentity = identities, AvailabilityObservedUtc = observedAt, ObservationRunUtc = runUtc }, ranking);
             }
 
             var notes = new List<string>(probe.Notes);
-            if (wanted.Count != requests.Count) notes.Add($"{wanted.Count - requests.Count} cop(ies) lie outside every configured root folder: treated as unknown");
-            WriteReports(state, input, result, paths, notes, probe, dbSeconds, clock.Elapsed.TotalSeconds, message.Reason, settings, inspection);
+            if (outsideRoots.Count > 0) notes.Add($"{outsideRoots.Count} cop(ies) lie outside every configured root folder: treated as unknown");
+            if (rotationReset != null) notes.Add(rotationReset);
+            notes.Add($"availability coverage: this run confirmed {rotation.Counters["confirmedThisRun"]} of {rotation.Counters["eligibleFiles"]} eligible copies " +
+                $"({rotation.Counters["windowGroups"]} of {rotation.Counters["eligibleGroups"]} recordings in this run's window); {rotation.Counters["uncheckableThisRun"]} could not be checked " +
+                $"(unavailable now: no earlier observation is used for them); {rotation.Counters["unreachedThisRun"]} were not reached this run (each keeps only its earlier, DATED observation, if any, " +
+                $"and is otherwise unknown); {rotation.Counters["historySuppressedStorageUnavailable"]} copies on storage that is unavailable now are unavailable and ignore earlier observations; " +
+                $"{rotation.Counters["usableFromEarlierRuns"]} copies use an earlier run's " +
+                $"observation (at most {AvailabilityRotation.MaxObservationAge.TotalDays:0} days old); {rotation.Counters["neverObserved"] + rotation.Counters["expiredObservations"]} have no current observation and stay undecided; " +
+                $"full passes completed: {rotation.Counters["completedCycles"]}");
+            WriteReports(state, input, result, paths, notes, probe, rotation.Counters, dbSeconds, clock.Elapsed.TotalSeconds, message.Reason, settings, inspection);
             AuditLog.Emit(_logger, "AUDIT_RECORDINGS_SUMMARY " + string.Join(" ", result.Counters.Select(c => c.Key + "=" + c.Value)) +
-                $" probed={probe.Performed} workerStuck={probe.WorkerStuck} audio={(inspection == null ? "off" : $"candidates:{inspection.Candidates},reads:{inspection.Reads},cacheHits:{inspection.CacheHits},failures:{inspection.Failures},changed:{inspection.Changed}")} theoreticalBytes={result.Space.TheoreticalBytes} tagVerifiedCandidateBytes={result.Space.TagVerifiedCandidateBytes} seconds={clock.Elapsed.TotalSeconds:0.0}");
+                $" probed={probe.Performed} workerStuck={probe.WorkerStuck} rotation={string.Join(",", rotation.Counters.Select(c => c.Key + ":" + c.Value))} audio={(inspection == null ? "off" : $"candidates:{inspection.Candidates},reads:{inspection.Reads},cacheHits:{inspection.CacheHits},failures:{inspection.Failures},changed:{inspection.Changed}")} theoreticalBytes={result.Space.TheoreticalBytes} tagVerifiedCandidateBytes={result.Space.TagVerifiedCandidateBytes} seconds={clock.Elapsed.TotalSeconds:0.0}");
         }
 
         private (InventoryInput, Dictionary<string, QualityProfile>, Dictionary<string, QualityModel>, Dictionary<int, string>) ReadCatalog()
         {
             var artists = _artists.GetAllArtists();
             var artistByMetadata = artists.GroupBy(a => a.ArtistMetadataId).ToDictionary(g => g.Key, g => g.First());
-            var monitoredRelease = _releases.GetAllReleases().Where(r => r.Monitored).GroupBy(r => r.AlbumId).ToDictionary(g => g.Key, g => g.OrderBy(r => r.Id).First());
+            var allReleases = _releases.GetAllReleases();
+            var monitoredRelease = allReleases.Where(r => r.Monitored).GroupBy(r => r.AlbumId).ToDictionary(g => g.Key, g => g.OrderBy(r => r.Id).First());
             var profiles = new Dictionary<string, QualityProfile>(StringComparer.Ordinal);
             var albums = new List<CatalogAlbum>();
             foreach (var album in _albums.GetAllAlbums().OrderBy(a => a.Id))
@@ -157,23 +208,32 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             foreach (var chunk in monitoredRelease.Values.Select(r => r.Id).Chunk(500))
                 foreach (var t in _tracks.GetTracksByReleases(chunk.ToList())) tracks[t.Id] = t;
 
+            // Beta 2 scale fix: ONE bulk read each instead of two queries per artist. On a running stock Lidarr the per-artist
+            // reads made the database phase quadratic (each GetFilesByArtist is a five-table join filtered by artist): 26 min
+            // at 250,000 tracks. Same selection as before: a file counts when one of its tracks is on a MONITORED release
+            // (stock GetFilesByArtist filters AlbumRelease.Monitored) of a known artist; lyrics of known artists.
+            var artistIds = artists.Select(a => a.Id).ToHashSet();
+            var monitoredReleaseIds = allReleases.Where(r => r.Monitored).Select(r => r.Id).ToHashSet();
             var files = new Dictionary<int, TrackFile>();
-            var lyricFiles = new HashSet<int>();
-            foreach (var artist in artists)
+            foreach (var f in _mediaFiles.All())
             {
-                foreach (var f in _mediaFiles.GetFilesByArtist(artist.Id)) files[f.Id] = f;
-                foreach (var l in _lyrics.GetFilesByArtist(artist.Id)) if (l.TrackFileId is int lyricOwner && lyricOwner > 0) lyricFiles.Add(lyricOwner);
+                var owner = f.Artist?.Value;
+                if (owner == null || !artistIds.Contains(owner.Id)) continue;
+                var linked = f.Tracks?.Value;
+                if (linked != null && linked.Any(t => monitoredReleaseIds.Contains(t.AlbumReleaseId))) files[f.Id] = f;
             }
+
+            var lyricFiles = new HashSet<int>();
+            foreach (var l in _lyrics.All())
+                if (artistIds.Contains(l.ArtistId) && l.TrackFileId is int lyricOwner && lyricOwner > 0) lyricFiles.Add(lyricOwner);
 
             // Tracks linked to files but not on a monitored release (global sharer set, M15).
             foreach (var chunk in files.Keys.Chunk(500))
                 foreach (var t in _trackRepository.GetTracksByFileId(chunk)) tracks.TryAdd(t.Id, t);
-            var otherReleases = tracks.Values.Select(t => t.AlbumReleaseId).Where(id => !releaseToAlbum.ContainsKey(id)).Distinct().ToList();
-            foreach (var id in otherReleases)
-            {
-                var r = _releases.GetRelease(id);
-                if (r != null) releaseToAlbum[id] = r.AlbumId;
-            }
+            // Releases of file-linked tracks that are not monitored: from the release list already read (was one query each).
+            var releaseById = allReleases.ToDictionary(r => r.Id);
+            foreach (var id in tracks.Values.Select(t => t.AlbumReleaseId).Where(id => !releaseToAlbum.ContainsKey(id)).Distinct())
+                if (releaseById.TryGetValue(id, out var r)) releaseToAlbum[id] = r.AlbumId;
 
             var tokens = new Dictionary<string, QualityModel>(StringComparer.Ordinal);
             var paths = new Dictionary<int, string>();
@@ -215,7 +275,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
         private static void WriteReports(string state, InventoryInput input, InventoryResult result, Dictionary<int, string> paths, List<string> notes,
-            ProbeReport probe, double dbSeconds, double totalSeconds, string reason, CrescendarrAuditSettings settings, InspectionReport inspection)
+            ProbeReport probe, IReadOnlyDictionary<string, int> coverage, double dbSeconds, double totalSeconds, string reason, CrescendarrAuditSettings settings, InspectionReport inspection)
         {
             var folder = Path.Combine(state, "recordings");
             var albumTitles = input.Albums.ToDictionary(a => a.AlbumId, a => a.Title);
@@ -231,6 +291,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 counters = result.Counters,
                 space = result.Space,
                 probe = new { performed = probe.Performed, workerStuck = probe.WorkerStuck, notes, databaseSeconds = dbSeconds, totalSeconds },
+                availabilityCoverage = coverage,
                 audio = inspection == null
                     ? (object)new { mode = "Off", note = "audio inspection is off: audio identity is NotRead for every copy" }
                     : new
@@ -264,6 +325,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 undecidedReasons = result.Groups.Where(g => g.Decision == GroupDecision.Undecided).SelectMany(g => g.Reasons.Take(1))
                     .Select(r => r.Split(':')[0]).GroupBy(r => r).Select(g => new { reason = g.Key, count = g.Count() }),
                 probe = new { performed = probe.Performed, workerStuck = probe.WorkerStuck, unknownRootFolders = notes.Count(n => n.StartsWith("root folder", StringComparison.Ordinal)) },
+                availabilityCoverage = coverage,
             }, Json), replace: true);
         }
 

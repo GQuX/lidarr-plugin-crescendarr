@@ -24,6 +24,8 @@ internal static class Program
             ("Probe distinguishes absent, file and directory", ProbeStates),
             ("M31a bounded probe: available files, one worker thread", BoundedAvailable),
             ("M31a bounded probe: an unreachable root makes its files unknown without per-file calls", BoundedRootDown),
+            ("Beta 2 bounded probe: every root is checked per run; unreachable, frozen and stuck roots are never reported available", BoundedRootStates),
+            ("Beta 2 rotation: a root available at the pre-check but unavailable at the window probe suppresses history OUTSIDE the window", RootFailsSecondCheck),
             ("M31a bounded probe: a frozen call returns within the deadline, latches stuck, never spawns a second thread", BoundedFrozen),
             ("M31a bounded probe: per-run stat budget and total deadline leave the rest NotProbed (unknown)", BoundedBudget),
             ("M31a bounded probe: real files on disk (missing, size mismatch, symlink, available)", BoundedRealFiles),
@@ -202,6 +204,72 @@ internal static class Program
         var report = probe.Run(Requests("/nas", 4), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10), 100);
         Check(report.Answers.Values.All(a => a == ProbeAnswer.Unavailable) && fileCalls == 0, "root down: every copy unknown, no file stat issued");
         Check(report.Notes.Any(n => n.Contains("never treated as absent", StringComparison.Ordinal)), "the note says unknown, not absent");
+    }
+
+    private static void BoundedRootStates()
+    {
+        using var frozen = new ManualResetEventSlim(false);
+        var probe = new BoundedProbe(root => root switch
+        {
+            "/up" => ProbeAnswer.Available,
+            "/wfrozen" => frozen.Wait(TimeSpan.FromSeconds(10)) ? ProbeAnswer.Available : ProbeAnswer.Available,
+            _ => ProbeAnswer.Unavailable,
+        }, _ => ProbeAnswer.Available);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var states = probe.ProbeRoots(new[] { "/up", "/down", "/up", "/wfrozen", "/zlast" }, TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(20));
+        Check(clock.Elapsed < TimeSpan.FromSeconds(3), $"bounded ({clock.ElapsedMilliseconds} ms)");
+        // Roots are checked in ordinal order; a stuck worker makes every later root unknown (see below).
+        Check(states.Count == 4 && states["/up"] == ProbeAnswer.Available && states["/down"] == ProbeAnswer.Unavailable,
+            "each distinct root is checked once; a root that does not answer as available is not available");
+        Check(states["/wfrozen"] == ProbeAnswer.Unavailable && probe.Stuck && states["/zlast"] == ProbeAnswer.Unavailable,
+            "a frozen root times out as unavailable, latches the worker, and later roots are unavailable without any call");
+        frozen.Set();
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (probe.Stuck && waited.Elapsed < TimeSpan.FromSeconds(5)) Thread.Sleep(20);
+        Check(probe.ProbeRoots(new[] { "/up" }, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5))["/up"] == ProbeAnswer.Available && probe.ThreadsCreated == 1,
+            "once the call returns, the same single worker answers again");
+    }
+
+    private static void RootFailsSecondCheck()
+    {
+        // "/nas" answers the FIRST root check (ProbeRoots) as available and the SECOND one (the window probe's own root check)
+        // as unavailable, immediately and without latching the worker. "/up" is always fine.
+        var nasCalls = 0;
+        var probe = new BoundedProbe(root => root == "/nas" && Interlocked.Increment(ref nasCalls) > 1 ? ProbeAnswer.Unavailable : ProbeAnswer.Available,
+            _ => ProbeAnswer.Available);
+        var day0 = new DateTime(2026, 12, 1, 3, 0, 0, DateTimeKind.Utc);
+        var day1 = day0.AddDays(1);
+        static Crescendarr.Core.Recordings.RotationGroup G(string key, int id, string root) =>
+            new(key, System.Collections.Immutable.ImmutableArray.Create(new Crescendarr.Core.Recordings.RotationCopy(id, $"{root}/f{id}.flac", 100 + id)));
+        var groups = Crescendarr.Core.Recordings.AvailabilityRotation.Normalize(new[] { G("a-up", 1, "/up"), G("b-nas", 2, "/nas"), G("c-nas", 3, "/nas") });
+        var rootOf = new Dictionary<int, string> { [1] = "/up", [2] = "/nas", [3] = "/nas" };
+        // Day 0: every copy observed Available.
+        var state = new Crescendarr.Core.Recordings.AvailabilityRotationState();
+        var plan0 = Crescendarr.Core.Recordings.AvailabilityRotation.Plan(groups, state, 3);
+        state = Crescendarr.Core.Recordings.AvailabilityRotation.Apply(plan0, groups, state,
+            plan0.Requests.ToDictionary(c => c.TrackFileId, _ => Crescendarr.Core.Recordings.Availability.Available), day0).State;
+
+        // Day 1: the window holds two groups (a-up, b-nas); c-nas lies OUTSIDE it.
+        var plan = Crescendarr.Core.Recordings.AvailabilityRotation.Plan(groups, state, 2);
+        Check(plan.Window.Select(g => g.Key).SequenceEqual(new[] { "a-up", "b-nas" }), "day 1 window: a-up and b-nas; c-nas is outside it");
+        var pre = probe.ProbeRoots(rootOf.Values, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5));
+        Check(pre["/nas"] == ProbeAnswer.Available, "first root check: /nas answered available");
+        var window = probe.Run(plan.Requests.Select(c => new ProbeRequest(c.TrackFileId, c.Path, c.Size, rootOf[c.TrackFileId])).ToList(), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), 100);
+        Check(window.Roots!["/nas"] == ProbeAnswer.Unavailable && !window.WorkerStuck && !probe.Stuck, "second root check: /nas unavailable, worker NOT latched");
+        var unavailable = BoundedProbe.UnavailableRoots(rootOf.Values, pre, window);
+        Check(unavailable.SetEquals(new[] { "/nas" }), $"the combined snapshot marks /nas unavailable ({string.Join(",", unavailable)})");
+        var outcome = Crescendarr.Core.Recordings.AvailabilityRotation.Apply(plan, groups, state,
+            window.Answers.ToDictionary(a => a.Key, a => Enum.Parse<Crescendarr.Core.Recordings.Availability>(a.Value.ToString())), day1,
+            rootOf.Where(p => unavailable.Contains(p.Value)).Select(p => p.Key).ToHashSet());
+        Check(outcome.Availability[3] == Crescendarr.Core.Recordings.Availability.Unavailable && outcome.ObservedUtc[3] == day1,
+            "c-nas (outside the window, day-0 history Available) is Unavailable for day 1: its history cannot support the decision");
+        Check(outcome.Availability[2] == Crescendarr.Core.Recordings.Availability.Unavailable, "b-nas (in the window) is judged by its own unavailable answer");
+        Check(outcome.Availability[1] == Crescendarr.Core.Recordings.Availability.Available && outcome.ObservedUtc[1] == day1, "a-up is confirmed today");
+        Check(outcome.State.Observations[3].Answer == Crescendarr.Core.Recordings.Availability.Available && outcome.State.Observations[3].ObservedUtc == day0,
+            "c-nas's stored history stays dated day 0 for when /nas answers again");
+        // Control: with only the first check (the defect), c-nas would have used its day-0 history.
+        var onlyFirst = rootOf.Where(p => pre[p.Value] != ProbeAnswer.Available).Select(p => p.Key).ToHashSet();
+        Check(onlyFirst.Count == 0, "control: the first check alone suppresses nothing, which is exactly the defect being fixed");
     }
 
     private static void BoundedFrozen()

@@ -422,7 +422,9 @@ RECORDING_VERDICTS = {
 AUDIO_VERDICTS = {**RECORDING_VERDICTS,
                   "Crescendarr Synthetic Album": "CatalogUnknown", "Synthetic Track 3": "CatalogUnknown",
                   "Synthetic Track 3 (Conflict)": "CatalogUnknown", "Synthetic Track 3 (Corrupt Copy)": "CatalogUnknown"}
-AUDIO_ON = {"audioInspection": 1, "audioInspectionBudget": 100}
+# Beta 2: the recording inventory is opt-in (default Off); every inventory step below turns it on explicitly.
+INVENTORY_ON = {"recordingInventory": 1}
+AUDIO_ON = {**INVENTORY_ON, "audioInspection": 1, "audioInspectionBudget": 100}
 
 
 def run_inventory(lane: Lane, host: Host, deadline: float = 240) -> tuple[dict, str, float]:
@@ -491,7 +493,13 @@ def lane_recordings(lane: Lane, share=None) -> None:
     host = boot(lane)
     try:
         client = host.api("GET", "downloadclient")[0]
+        # Beta 2: Audit only with the inventory at its default (Off): even an explicitly pushed command does nothing.
         connect(host, 1, [client["id"]], str(lane.watch), cycle=1440)
+        mark = len(host.text())
+        check(status(host.command({"name": "CrescendarrRecordingInventory", "reason": "test"}, deadline=120)) == "completed", "the inventory command is accepted")
+        check("AUDIT_RECORDINGS_SKIPPED reason=\"recording inventory is Off\"" in host.text()[mark:] and not (state_dir(lane) / "recordings").exists(),
+              "recording inventory Off (default): nothing is read and no recordings folder is created")
+        connect(host, 1, [client["id"]], str(lane.watch), cycle=1440, extra=INVENTORY_ON)
         base = Baseline(lane, host, "before-inventory")
 
         data, summary, elapsed = run_inventory(lane, host)
@@ -504,6 +512,11 @@ def lane_recordings(lane: Lane, share=None) -> None:
         redacted = (state_dir(lane) / "recordings" / "inventory-redacted.json").read_text()
         check("Synthetic" not in redacted and str(lane.base) not in redacted, "the shareable inventory contains no names or paths")
         check(data["audio"]["mode"] == "Off" and data["counters"]["copiesInspected"] == 0, "audio inspection is off by default: no audio file is read")
+        coverage = data["availabilityCoverage"]
+        note("INVENTORY_COVERAGE " + json.dumps(coverage))
+        check(coverage["observedThisRun"] == coverage["eligibleFiles"] and coverage["neverObserved"] == 0,
+              f"a small library fits one rotation window: every eligible copy was checked this run ({coverage})")
+        check((state_dir(lane) / "recordings" / "availability-observations.json").exists(), "rotation state is saved under crescendarr-audit/recordings")
         base.compare(host, "after-inventory", settings=False)
 
         # M31b: opt in to embedded-tag inspection of duplicate candidates.
