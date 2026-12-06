@@ -210,4 +210,4 @@ The library is cloned from the stock-seeded M25 fixture (MusicBrainz ids remappe
 
 **Release notes:** [`docs/release/v0.25.0-audit-beta.2.md`](../release/v0.25.0-audit-beta.2.md) as at `5a6f4e1`.
 
-**Status:** audit-only, zero process sites, ready for the owner's publication decision. **Not tagged, not published.**
+**Status:** audit-only, zero process sites. **Published** as the pre-release [`v0.25.0-audit-beta.2`](https://github.com/GQuX/lidarr-plugin-crescendarr/releases/tag/v0.25.0-audit-beta.2) on 2026-12-06 after owner approval: the tag points at `5a6f4e15e714cd2670d3ffe40497e4e54036192b`, and the two assets (the native ZIP and its `.sha256`) are the files of CI artifact 15969089630, verified by checksum before the upload and again after a re-download from the release.
