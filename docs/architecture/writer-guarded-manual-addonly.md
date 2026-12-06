@@ -51,6 +51,17 @@ The pre-flight check runs before every propose **and** every approve, and refuse
   - W1's typed journal store must be Present (Lost or Unreadable blocks everything);
   - every unresolved operation is reconciled from hash-proven state, or left for an operator.
 
+### 4.1 What the #72 reproduction changes (evidence: #93, 12/12 runs)
+
+- **The stall is a kernel wait.** A frozen SMB server leaves the command thread in **D state** in the CIFS reconnect path (`readlink → cifs_lookup → … → smb2_reconnect`) for as long as the server stays frozen. This happens on **`soft` and `hard`** mounts alike, so `soft` is not a mitigation.
+- **SIGKILL is not reliable.** It took effect within 20 s in only 3 of 6 runs; in the other 3 the process exited only once the share came back.
+- **Recovery held.** After a resume or a restart, recovery reached a consistent `Completed` in every run, with lyrics byte-identical.
+- **The blocking call is Crescendarr's own.** It is the link-chain check before the lyric relink, a synchronous probe on the command thread. Required design changes:
+  1. **Bounded pre-step probes.** Every storage probe the executor makes between native steps runs on a single bounded worker (the audit build's `BoundedProbe` pattern). A probe that does not answer in time sets a **durable latch**: the operation's journal records `StorageUnavailable` and the command returns. The worker thread may stay stuck in the kernel; the latch stops any further step.
+  2. **No second operation while a latch or a stuck worker exists.** The global exclusive-writer latch covers latched operations, and also a probe worker that has not yet returned in this process.
+  3. **Stock's own I/O inside `Import` can still block** the command thread, and no plugin code can bound it. The operator guide must say so: a frozen NAS can hold one import (and Lidarr's command slot) until the NAS returns, and a container stop may not complete until then. The journal and recovery-first startup make the outcome safe, not fast.
+- **Still to test:** a container stop or restart during the stall (LSIO), and journal storage that is inaccessible during the stall.
+
 ## 5. Disposable tests required before the first enable (all on CI runners; no production)
 
 | Test | Assertion |
