@@ -1,17 +1,15 @@
-// Issue #72 (writer prototype only; write-enabled stays NO-GO). Evidence: PR #93, 12/12 runs. A frozen SMB server leaves
-// the thread that touches the library in an uninterruptible kernel wait (D state, CIFS reconnect) for as long as the
-// server is frozen, on soft and hard mounts alike, and SIGKILL may not take effect until it returns. The first frozen call
-// was the writer's OWN storage examination before the next journal step.
+// Issue #72 (writer prototype only; write-enabled stays NO-GO). Evidence: PR #93. A frozen SMB server leaves the thread
+// that touches the library in an uninterruptible kernel wait (D state, CIFS reconnect) for as long as the server is
+// frozen, on soft and hard mounts alike, and SIGKILL may not take effect until it returns.
 //
-// The gate runs a cheap metadata probe (stat + one directory entry) of the library folder on a separate worker thread
-// with a deadline, BEFORE each journal step:
-//   - answered in time: the step proceeds (a freeze that begins after the probe can still block; see the design doc);
-//   - no answer: the step is not taken, and the operation returns StorageUnavailable (durable, non-terminal, album
-//     blocked), so the import command returns instead of hanging;
-//   - LATCH: while a probe thread that timed out has not returned, the process refuses every new writer operation and
-//     every recovery. A stuck kernel wait is never abandoned and retried from a second thread.
-// The deadline does not distinguish "slow" from "frozen" for the probe itself; it is deliberately metadata-only so that a
-// responsive NAS answers in milliseconds.
+// The gate runs a cheap metadata probe (stat + one directory entry) of the library folder on a worker thread with a
+// deadline, BEFORE each journal step. SINGLE OWNER: at most one probe exists at any time. Ownership is reserved
+// atomically (under one lock) BEFORE the worker is created, and released only by that probe's own completion:
+//   - another caller while a probe is reserved (running or stuck) is refused; no replacement worker is ever started;
+//   - a probe that misses its deadline stays the owner (the LATCH): every writer action is refused until it returns;
+//   - late completion releases ownership; the next caller starts a fresh probe.
+// What this does NOT promise: a probe that answered says nothing about the NEXT call (a native import may still block on
+// storage that freezes afterwards). Mutation safety comes from the writer reservation and the journal, not from this gate.
 namespace NzbDrone.Core.Plugins.Crescendarr
 {
     public static class StorageGate
@@ -19,9 +17,25 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public static readonly TimeSpan DefaultDeadline = TimeSpan.FromSeconds(20);
 
         private static readonly object Sync = new object();
-        private static Thread? _stuck;
-        private static string? _stuckPath;
-        private static DateTime _stuckSinceUtc;
+        private static Probe? _owner;
+        private static int _started;
+
+        /// <summary>Test seam: replaces the metadata probe (returns null when the folder answered, else the failure).</summary>
+        internal static Func<string, string?>? ProbeOverride;
+
+        /// <summary>Number of probe workers ever started (tests assert that refused callers start none).</summary>
+        public static int StartedWorkers => Volatile.Read(ref _started);
+
+        private sealed class Probe
+        {
+            public Probe(string folder) => Folder = folder;
+            public string Folder { get; }
+            public DateTime StartedUtc { get; } = DateTime.UtcNow;
+            public bool Done;
+            public bool TimedOut;
+            public string? Answer;
+            public readonly ManualResetEventSlim Finished = new ManualResetEventSlim(false);
+        }
 
         /// <summary>Non-null while a probe that exceeded its deadline is still blocked: every writer action must refuse.</summary>
         public static string? Latched
@@ -30,72 +44,84 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 lock (Sync)
                 {
-                    if (_stuck == null) return null;
-                    if (!_stuck.IsAlive)
-                    {
-                        _stuck = null;
-                        return null;
-                    }
-
-                    return $"a storage probe of {_stuckPath} has been blocked since {_stuckSinceUtc:O} (frozen or unreachable storage); no writer action until it returns";
+                    return _owner is { TimedOut: true } stuck
+                        ? $"a storage probe of {stuck.Folder} has been blocked since {stuck.StartedUtc:O} (frozen or unreachable storage); no writer action until it returns"
+                        : null;
                 }
             }
         }
 
         /// <summary>
         /// True when <paramref name="folder"/> answered a metadata probe within <paramref name="deadline"/>. Otherwise false
-        /// with the reason; when the probe is still blocked the latch is set.
+        /// with the reason: storage failed, did not answer in time (the latch is then held), or another probe owns the gate.
         /// </summary>
         public static bool Responsive(string folder, TimeSpan deadline, out string why)
         {
-            var latched = Latched;
-            if (latched != null)
+            Probe probe;
+            lock (Sync)
             {
-                why = latched;
-                return false;
+                if (_owner != null)
+                {
+                    why = _owner.TimedOut
+                        ? $"a storage probe of {_owner.Folder} has been blocked since {_owner.StartedUtc:O} (frozen or unreachable storage); no writer action until it returns"
+                        : $"another storage probe of {_owner.Folder} is in progress (single owner)";
+                    return false;
+                }
+
+                probe = new Probe(folder);
+                _owner = probe;
             }
 
-            string? answer = null;
-            var worker = new Thread(() =>
-            {
-                try
-                {
-                    var attributes = File.GetAttributes(folder);
-                    if ((attributes & FileAttributes.Directory) == 0)
-                    {
-                        answer = "not a directory";
-                        return;
-                    }
-
-                    using var entries = Directory.EnumerateFileSystemEntries(folder).GetEnumerator();
-                    entries.MoveNext();
-                    answer = string.Empty;
-                }
-                catch (Exception error)
-                {
-                    answer = error.GetType().Name;
-                }
-            })
-            {
-                IsBackground = true,
-                Name = "crescendarr-storage-gate",
-            };
+            var worker = new Thread(() => Run(probe)) { IsBackground = true, Name = "crescendarr-storage-gate" };
+            Interlocked.Increment(ref _started);
             worker.Start();
-            if (!worker.Join(deadline))
+
+            if (!probe.Finished.Wait(deadline))
             {
                 lock (Sync)
                 {
-                    _stuck = worker;
-                    _stuckPath = folder;
-                    _stuckSinceUtc = DateTime.UtcNow;
+                    if (!probe.Done)
+                    {
+                        probe.TimedOut = true;   // remains the owner: the latch
+                        why = $"storage did not answer a metadata probe of {folder} within {deadline.TotalSeconds:0} s (frozen or unreachable)";
+                        return false;
+                    }
                 }
-
-                why = $"storage did not answer a metadata probe of {folder} within {deadline.TotalSeconds:0} s (frozen or unreachable)";
-                return false;
             }
 
-            why = string.IsNullOrEmpty(answer) ? string.Empty : $"storage probe of {folder} failed: {answer}";
-            return string.IsNullOrEmpty(answer);
+            why = string.IsNullOrEmpty(probe.Answer) ? string.Empty : $"storage probe of {folder} failed: {probe.Answer}";
+            return string.IsNullOrEmpty(probe.Answer);
+        }
+
+        private static void Run(Probe probe)
+        {
+            string answer;
+            try
+            {
+                answer = ProbeOverride != null ? ProbeOverride(probe.Folder) ?? string.Empty : Metadata(probe.Folder);
+            }
+            catch (Exception error)
+            {
+                answer = error.GetType().Name;
+            }
+
+            lock (Sync)
+            {
+                probe.Answer = answer;
+                probe.Done = true;
+                if (ReferenceEquals(_owner, probe)) _owner = null;   // late completion releases ONLY its own ownership
+            }
+
+            probe.Finished.Set();
+        }
+
+        private static string Metadata(string folder)
+        {
+            var attributes = File.GetAttributes(folder);
+            if ((attributes & FileAttributes.Directory) == 0) return "not a directory";
+            using var entries = Directory.EnumerateFileSystemEntries(folder).GetEnumerator();
+            entries.MoveNext();
+            return string.Empty;
         }
     }
 }
