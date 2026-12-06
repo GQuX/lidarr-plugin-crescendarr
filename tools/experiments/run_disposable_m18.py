@@ -39,7 +39,7 @@ from run_disposable_m17 import (Failure, Host, check, configure_and_seed, db_sta
                                 install, library_view, note, plan_until_completed, print_view, sha, status, STATUS)
 
 LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan", "three-alias", "three-lyric-negatives",
-         "three-guards", "twelve-postmove")
+         "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced")
 GOOD = "Crescendarr Synthetic Album [good]"
 MP3_256, FLAC = 3, 6
 
@@ -572,6 +572,55 @@ def lane_twelve_postmove(lane: Lane) -> None:
         host.stop()
 
 
+def lane_journal_lost(lane: Lane, mode: str) -> None:
+    """W1: crash at the post-move boundary, then the journal store is REMOVED or REPLACED by an empty folder before the
+    restart. Recovery, the automation cycle and new imports must all refuse (zero library change), health must show an
+    error; once the original journal is restored, recovery completes as usual."""
+    host = lane.boot()
+    plan = ready_plan(lane, host)
+    crash_at_post_move(lane, host, plan, 1)
+    ops = lane.base / "crescendarr" / "ops"
+    hold = lane.base / "held-ops"
+    shutil.move(str(ops), str(hold))
+    if mode == "replaced":
+        ops.mkdir()
+    note(f"JOURNAL_{mode.upper()} ops folder {'replaced by an EMPTY folder' if mode == 'replaced' else 'removed'} between the crash and the restart")
+    library = lane.base / "library"
+    before = files_state(library)
+    host = restart_after_kill(lane)
+    try:
+        state, text = recover(host)
+        note("RECOVERY_WITH_JOURNAL_" + mode.upper() + " " + state + " " + (re.findall(r"RECOVERY_REFUSED[^\n]*", text) or ["(no RECOVERY_REFUSED line)"])[-1][:300])
+        check(state == "failed" and "RECOVERY_REFUSED" in text, "recovery refused with the journal store " + mode)
+        check(("Lost" if mode == "removed" else "Unreadable") in text, "the refusal names the typed store state")
+
+        host.command({"name": "CheckHealth"})
+        health = [h.get("message", "") for h in (host.api("GET", "health") or [])]
+        note(f"HEALTH {[m[:200] for m in health if 'Crescendarr' in m]}")
+        check(any("journal store" in m for m in health), "health shows a journal-store error")
+
+        start = len(host.text())
+        result = host.command(import_body(plan))
+        attempt = host.text()[start:]
+        note("IMPORT_WHILE_UNRESOLVED " + status(result) + " " + (re.findall(r"IMPORT_REFUSED[^\n]*", attempt) or ["(none)"])[-1][:300])
+        check("NATIVE_IMPORT" not in attempt and "OPERATION_PUBLISHED" not in attempt, "a new import for the album was not started")
+        check(files_state(library) == before, "zero library change while the journal store is " + mode)
+        check(not (ops / "store.json").exists(), "the replacement folder was never initialized as a new journal")
+        host.stop()
+
+        if mode == "replaced":
+            ops.rmdir()
+        shutil.move(str(hold), str(ops))
+        note("JOURNAL_RESTORED original ops folder moved back")
+        host = lane.boot()
+        state, text = recover(host)
+        check(state == "completed" and "outcome=Completed" in text, "with the original journal restored, recovery completes")
+        final = verify_consistent(lane, f"after-journal-{mode}-restore", [1], 2, [3])
+        host = replay_and_restart(lane, host, final, "after-replay")
+    finally:
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> None:
     lane = prepare(bin_dir, plugin, seeder, base, "twelve" if name.startswith("twelve") else "three")
     {
@@ -582,6 +631,8 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "three-lyric-negatives": lambda: lane_negatives(lane),
         "three-guards": lambda: lane_guards(lane),
         "twelve-postmove": lambda: lane_twelve_postmove(lane),
+        "three-journal-removed": lambda: lane_journal_lost(lane, "removed"),
+        "three-journal-replaced": lambda: lane_journal_lost(lane, "replaced"),
     }[name]()
     note(f"M18_LANE_COMPLETE {name}")
 
