@@ -551,8 +551,11 @@ def run(bin_dir: Path, seeder: Path, candidate: Path, sab_dir: Path, python: str
         check(f"version={V2}+" in build_ready(host) and sha(folder / "Lidarr.Plugin.Crescendarr.dll") == scanned, "the reinstalled build is the scanned beta 2 DLL")
         for entry in [n for n in host.api("GET", "notification") if n.get("implementation") == "CrescendarrAuditConnect"]:
             host.api("DELETE", f"notification/{entry['id']}")
+        # Stop Lidarr BEFORE removing the audit state: the reinstall's startup cycle (the Connect entry still existed then)
+        # may still be writing its report; removing the folder under a running cycle would race with it.
+        host.stop()
         shutil.rmtree(lane.data / "crescendarr-audit")
-        host.restart("CRESCENDARR AUDIT_BUILD_READY")
+        host.start("CRESCENDARR AUDIT_BUILD_READY")
         mark = len(host.text())
         time.sleep(70)
         check("AUDIT_CYCLE_START" not in host.text()[mark:] and not (lane.data / "crescendarr-audit" / "report.json").exists(),

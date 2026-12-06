@@ -48,14 +48,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly IReleaseService _releases;
         private readonly ITrackService _tracks;
         private readonly ITrackRepository _trackRepository;
-        private readonly IMediaFileService _mediaFiles;
-        private readonly IExtraFileService<LyricFile> _lyrics;
+        private readonly IMediaFileRepository _mediaFiles;
+        private readonly ILyricFileRepository _lyrics;
         private readonly IRootFolderService _rootFolders;
         private readonly IAppFolderInfo _appFolder;
         private readonly Logger _logger;
 
         public CrescendarrRecordingInventoryExecutor(INotificationFactory notifications, IArtistService artists, IAlbumService albums, IReleaseService releases,
-            ITrackService tracks, ITrackRepository trackRepository, IMediaFileService mediaFiles, IExtraFileService<LyricFile> lyrics,
+            ITrackService tracks, ITrackRepository trackRepository, IMediaFileRepository mediaFiles, ILyricFileRepository lyrics,
             IRootFolderService rootFolders, IAppFolderInfo appFolder, Logger logger)
         {
             _notifications = notifications;
@@ -165,7 +165,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             var artists = _artists.GetAllArtists();
             var artistByMetadata = artists.GroupBy(a => a.ArtistMetadataId).ToDictionary(g => g.Key, g => g.First());
-            var monitoredRelease = _releases.GetAllReleases().Where(r => r.Monitored).GroupBy(r => r.AlbumId).ToDictionary(g => g.Key, g => g.OrderBy(r => r.Id).First());
+            var allReleases = _releases.GetAllReleases();
+            var monitoredRelease = allReleases.Where(r => r.Monitored).GroupBy(r => r.AlbumId).ToDictionary(g => g.Key, g => g.OrderBy(r => r.Id).First());
             var profiles = new Dictionary<string, QualityProfile>(StringComparer.Ordinal);
             var albums = new List<CatalogAlbum>();
             foreach (var album in _albums.GetAllAlbums().OrderBy(a => a.Id))
@@ -184,23 +185,32 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             foreach (var chunk in monitoredRelease.Values.Select(r => r.Id).Chunk(500))
                 foreach (var t in _tracks.GetTracksByReleases(chunk.ToList())) tracks[t.Id] = t;
 
+            // Beta 2 scale fix: ONE bulk read each instead of two queries per artist. On a running stock Lidarr the per-artist
+            // reads made the database phase quadratic (each GetFilesByArtist is a five-table join filtered by artist): 26 min
+            // at 250,000 tracks. Same selection as before: a file counts when one of its tracks is on a MONITORED release
+            // (stock GetFilesByArtist filters AlbumRelease.Monitored) of a known artist; lyrics of known artists.
+            var artistIds = artists.Select(a => a.Id).ToHashSet();
+            var monitoredReleaseIds = allReleases.Where(r => r.Monitored).Select(r => r.Id).ToHashSet();
             var files = new Dictionary<int, TrackFile>();
-            var lyricFiles = new HashSet<int>();
-            foreach (var artist in artists)
+            foreach (var f in _mediaFiles.All())
             {
-                foreach (var f in _mediaFiles.GetFilesByArtist(artist.Id)) files[f.Id] = f;
-                foreach (var l in _lyrics.GetFilesByArtist(artist.Id)) if (l.TrackFileId is int lyricOwner && lyricOwner > 0) lyricFiles.Add(lyricOwner);
+                var owner = f.Artist?.Value;
+                if (owner == null || !artistIds.Contains(owner.Id)) continue;
+                var linked = f.Tracks?.Value;
+                if (linked != null && linked.Any(t => monitoredReleaseIds.Contains(t.AlbumReleaseId))) files[f.Id] = f;
             }
+
+            var lyricFiles = new HashSet<int>();
+            foreach (var l in _lyrics.All())
+                if (artistIds.Contains(l.ArtistId) && l.TrackFileId is int lyricOwner && lyricOwner > 0) lyricFiles.Add(lyricOwner);
 
             // Tracks linked to files but not on a monitored release (global sharer set, M15).
             foreach (var chunk in files.Keys.Chunk(500))
                 foreach (var t in _trackRepository.GetTracksByFileId(chunk)) tracks.TryAdd(t.Id, t);
-            var otherReleases = tracks.Values.Select(t => t.AlbumReleaseId).Where(id => !releaseToAlbum.ContainsKey(id)).Distinct().ToList();
-            foreach (var id in otherReleases)
-            {
-                var r = _releases.GetRelease(id);
-                if (r != null) releaseToAlbum[id] = r.AlbumId;
-            }
+            // Releases of file-linked tracks that are not monitored: from the release list already read (was one query each).
+            var releaseById = allReleases.ToDictionary(r => r.Id);
+            foreach (var id in tracks.Values.Select(t => t.AlbumReleaseId).Where(id => !releaseToAlbum.ContainsKey(id)).Distinct())
+                if (releaseById.TryGetValue(id, out var r)) releaseToAlbum[id] = r.AlbumId;
 
             var tokens = new Dictionary<string, QualityModel>(StringComparer.Ordinal);
             var paths = new Dictionary<int, string>();
