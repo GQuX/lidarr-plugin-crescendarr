@@ -17,12 +17,18 @@ on:
       - 'tools/package_addonly.py'
       - 'tools/experiments/run_addonly_lifecycle_lsio.py'
   workflow_dispatch:
+    inputs:
+      scenario:
+        description: "Run only this Add-only lane (empty: everything)"
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
   addonly-scan:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scenario == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -95,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [three-addonly, three-addonly-history-ambiguous, three-addonly-config-change, three-addonly-rescan-queued, three-addonly-partial, three-addonly-recovery, three-addonly-never-upgrade, three-addonly-approval, three-addonly-foreign-journal, three-addonly-tamper, three-addonly-ui, three-addonly-sibling-root]
+        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.scenario != '' && format('["{0}"]', inputs.scenario) || '["three-addonly","three-addonly-history-ambiguous","three-addonly-config-change","three-addonly-rescan-queued","three-addonly-partial","three-addonly-recovery","three-addonly-never-upgrade","three-addonly-approval","three-addonly-foreign-journal","three-addonly-tamper","three-addonly-ui","three-addonly-sibling-root"]') }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -153,6 +159,7 @@ jobs:
           path: |
             ${{ runner.temp }}/m18-*-evidence.txt
             ${{ runner.temp }}/crescendarr-m18-*/boot*.log
+            ${{ runner.temp }}/ui-connect-failure.png
             ${{ runner.temp }}/crescendarr-m18-*/db/**
             ${{ runner.temp }}/crescendarr-m18-*/crescendarr/ops/**/*.json
             ${{ runner.temp }}/crescendarr-m18-*/crescendarr/plans/**
@@ -161,6 +168,7 @@ jobs:
           retention-days: 7
 
   addonly-lifecycle:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scenario == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:

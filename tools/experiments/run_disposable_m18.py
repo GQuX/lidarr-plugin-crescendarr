@@ -1184,7 +1184,15 @@ def ui_health_text(page) -> str:
 def ui_type_code(page, code: str) -> None:
     """Settings > Connect > Crescendarr: type the code into "Approve Add-only (code)" and Save, as an operator does."""
     page.goto(f"http://127.0.0.1:{m17.PORT}/settings/connect", wait_until="networkidle")
-    page.get_by_text("Crescendarr", exact=True).first.click()
+    # Run 47702982640: get_by_text(...).first resolved to a HIDDEN copy of the name; click only the VISIBLE card.
+    card = page.locator('[class*="Notification-name"]:visible', has_text="Crescendarr")
+    try:
+        card.first.click(timeout=60000)
+    except Exception:
+        page.screenshot(path=str(Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "ui-connect-failure.png"), full_page=True)
+        names = page.locator('[class*="Notification-name"]')
+        note(f"UI_CONNECT_DIAGNOSTIC cards={names.count()} texts={names.all_inner_texts()} visible={[names.nth(i).is_visible() for i in range(names.count())]}")
+        raise
     page.locator('input[name="approveCode"]').fill(code)
     page.get_by_role("button", name="Save").click()
     page.wait_for_timeout(1500)
