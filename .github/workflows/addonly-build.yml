@@ -81,10 +81,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.1 "${RUNNER_TEMP}/candidate"
-          python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.1 "${RUNNER_TEMP}/candidate-again"
-          cmp "${RUNNER_TEMP}/candidate/Crescendarr-v0.26.0-addonly-beta.1.net8.0.zip" "${RUNNER_TEMP}/candidate-again/Crescendarr-v0.26.0-addonly-beta.1.net8.0.zip"
-          if python3 tools/package_addonly.py "${RUNNER_TEMP}/writer/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.1 "${RUNNER_TEMP}/must-reject"; then
+          python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.2 "${RUNNER_TEMP}/candidate"
+          python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.2 "${RUNNER_TEMP}/candidate-again"
+          cmp "${RUNNER_TEMP}/candidate/Crescendarr-v0.26.0-addonly-beta.2.net8.0.zip" "${RUNNER_TEMP}/candidate-again/Crescendarr-v0.26.0-addonly-beta.2.net8.0.zip"
+          if python3 tools/package_addonly.py "${RUNNER_TEMP}/writer/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.2 "${RUNNER_TEMP}/must-reject"; then
             echo "the Add-only packager accepted the FULL writer" >&2; exit 1
           fi
           ( cd "${RUNNER_TEMP}/candidate" && sha256sum *.zip | tee -a "$GITHUB_STEP_SUMMARY" )
