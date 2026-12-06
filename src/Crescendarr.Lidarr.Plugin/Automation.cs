@@ -277,7 +277,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
             // Ownership: the whole cycle (recovery, imports, settlement records) runs under the writer reservation.
-            using var reservation = WriterReservation.TryAcquire(root, "cycle", out var unreserved);
+            using var reservation = WriterReservation.TryAcquire(_appFolder.AppDataFolder, "cycle", out var unreserved);
             if (reservation == null)
             {
                 CrescendarrGuard.Emit(_logger, "CYCLE_REFUSED " + unreserved);

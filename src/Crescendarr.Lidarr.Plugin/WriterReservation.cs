@@ -1,17 +1,19 @@
 // Writer ownership (integration of W1 and #72; writer prototype only; write-enabled stays NO-GO).
 // Design: docs/architecture/writer-ownership.md.
 //
-// LIVENESS part of the writer reservation: an exclusive OS lock on <root>/crescendarr/writer.lock, held by the command
-// that may mutate (import, cycle, recovery, propose, approve, journal re-initialization) for its whole duration. It sits
-// on the same storage as the journal, so every Lidarr process that uses this library root contends for the same lock.
-// The lock is released by the OS when its process ends; it is therefore NEVER the durable record. The DURABLE part is the
-// journal itself: an unresolved operation blocks every new operation until recovery completes it or an operator resolves
-// it, whoever holds the lock next. Nothing is cleared because a deadline expired or another Lidarr instance started.
-//
-// Limits (documented, tested where possible): .NET implements FileShare.None on Unix with advisory flock(2). That is
-// proven here between processes on one host for local filesystems; across HOSTS on SMB/CIFS it depends on the mount's
-// lock support and is NOT relied upon: a second host with its own AppData is stopped by W1 (operations present but no
-// matching marker -> Unreadable).
+// SUPPORTED DEPLOYMENT: ONE Lidarr host manages a library. The reservation is the LIVENESS part of writer ownership on
+// that host: an exclusive OS lock on <AppData>/crescendarr-writer/writer.lock, held for the whole duration of every
+// mutation-capable command (import, cycle, recovery, propose, approve, journal re-initialization).
+//   - It lives on Lidarr's own persistent LOCAL AppData, never on the library share: its semantics do not depend on
+//     SMB/CIFS byte-range or flock emulation, and taking or releasing it cannot block on a frozen NAS.
+//   - Refused (before any filesystem write) when .NET file locking is disabled (DOTNET_SYSTEM_IO_DISABLEFILELOCKING or the
+//     System.IO.DisableFileLocking switch), when AppData is reached through a link, or when AppData is on a network or
+//     unknown filesystem.
+//   - Removal or replacement of the lock file while held is detected through the held descriptor (/proc/self/fd/N shows
+//     "(deleted)" or another path): the reservation is then INVALID and every journal step stops.
+// The lock is released by the OS when its process ends; it is never the durable record. The DURABLE part is the journal:
+// an unresolved operation blocks every new operation for whoever holds the lock next (see UnresolvedOperations). A second
+// HOST is not excluded by this lock; it is refused by W1's instance-bound journal identity (one instance owns a journal).
 using System.Text;
 
 namespace NzbDrone.Core.Plugins.Crescendarr
@@ -20,23 +22,40 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
         private static readonly object Sync = new object();
         private static WriterReservation? _held;
-        private readonly FileStream _stream;
+        private static readonly string[] NetworkFileSystems =
+            { "cifs", "smb3", "smbfs", "nfs", "nfs4", "9p", "glusterfs", "ceph", "afs", "davfs", "fuse.sshfs", "fuse.rclone", "fuse.s3fs", "fuse.glusterfs" };
 
-        private WriterReservation(FileStream stream, string purpose)
+        private readonly FileStream _stream;
+        private readonly string _path;
+
+        private WriterReservation(FileStream stream, string path, string purpose)
         {
             _stream = stream;
+            _path = path;
             Purpose = purpose;
         }
 
         public string Purpose { get; }
 
-        public static string LockPath(string root) => Path.Combine(root, "crescendarr", "writer.lock");
+        /// <summary>The reservation held by this process, if any.</summary>
+        public static WriterReservation? Current
+        {
+            get { lock (Sync) return _held; }
+        }
 
-        /// <summary>Diagnostics only (who holds the lock); a separate, unlocked file because the lock file itself is flocked.</summary>
-        public static string OwnerPath(string root) => Path.Combine(root, "crescendarr", "writer.owner");
+        public static string LockPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "writer.lock");
 
-        /// <summary>The reservation, or null with the reason (held by this process or by another process, or unsafe path).</summary>
-        public static WriterReservation? TryAcquire(string root, string purpose, out string why)
+        public static string OwnerPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "writer.owner");
+
+        public static bool IsNetworkFileSystem(string? fsType) =>
+            fsType == null || NetworkFileSystems.Contains(fsType, StringComparer.OrdinalIgnoreCase) || fsType.StartsWith("fuse.", StringComparison.OrdinalIgnoreCase) && fsType != "fuse.overlayfs";
+
+        public static bool FileLockingDisabled() =>
+            Environment.GetEnvironmentVariable("DOTNET_SYSTEM_IO_DISABLEFILELOCKING") is { } value && (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase)) ||
+            AppContext.TryGetSwitch("System.IO.DisableFileLocking", out var disabled) && disabled;
+
+        /// <summary>The reservation, or null with the reason. Every precondition is checked BEFORE any filesystem write.</summary>
+        public static WriterReservation? TryAcquire(string appData, string purpose, out string why)
         {
             lock (Sync)
             {
@@ -46,23 +65,44 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     return null;
                 }
 
-                var folder = Path.Combine(root, "crescendarr");
-                var path = LockPath(root);
-                if (!Disk.IsUnder(root, Path.GetFullPath(folder)) || Disk.HasLinkInChain(folder, root) || Disk.HasLinkInChain(path, root))
+                if (FileLockingDisabled())
                 {
-                    why = "the writer reservation path traverses a link or escapes the root";
+                    why = ".NET file locking is disabled (DOTNET_SYSTEM_IO_DISABLEFILELOCKING / System.IO.DisableFileLocking): writer exclusion cannot be guaranteed";
                     return null;
                 }
 
+                var appDataFull = Path.GetFullPath(appData);
+                var folder = Path.Combine(appDataFull, JournalRoot.MarkerFolder);
+                if (!Path.IsPathFullyQualified(appData) || Disk.Probe(appDataFull) != Disk.PathState.Directory || Disk.HasLinkInChain(folder, appDataFull))
+                {
+                    why = "Lidarr's AppData is not a plain local directory (or the reservation folder is reached through a link)";
+                    return null;
+                }
+
+                var mount = Disk.MountIdentity(appDataFull);
+                var fsType = mount?.Split('|')[0];
+                if (IsNetworkFileSystem(fsType))
+                {
+                    why = $"Lidarr's AppData is on a network or unknown filesystem ({fsType ?? "unknown"}): the writer requires persistent LOCAL AppData";
+                    return null;
+                }
+
+                var path = LockPath(appDataFull);
                 FileStream stream;
                 try
                 {
                     Directory.CreateDirectory(folder);
+                    if (Disk.Probe(path) is not (Disk.PathState.Absent or Disk.PathState.File) || Disk.HasLinkInChain(path, appDataFull))
+                    {
+                        why = "the writer reservation file is not a regular file";
+                        return null;
+                    }
+
                     stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                 }
                 catch (IOException error)
                 {
-                    why = $"another Lidarr process holds the writer reservation ({Holder(OwnerPath(root))}; {error.GetType().Name})";
+                    why = $"another Lidarr process holds the writer reservation ({Holder(OwnerPath(appDataFull))}; {error.GetType().Name})";
                     return null;
                 }
                 catch (UnauthorizedAccessException error)
@@ -71,19 +111,66 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     return null;
                 }
 
+                var reservation = new WriterReservation(stream, path, purpose);
+                if (!reservation.Valid(out why))
+                {
+                    stream.Dispose();
+                    return null;
+                }
+
                 try
                 {
-                    if (!Disk.HasLinkInChain(OwnerPath(root), root))
-                        File.WriteAllText(OwnerPath(root), $"pid={Environment.ProcessId} host={Environment.MachineName} purpose={purpose} utc={DateTime.UtcNow:O}\n");
+                    File.WriteAllText(OwnerPath(appDataFull), $"pid={Environment.ProcessId} host={Environment.MachineName} purpose={purpose} utc={DateTime.UtcNow:O}\n");
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
                     // Diagnostics only; the lock itself is what matters.
                 }
 
-                _held = new WriterReservation(stream, purpose);
+                _held = reservation;
                 why = string.Empty;
-                return _held;
+                return reservation;
+            }
+        }
+
+        /// <summary>
+        /// True while the held descriptor still IS the lock file at its path (not removed, not replaced). Checked before every
+        /// journal step; a lost reservation stops the run without writing.
+        /// </summary>
+        public bool Valid(out string why)
+        {
+            try
+            {
+                if (_stream.SafeFileHandle.IsClosed)
+                {
+                    why = "the writer reservation was released";
+                    return false;
+                }
+
+                if (OperatingSystem.IsLinux())
+                {
+                    var fd = _stream.SafeFileHandle.DangerousGetHandle().ToInt64();
+                    var target = new FileInfo($"/proc/self/fd/{fd}").LinkTarget;
+                    if (target == null || !string.Equals(target, _path, StringComparison.Ordinal))
+                    {
+                        why = $"the writer reservation file was removed or replaced while held ({target ?? "unknown"})";
+                        return false;
+                    }
+                }
+
+                if (Disk.Probe(_path) != Disk.PathState.File)
+                {
+                    why = "the writer reservation file is gone";
+                    return false;
+                }
+
+                why = string.Empty;
+                return true;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ObjectDisposedException)
+            {
+                why = "the writer reservation cannot be verified: " + error.GetType().Name;
+                return false;
             }
         }
 

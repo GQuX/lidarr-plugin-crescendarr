@@ -566,6 +566,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 var journal = JournalRoot.Read(context.Root, _appFolder.AppDataFolder);
                 if (journal.Blocks) return JournalUnavailable + ":journal store " + journal.Status + ": " + journal.Why;
 
+                // Ownership: no step without a VALID writer reservation (held, and its lock file neither removed nor replaced).
+                if (WriterReservation.Current is not { } reservation) return JournalUnavailable + ":no writer reservation is held";
+                if (!reservation.Valid(out var lost)) return JournalUnavailable + ":" + lost;
+
                 // PR #42 review: revalidate the FRESH artist MusicBrainz identity before every step.
                 var freshArtist = _artists.GetArtist(context.Artist.Id);
                 if (!string.Equals(freshArtist?.Metadata?.Value?.ForeignArtistId, context.ArtistMbid, StringComparison.OrdinalIgnoreCase) && manifest.Status == OperationStatus.Active)
@@ -1169,7 +1173,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return null;
             }
 
-            return WriterReservation.TryAcquire(root, command, out why);
+            return WriterReservation.TryAcquire(_appFolder.AppDataFolder, command, out why);
         }
 
         /// <summary>

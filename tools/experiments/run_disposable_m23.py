@@ -38,7 +38,7 @@ from run_disposable_m17 import Failure, check, files_state, library_view, note, 
 from run_disposable_m18 import (Lane, check_cascade, crash_at_post_move, import_body, prepare, ready_plan, recover,  # noqa: E402
                                 replay_and_restart, restart_after_kill, stock_scan, verify_consistent)
 
-LANES = ("cifs-three", "cifs-twelve", "cifs-sigkill-rescan", "cifs-server-loss", "cifs-unmounted", "cifs-readonly", "cifs-72-resume", "cifs-72-kill")
+LANES = ("cifs-three", "cifs-twelve", "cifs-sigkill-rescan", "cifs-server-loss", "cifs-unmounted", "cifs-readonly", "cifs-72-resume", "cifs-72-kill", "cifs-72-other-album")
 SHARE: CifsShare | None = None
 
 
@@ -230,7 +230,7 @@ def lane_readonly(lane: Lane) -> None:
 def stall_sample(pid: int, label: str) -> dict:
     import subprocess
     script = (f"for t in /proc/{pid}/task/*; do s=$(cut -d' ' -f3 $t/stat 2>/dev/null); w=$(cat $t/wchan 2>/dev/null); "
-              "k=$(cat $t/stack 2>/dev/null | head -14 | sed 's/^\\[<0>\\] //' | tr '\\n' '<'); echo \"$(basename $t) $s $w $k\"; done")
+              "k=$(cat $t/stack 2>/dev/null | head -40 | sed 's/^\\[<0>\\] //' | tr '\\n' '<'); echo \"$(basename $t) $s $w $k\"; done")
     out = subprocess.run(["sudo", "sh", "-c", script], capture_output=True, text=True).stdout.splitlines()
     rows = [l.split(" ", 3) + [""] * (4 - len(l.split(" ", 3))) for l in out if l.strip()]
     blocked = [r for r in rows if r[1] == "D" or any(k in r[3] for k in ("cifs", "smb2", "netfs", "folio_wait", "wait_for_response"))]
@@ -252,6 +252,20 @@ def recover_after_latch(host, attempts: int = 12) -> tuple[str, str]:
         note(f"STALL_LATCH recovery refused while the probe thread is still blocked (attempt {attempt + 1})")
         time.sleep(5)
     return state, text
+
+
+def blocked_syscalls(pid: int) -> list[tuple[int, str, str]]:
+    """(tid, syscall, wchan) for every thread of <pid> in uninterruptible sleep (D), read from its kernel stack."""
+    import subprocess
+    script = (f"for t in /proc/{pid}/task/*; do s=$(cut -d' ' -f3 $t/stat 2>/dev/null); [ \"$s\" = D ] || continue; "
+              "w=$(cat $t/wchan 2>/dev/null); k=$(cat $t/stack 2>/dev/null | grep -o '__x64_sys_[a-z0-9_]*' | head -1); echo \"$(basename $t) $k $w\"; done")
+    out = subprocess.run(["sudo", "sh", "-c", script], capture_output=True, text=True).stdout.split("\n")
+    rows = []
+    for line in out:
+        parts = line.split()
+        if len(parts) >= 2:
+            rows.append((int(parts[0]), parts[1].replace("__x64_sys_", "") if parts[1].startswith("__x64_sys_") else "(none)", parts[2] if len(parts) > 2 else ""))
+    return rows
 
 
 def lane_72(lane: Lane, after: str) -> None:
@@ -384,6 +398,16 @@ def lane_72m(lane: Lane, boundary: str, after: str) -> None:
             stall_sample(pid, f"t+{at}s")
         text = host.text()[start:]
         outcomes = re.findall(r"IMPORT_OUTCOME[^\n]*", text)
+        if point.startswith("before-native"):
+            # The freeze must overlap STOCK's own filesystem I/O inside ImportApprovedTracks.Import, not merely sit near the
+            # fault point: a thread in D inside a filesystem syscall, stock's Import has not returned (no NATIVE_IMPORT), and
+            # no Crescendarr gate ran after the release (between this fault point and the importer call there is none).
+            released = text.split("FAULT_RELEASED " + point, 1)[-1]
+            blocked = blocked_syscalls(pid)
+            note(f"NATIVE_IO_OVERLAP blocked={blocked} nativeReturned={'NATIVE_IMPORT' in released} gateAfterRelease={'STORAGE_UNAVAILABLE' in released}")
+            check(any(s != "(none)" for _, s, _ in blocked), "a thread is in D inside a filesystem system call while frozen")
+            check("NATIVE_IMPORT" not in released and "STORAGE_UNAVAILABLE" not in released,
+                  "the blocked call is inside stock's Import (it has not returned, and no Crescendarr probe ran after the release)")
         commands = {}
         for name, cmd in (("first", first), ("second", second), ("cycle", cycle)):
             try:
@@ -452,6 +476,74 @@ def lane_72m(lane: Lane, boundary: str, after: str) -> None:
         host.stop()
 
 
+
+SECOND = "Crescendarr Second Album [good]"
+
+
+def lane_other_album(lane: Lane) -> None:
+    """#72 matrix: a DIFFERENT album with its own valid completed download while an earlier operation is unresolved. The
+    first command has RETURNED (the storage gate) so Lidarr's command queue is free, and a restart replaces the OS lock:
+    only the durable unresolved-operation rule can refuse the second album."""
+    from run_disposable_m18 import approve, propose
+    from run_disposable_m17 import field, plan_until_completed
+    import shutil
+    check(lane.seed.get("second"), "the fixture seeded a second album with its own completed download")
+    host = lane.boot()
+    try:
+        storage_layout(lane)
+        plan = ready_plan(lane, host)
+        shutil.move(str(lane.base / "prepared" / SECOND), str(lane.watch / SECOND))
+        (lane.base / "faults" / "pause-after-native-1").write_text("armed\n")
+        start = len(host.text())
+        host.push(import_body(plan))
+        host.wait_log(r"FAULT_PAUSED after-native-1", deadline=240, start=start)
+        SHARE.signal_server(signal.SIGSTOP)
+        (lane.base / "faults" / "release-after-native-1").write_text("go\n")
+        first = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=120).group(0)
+        note("OTHER_FIRST_WHILE_FROZEN " + first[:240])
+        check("outcome=StorageUnavailable" in first, "the first command RETURNED (StorageUnavailable) while frozen: Lidarr's queue is free")
+        SHARE.signal_server(signal.SIGCONT)
+        note("SMB_SERVER_RESUMED (the first operation stays unresolved in the journal)")
+        time.sleep(8)
+
+        library = lane.base / "library"
+        def attempt(label: str, h) -> str:
+            second = plan_until_completed(h, SECOND)
+            check(field(second, "disposition") == "Ready", f"{label}: the second album's download has a Ready plan of its own")
+            mark = len(h.text())
+            before = files_state(library)
+            h.command({"name": "CrescendarrImport", "downloadId": field(second, "download"), "planId": field(second, "planId")})
+            text = h.text()[mark:]
+            note(f"OTHER_{label.upper()} " + (re.findall(r"(?:IMPORT_REFUSED|IMPORT_OUTCOME)[^\n]*", text) or ["(none)"])[-1][:360])
+            return text, before
+
+        text, before = attempt("after-resume", host)
+        check("IMPORT_REFUSED" in text and "an earlier writer operation is unresolved" in text and "OPERATION_PUBLISHED" not in text,
+              "a different album is refused by the GLOBAL unresolved-operation rule (not the album block, not the queue)")
+        check(files_state(library) == before, "zero library change")
+        host.stop()
+
+        host = lane.boot()   # a new process: the OS lock of the first process is gone
+        text, before = attempt("after-restart", host)
+        check("an earlier writer operation is unresolved" in text and "OPERATION_PUBLISHED" not in text and files_state(library) == before,
+              "after a restart (new lock owner) the different album is STILL refused: the block is durable, not the lock")
+
+        state, recovered = recover_after_latch(host)
+        if "outcome=OperatorApprovalRequired" in recovered:
+            op = lane.op_root().name
+            allowed, token, _ = propose(host, op, "register-placed")
+            approve(host, op, "register-placed", token)
+        check("outcome=Completed" in host.text(), "the first operation was recovered to Completed")
+        verify_consistent(lane, "after-first-recovered", [1], 2, [3])
+
+        text, before = attempt("after-recovery", host)
+        check("outcome=Completed" in text and "OPERATION_PUBLISHED" in text, "with nothing unresolved the second album imports (the refusal was the rule, not a blanket failure)")
+        note("OTHER_ALBUM_COMPLETE globalExclusion=durable queueIndependent=True lockIndependent=True")
+    finally:
+        SHARE.signal_server(signal.SIGCONT)
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path, export: Path, state: Path) -> None:
     global SHARE
     SHARE = CifsShare(export, base / "library", state)
@@ -459,11 +551,12 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path, export
     SHARE.start_server()
     SHARE.mount()
     note(f"CIFS_EVIDENCE {json.dumps(SHARE.evidence())}")
-    lane = prepare(bin_dir, plugin, seeder, base, "twelve" if name == "cifs-twelve" else "three")
+    lane = prepare(bin_dir, plugin, seeder, base, "twelve" if name == "cifs-twelve" else "three-second-album" if name == "cifs-72-other-album" else "three")
     {"cifs-three": lambda: lane_baseline(lane, [1], 2, [3]), "cifs-twelve": lambda: lane_baseline(lane, list(range(1, 12)), 12, []),
      "cifs-sigkill-rescan": lambda: lane_sigkill_rescan(lane), "cifs-server-loss": lambda: lane_server_loss(lane),
      "cifs-unmounted": lambda: lane_unmounted(lane), "cifs-readonly": lambda: lane_readonly(lane),
-     "cifs-72-resume": lambda: lane_72(lane, "resume"), "cifs-72-kill": lambda: lane_72(lane, "kill")}[name]() if not name.startswith("cifs-72m:") \
+     "cifs-72-resume": lambda: lane_72(lane, "resume"), "cifs-72-kill": lambda: lane_72(lane, "kill"),
+     "cifs-72-other-album": lambda: lane_other_album(lane)}[name]() if not name.startswith("cifs-72m:") \
         else lane_72m(lane, name.split(":")[1], name.split(":")[2])
     note(f"M23_LANE_COMPLETE {name}")
 
