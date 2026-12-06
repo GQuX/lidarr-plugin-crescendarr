@@ -819,7 +819,9 @@ def lane_addonly_history_ambiguous(lane: Lane) -> None:
         host.command(addonly_body(plan))
         text = host.text()[start:]
         note("ADDONLY_HISTORY " + (re.findall(r"IMPORT_REFUSED[^\n]*", text) or ["(none)"])[-1][:300])
-        check("IMPORT_REFUSED" in text and "already imported this download" in text and "OPERATION_PUBLISHED" not in text, "stock History showing the download imported refuses Add-only")
+        # Either refusal is safe: the planner itself turns NeedsReview on stock History, or the Add-only History check fires.
+        check("IMPORT_REFUSED" in text and ("already imported this download" in text or "disposition=NeedsReview" in text) and "OPERATION_PUBLISHED" not in text,
+              "stock History showing the download imported refuses Add-only")
         check(files_state(library) == before, "zero change")
 
         shutil.move(str(lane.base / "prepared" / AMBIGUOUS), str(lane.watch / AMBIGUOUS))

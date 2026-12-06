@@ -685,12 +685,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                             return Review($"addition {trackId}: stock destination differs from the bound destination");
                         Disk.RequireConfined(context.Root, Path.GetDirectoryName(add.DestinationPath), "addition destination folder");
                         if (Disk.Occupied(add.DestinationPath)) return Review($"addition {trackId}: destination occupied (refusing to overwrite)");
-                        if (context.AddOnly && AddOnlyStepProblem(context, trackId) is { } stale)
-                            return Review($"add-only: {stale}; nothing was added for track {trackId}");
                         manifest = JournalEngine.MarkAdditionInFlight(manifest, trackId);
                         Save(context.OperationRoot, manifest);
                         List<ImportResult> results;
                         Faults.Point(_logger, context.Root, "before-native-" + (nativeCount + 1));
+                        // Fresh validation IMMEDIATELY before the native call: nothing runs between it and the import.
+                        if (context.AddOnly && AddOnlyStepProblem(context, trackId) is { } stale)
+                            return Review($"add-only: {stale}; nothing was added for track {trackId}");
                         using (ImportScope.Enter(context.Root, context.OperationRoot, trackId, "add"))
                             results = _importer.Import(new List<ImportDecision<LocalTrack>> { decision }, false, null, ImportMode.Move);
                         nativeCount++;
