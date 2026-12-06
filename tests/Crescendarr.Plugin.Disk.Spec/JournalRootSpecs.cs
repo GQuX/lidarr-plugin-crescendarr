@@ -51,6 +51,9 @@ internal static class JournalRootSpecs
         var fresh = JournalRoot.Read(box.Root, box.AppData);
         Check(fresh.Status == JournalRootStatus.NeverUsed && !fresh.Blocks && fresh.Operations.Count == 0, "a never-used store: nothing to recover, nothing blocked");
         Check(JournalRoot.MarkInUse(box.Root, box.AppData) && File.Exists(JournalRoot.MarkerPath(box.AppData)), "the marker is recorded before the first operation");
+        var refusedBeforeAnyOperation = JournalRoot.Read(box.Root, box.AppData);
+        Check(refusedBeforeAnyOperation.Status == JournalRootStatus.Present && !refusedBeforeAnyOperation.Blocks && refusedBeforeAnyOperation.Operations.Count == 0,
+            "marked, but the import was refused before any operation folder existed: present and empty, never lost (M18 three-guards regression)");
         Directory.CreateDirectory(Path.Combine(box.Ops, "op-b"));
         Directory.CreateDirectory(Path.Combine(box.Ops, "op-a"));
         var present = JournalRoot.Read(box.Root, box.AppData);

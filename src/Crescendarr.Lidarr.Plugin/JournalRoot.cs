@@ -102,6 +102,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     default: return false;
                 }
 
+                // The journal folder FIRST (empty is fine), then the marker: a marked store always has its folder, so an import
+                // refused before its first operation folder exists leaves "present, empty", never "lost" (M18 three-guards).
+                // A crash between the two leaves an unmarked folder, which reads as present.
+                if (Disk.Probe(OpsFolder(root)) == Disk.PathState.Absent) Directory.CreateDirectory(OpsFolder(root));
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 var text = JsonSerializer.Serialize(new Marker { Schema = 1, Root = Path.GetFullPath(root), CreatedUtc = DateTime.UtcNow });
                 Disk.WriteDurable(path, Encoding.UTF8.GetBytes(text), replace: false);
