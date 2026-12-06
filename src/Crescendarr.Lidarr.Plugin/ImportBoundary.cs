@@ -131,6 +131,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
         public static void Point(Logger logger, string root, string name)
         {
+            // Test hooks exist only on a marked disposable CI host: a release host can never be paused by a file.
+            if (!CrescendarrGuard.DisposableHost) return;
             var armed = Path.Combine(root, "faults", "pause-" + name);
             if (!File.Exists(armed)) return;
 

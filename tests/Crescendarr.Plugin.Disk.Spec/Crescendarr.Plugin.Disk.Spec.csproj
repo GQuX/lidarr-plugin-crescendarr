@@ -14,6 +14,7 @@
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/OperationRecords.cs" Link="Plugin/OperationRecords.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/StorageGate.cs" Link="Plugin/StorageGate.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/WriterReservation.cs" Link="Plugin/WriterReservation.cs" />
+    <Compile Include="../../src/Crescendarr.Lidarr.Plugin/AddOnlyRules.cs" Link="Plugin/AddOnlyRules.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/BoundedProbe.cs" Link="Audit/BoundedProbe.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/AudioEvidenceInspector.cs" Link="Audit/AudioEvidenceInspector.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs" Link="Audit/FpcalcIsolation.cs" />

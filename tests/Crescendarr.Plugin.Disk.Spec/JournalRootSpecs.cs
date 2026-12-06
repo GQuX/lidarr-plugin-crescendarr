@@ -20,6 +20,7 @@ internal static class JournalRootSpecs
         ("W1 independent processes: initialize, index and loss are seen identically by separate restarted processes", IndependentProcesses),
         ("W1 operator re-initialization: bound to the INSPECTED state; attested; conservative; archives, never deletes", Reinitialization),
         ("W1 concurrency: simultaneous index updates in one process are all recorded exactly once", ConcurrentIndex),
+        ("release: a corrupt or unreadable AppData marker reports UNKNOWN (never 'nothing to warn about')", RecordedRootStates),
         ("W1 instances: one Lidarr instance owns a journal; simultaneous first initialization by two instances never yields two owners", Instances),
         ("W1 journal root: unreadable (permission, corrupt or foreign marker, file in place) blocks", Unreadable),
     };
@@ -536,6 +537,19 @@ internal static class JournalRootSpecs
         var output = process.StandardOutput.ReadToEnd().Trim();
         process.WaitForExit();
         return output;
+    }
+
+    private static void RecordedRootStates()
+    {
+        using var box = new Box();
+        Check(JournalRoot.RecordedRoot(box.AppData, out var none) == null && !none, "no marker: nothing recorded, nothing unknown");
+        JournalRoot.MarkInUse(box.Root, box.AppData);
+        Check(JournalRoot.RecordedRoot(box.AppData, out var known) == Path.GetFullPath(box.Root) && !known, "a valid marker yields its root");
+        File.WriteAllText(box.Marker, "{ corrupt");
+        Check(JournalRoot.RecordedRoot(box.AppData, out var corrupt) == null && corrupt, "a corrupt marker is UNKNOWN (the warning must stay)");
+        File.Delete(box.Marker);
+        Directory.CreateDirectory(box.Marker);
+        Check(JournalRoot.RecordedRoot(box.AppData, out var folder) == null && folder, "a marker that is a folder is UNKNOWN");
     }
 
     private static void ConcurrentIndex()

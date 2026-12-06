@@ -29,8 +29,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly IConfigService _config;
         private readonly Logger _logger;
 
-        public CrescendarrPlanExecutor(HostAdapter adapter, IRootFolderService rootFolders, IConfigService config, Logger logger)
+        public CrescendarrPlanExecutor(HostAdapter adapter, IRootFolderService rootFolders, IConfigService config,
+            NzbDrone.Core.Notifications.INotificationFactory notifications, IAppFolderInfo appFolder, Logger logger)
         {
+#if ADDONLY_BUILD
+            CrescendarrGuard.Configure(notifications, appFolder, rootFolders);
+#endif
             _adapter = adapter;
             _rootFolders = rootFolders;
             _config = config;
@@ -66,6 +70,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public string Staging;
         public OperationManifest Manifest;
         public string LibraryIdentity;
+
+        /// <summary>Guarded manual Add-only: persisted in operation.json ("mode") so that recovery keeps the restriction.</summary>
+        public bool AddOnly;
+        public string DownloadId;
         public string StorageProblem;
         public List<string> Salvaged = new List<string>();
         public List<string> SalvageSkipped = new List<string>();
@@ -103,13 +111,21 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly IExtraFileService<LyricFile> _lyrics;
         private readonly NzbDrone.Core.Notifications.INotificationFactory _notifications;
         private readonly IAppFolderInfo _appFolder;
+        private readonly NzbDrone.Core.History.IHistoryService _history;
+        private readonly IManageCommandQueue _commandQueue;
         private readonly Logger _logger;
 
         public CrescendarrImportExecutor(HostAdapter adapter, IRootFolderService rootFolders, IConfigService config, IImportApprovedTracks importer,
             IBuildFileNames fileNames, IArtistService artists, IAlbumService albums, IReleaseService releases, ITrackService tracks,
             ITrackRepository trackRepository, IAlbumRepository albumRepository, IMediaFileService mediaFiles, IExtraFileService<LyricFile> lyrics,
-            NzbDrone.Core.Notifications.INotificationFactory notifications, IAppFolderInfo appFolder, Logger logger)
+            NzbDrone.Core.Notifications.INotificationFactory notifications, IAppFolderInfo appFolder, NzbDrone.Core.History.IHistoryService history,
+            IManageCommandQueue commandQueue, Logger logger)
         {
+#if ADDONLY_BUILD
+            CrescendarrGuard.Configure(notifications, appFolder, rootFolders);
+#endif
+            _commandQueue = commandQueue;
+            _history = history;
             _appFolder = appFolder;
             _notifications = notifications;
             _adapter = adapter;
@@ -141,7 +157,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return;
             }
 
-            var outcome = RunImport(message.DownloadId, message.PlanId);
+#if ADDONLY_BUILD
+            var outcome = RunImport(message.DownloadId, message.PlanId, addOnly: true);
+#else
+            var outcome = RunImport(message.DownloadId, message.PlanId, message.AddOnly);
+#endif
             if (outcome != Completed && outcome != Refused) throw new CommandFailedException($"Crescendarr import ended {outcome}.");
         }
 
@@ -149,8 +169,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// The ONE import path (manual command and M20 automatic cycle): re-observes, requires the exact approved plan ID,
         /// and returns Completed, Refused, RequiresReview or OperatorApprovalRequired. Must run inside a disk-access command.
         /// </summary>
-        private string RunImport(string downloadId, string planId)
+        private string RunImport(string downloadId, string planId, bool addOnly = false)
         {
+#if ADDONLY_BUILD
+            addOnly = true;
+#endif
             // #72 latch: never start an operation while an earlier storage probe is still blocked in the kernel.
             if (StorageGate.Latched is { } latched)
             {
@@ -207,6 +230,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return Refuse(downloadId, $"an earlier writer operation is unresolved [{string.Join(",", unresolved)}]; at most one writer operation exists at a time: recover or resolve it first", observed);
             }
 
+            // Guarded manual Add-only: checked on the observed plan BEFORE any staging copy, so a refusal leaves nothing.
+            if (addOnly && AddOnlyProblem(observed) is { } addOnlyProblem)
+            {
+                return Refuse(downloadId, "Add-only: " + addOnlyProblem, observed);
+            }
+
             if (Disk.Occupied(opRoot) || Disk.Occupied(staging))
             {
                 return Refuse(downloadId, "operation already exists; only the recovery command may continue it", observed);
@@ -236,7 +265,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (staged.Blocked != null || staged.Plan?.PlanId != plan.PlanId)
                 throw new CommandFailedException($"Staged copies did not reproduce the approved plan ({staged.Blocked}).");
 
-            var selected = staged.Plan.Decisions.Where(d => d.Action is MergeAction.Upgrade or MergeAction.AddMissing).ToList();
+            var selected = staged.Plan.Decisions.Where(d => addOnly ? d.Action == MergeAction.AddMissing : d.Action is MergeAction.Upgrade or MergeAction.AddMissing).ToList();
+            if (addOnly)
+            {
+                var skipped = staged.Plan.Decisions.Where(d => d.Action == MergeAction.Upgrade).Select(d => d.CandidateKey).ToList();
+                CrescendarrGuard.Emit(_logger, $"ADD_ONLY selected=[{string.Join(",", selected.Select(d => d.CandidateKey))}] upgradesSkipped=[{string.Join(",", skipped)}] replaced=0 recycled=0");
+            }
             var selectedStock = selected.Select(d => staged.ByCandidate[d.CandidateKey]).ToList();
 
             // 3. Read-only stock edition gate (M14 preflight) over the exact decisions to be imported.
@@ -247,7 +281,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var context = new OperationContext
             {
                 Root = root, OperationId = operationId, OperationRoot = opRoot, Artist = staged.Artist, Album = staged.Album,
-                ArtistMbid = staged.Artist.Metadata.Value.ForeignArtistId, Staging = staging, LibraryIdentity = Disk.MountIdentity(staged.Artist.Path)
+                ArtistMbid = staged.Artist.Metadata.Value.ForeignArtistId, Staging = staging, LibraryIdentity = Disk.MountIdentity(staged.Artist.Path),
+                AddOnly = addOnly, DownloadId = item.DownloadId
             };
             var artistRoot = staged.Artist.Path.TrimEnd('/');
             var upgrades = new List<TrackBinding>();
@@ -307,6 +342,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             Disk.WriteDurable(Path.Combine(opRoot, "operation.json"), JsonSerializer.Serialize(new
             {
                 operationId, planId = plan.PlanId, downloadId = item.DownloadId, clientId, staging, downloadFolder = observed.Folder,
+                mode = addOnly ? "add-only" : "full",
                 candidates = observed.IncomingSha,
                 artistId = staged.Artist.Id, albumId = staged.Album.Id, artistMbid = staged.Artist.Metadata.Value.ForeignArtistId,
                 storage = new { library = Disk.MountIdentity(artistRoot), operations = Disk.MountIdentity(opRoot) },
@@ -453,6 +489,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             context.Album = _albums.GetAlbum(operation.GetProperty("albumId").GetInt32());
             context.Artist = _artists.GetArtist(operation.GetProperty("artistId").GetInt32());
             context.ArtistMbid = operation.GetProperty("artistMbid").GetString();
+            // Add-only survives restarts: the restriction is read from the operation record, never from a command parameter.
+            context.AddOnly = operation.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String && mode.GetString() == "add-only";
+            if (operation.TryGetProperty("mode", out var anyMode) && !(anyMode.ValueKind == JsonValueKind.String && anyMode.GetString() is "add-only" or "full"))
+                return RequiresReviewWithoutJournal(context, "operation record has an unknown mode");
+            context.DownloadId = operation.TryGetProperty("downloadId", out var dl) && dl.ValueKind == JsonValueKind.String ? dl.GetString() : null;
+#if ADDONLY_BUILD
+            if (!context.AddOnly) return RequiresReviewWithoutJournal(context, "this Add-only build recovers only Add-only operations (the stored mode is not add-only)");
+            if (!context.Manifest.Binding.Tracks.IsDefaultOrEmpty) return RequiresReviewWithoutJournal(context, "the journal holds upgrade bindings: not recoverable by the Add-only build");
+#endif
             if (operation.TryGetProperty("storage", out var storage) && storage.TryGetProperty("library", out var library) && library.ValueKind == JsonValueKind.String)
                 context.LibraryIdentity = library.GetString();
             var downloadFolder = operation.GetProperty("downloadFolder").GetString();
@@ -520,6 +565,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var nativeCount = 0;
             // W1 review E: an operation is indexed (protected against selective loss) before ANY path, including recovery and
             // operator approval, can take a destructive step for it.
+            if (LibraryBoundaryProblem(manifest.Binding.ArtistRoot) is { } outsideLibrary)
+                return Review(outsideLibrary);
             if (!JournalRoot.RecordOperation(context.Root, _appFolder.AppDataFolder, context.OperationId))
                 return JournalUnavailable + ":the operation could not be recorded in the journal index";
             string Review(string reason)
@@ -629,6 +676,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         break;
                     case RecoveryAction.InvokeNativeUpgrade:
                     {
+#if ADDONLY_BUILD
+                        return Review($"track {trackId} would be REPLACED: this build cannot replace tracks");
+#else
+                        if (context.AddOnly)
+                            return Review($"add-only operation: track {trackId} would be REPLACED; an Add-only operation (or its recovery) never upgrades");
                         if (!context.StagedDecisionByTrack.ContainsKey(trackId) && context.LoadStagedDecisions != null && !context.LoadStagedDecisions())
                             return Review("completed download changed or vanished; cannot re-stage the replacement");
                         if (!context.StagedDecisionByTrack.TryGetValue(trackId, out var decision) || !SafeDecision(context, decision, binding.IncomingPath, binding.Incoming))
@@ -646,6 +698,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         CrescendarrGuard.Emit(_logger, $"NATIVE_IMPORT kind=upgrade track={trackId} results=[{Results(results)}]");
                         Faults.Point(_logger, context.Root, "after-native-" + nativeCount);
                         break;
+#endif
                     }
 
                     case RecoveryAction.InvokeNativeAdd:
@@ -663,6 +716,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         Save(context.OperationRoot, manifest);
                         List<ImportResult> results;
                         Faults.Point(_logger, context.Root, "before-native-" + (nativeCount + 1));
+                        // Fresh validation IMMEDIATELY before the native call: nothing runs between it and the import.
+                        if (context.AddOnly && AddOnlyStepProblem(context, trackId) is { } stale)
+                            return Review($"add-only: {stale}; nothing was added for track {trackId}");
                         using (ImportScope.Enter(context.Root, context.OperationRoot, trackId, "add"))
                             results = _importer.Import(new List<ImportDecision<LocalTrack>> { decision }, false, null, ImportMode.Move);
                         nativeCount++;
@@ -789,6 +845,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         private bool RegisterPlaced(OperationContext context, OperationManifest manifest, int trackId)
         {
+            if (AddOnlyOperatorProblem(context, manifest, trackId) is { } refused)
+            {
+                CrescendarrGuard.Emit(_logger, $"REGISTER_PLACED_REFUSED op={context.OperationId} track={trackId} reason=\"{refused}\"");
+                return false;
+            }
+
             var (destination, incoming) = manifest.IsAddition(trackId)
                 ? (manifest.AdditionBindingFor(trackId).DestinationPath, manifest.AdditionBindingFor(trackId).Incoming)
                 : (manifest.BindingFor(trackId).DestinationPath, manifest.BindingFor(trackId).Incoming);
@@ -823,6 +885,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// <summary>Operator-approved: link the track to the row the stock importer inserted before the crash.</summary>
         private bool LinkPlacedRow(OperationContext context, OperationManifest manifest, int trackId, int rowId)
         {
+            if (AddOnlyOperatorProblem(context, manifest, trackId) is { } refused)
+            {
+                CrescendarrGuard.Emit(_logger, $"LINK_PLACED_REFUSED op={context.OperationId} track={trackId} reason=\"{refused}\"");
+                return false;
+            }
+
             var (destination, incoming) = manifest.IsAddition(trackId)
                 ? (manifest.AdditionBindingFor(trackId).DestinationPath, manifest.AdditionBindingFor(trackId).Incoming)
                 : (manifest.BindingFor(trackId).DestinationPath, manifest.BindingFor(trackId).Incoming);
@@ -971,12 +1039,30 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 }
             }
 
+            if (context.AddOnly && context.Manifest != null && outcome != JournalUnavailable)
+            {
+                // #7 honesty, AFTER final verification: an addition counts only when its track's file row points at the bound
+                // destination AND the file there has the bound incoming bytes. A linked row alone proves nothing.
+                var proven = context.Manifest.Binding.Additions.Where(a => AdditionProven(context, a)).Select(a => a.TrackId).ToList();
+                var notProven = context.Manifest.Binding.Additions.Select(a => a.TrackId).Except(proven).ToList();
+                if (outcome == Completed && notProven.Count > 0)
+                {
+                    outcome = RequiresReview;
+                    detail = $"additions not proven by path and bytes: [{string.Join(",", notProven)}]";
+                }
+
+                CrescendarrGuard.Emit(_logger, $"ADD_ONLY_RESULT op={context.OperationId} outcome={outcome} added=[{string.Join(",", proven)}] notAdded=[{string.Join(",", notProven)}] replaced=0 " +
+                    (outcome == Completed ? "state=Completed" : proven.Count > 0 && notProven.Count > 0 ? "state=PartialApplied" : proven.Count == 0 ? "state=NothingAdded" : "state=" + outcome));
+            }
+
             // Completion cleanup: operation-owned staged copies only. Backups, journal and the completed download stay.
             if (outcome == Completed && context.Staging != null && Directory.Exists(context.Staging) && Disk.IsUnder(context.Root, context.Staging) &&
                 !Disk.HasLinkInChain(context.Staging, context.Root))
                 Directory.Delete(context.Staging, recursive: true);
             // M19: entering review triggers the protective lyric salvage (lyric-only, no overwrite, verified rows only).
-            if (outcome == RequiresReview) RunSalvage(context);
+#if !ADDONLY_BUILD
+            if (outcome == RequiresReview) RunSalvage(context);   // rewrites existing lyric files: not in the Add-only build
+#endif
             if (outcome is RequiresReview or OperatorApprovalRequired or StorageUnavailable) WriteSummary(context, outcome, detail);
 
             // OperatorApprovalRequired and StorageUnavailable are not terminal (the album stays blocked; recovery re-evaluates).
@@ -1140,6 +1226,109 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return WriterReservation.TryAcquire(_appFolder.AppDataFolder, command, out why);
         }
 
+        /// <summary>
+        /// Guarded manual Add-only pre-flight. Stock settings that could interleave a scan with an add or change monitoring
+        /// must be off (named exactly); the plan must add at least one track; every selected candidate must map to exactly
+        /// ONE track that has NO file. Null when allowed.
+        /// </summary>
+        private bool AdditionProven(OperationContext context, AdditionBinding add)
+        {
+            try
+            {
+                var fileId = _tracks.GetTrack(add.TrackId).TrackFileId;
+                if (fileId <= 0) return false;
+                var row = _mediaFiles.Get(fileId);
+                return row != null && row.Path == add.DestinationPath && Disk.IsRegularFile(context.Root, add.DestinationPath) && Disk.Sha(add.DestinationPath) == add.Incoming.Sha256;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Add-only build: a library path must lie inside the SELECTED library root (not merely inside the data root, which
+        /// may contain sibling Lidarr root folders that were not approved). Null in the full writer.
+        /// </summary>
+        private static string LibraryBoundaryProblem(string path)
+        {
+#if ADDONLY_BUILD
+            var library = CrescendarrGuard.ReleaseSettings?.LibraryRoot;
+            if (string.IsNullOrEmpty(library) || !Path.IsPathFullyQualified(library)) return "no approved library root is configured";
+            var root = Path.GetFullPath(library).TrimEnd('/');
+            var full = Path.GetFullPath(path ?? "/").TrimEnd('/');
+            if (!Disk.IsUnder(root, full) || Disk.HasLinkInChain(full, root))
+                return $"{full} is outside the approved library root {root} (or reached through a link)";
+#endif
+            return null;
+        }
+
+        private string AddOnlyProblem(Observation observed)
+        {
+            if (StockImported(observed.Item?.DownloadId) is { } imported) return imported;
+            return AddOnlySettingsProblem() is { } settingsProblem ? "stock settings: " + settingsProblem : AddOnlyPlanProblem(observed);
+        }
+
+        /// <summary>Stock already imported (all or part of) this download: its History says so.</summary>
+        private string StockImported(string downloadId)
+        {
+            if (string.IsNullOrEmpty(downloadId)) return null;
+            var imported = _history.FindByDownloadId(downloadId)
+                .Where(h => h.EventType is NzbDrone.Core.History.EntityHistoryEventType.DownloadImported or NzbDrone.Core.History.EntityHistoryEventType.TrackFileImported)
+                .ToList();
+            return imported.Count == 0 ? null : $"stock Lidarr already imported this download (History: {string.Join(",", imported.Select(h => h.EventType).Distinct())})";
+        }
+
+        /// <summary>
+        /// Operator host-row actions on an Add-only operation (always, in the Add-only build): only for an ADDITION binding, and
+        /// only after the same fresh checks as the addition step (settings, the track is still missing, stock did not import).
+        /// </summary>
+        private string AddOnlyOperatorProblem(OperationContext context, OperationManifest manifest, int trackId)
+        {
+#if ADDONLY_BUILD
+            if (!context.AddOnly) return "this Add-only build acts only on Add-only operations";
+#else
+            if (!context.AddOnly) return null;
+#endif
+            if (!manifest.IsAddition(trackId)) return $"track {trackId} is not an addition of this Add-only operation";
+            return AddOnlyStepProblem(context, trackId);
+        }
+
+        /// <summary>Re-validated immediately before EVERY native add: settings, the track is still missing, stock did not import.</summary>
+        private string AddOnlyStepProblem(OperationContext context, int trackId)
+        {
+            if (context.Manifest != null && context.Manifest.IsAddition(trackId) &&
+                LibraryBoundaryProblem(context.Manifest.AdditionBindingFor(trackId).DestinationPath) is { } outside) return outside;
+            if (AddOnlySettingsProblem() is { } settings) return "stock settings changed after approval: " + settings;
+            if (_tracks.GetTrack(trackId).TrackFileId != 0) return $"track {trackId} gained a file after approval (a stock import or rescan raced the operation)";
+            return StockImported(context.DownloadId);
+        }
+
+        private string AddOnlySettingsProblem()
+        {
+            var settings = new List<string>();
+            if (_config.EnableCompletedDownloadHandling) settings.Add("Completed Download Handling (EnableCompletedDownloadHandling) must be Off");
+            if (_config.RescanAfterRefresh != NzbDrone.Core.Configuration.RescanAfterRefreshType.Never) settings.Add($"Rescan Artist Folder after Refresh (RescanAfterRefresh) must be Never (is {_config.RescanAfterRefresh})");
+            if (_config.WatchLibraryForChanges) settings.Add("Watch Root Folders for file changes (WatchLibraryForChanges) must be Off");
+            if (_config.AutoUnmonitorPreviouslyDownloadedTracks) settings.Add("Unmonitor deleted tracks (AutoUnmonitorPreviouslyDownloadedTracks) must be Off");
+            if (string.IsNullOrWhiteSpace(_config.RecycleBin)) settings.Add("Recycle Bin (RecycleBin) must be set");
+            return settings.Count > 0 ? string.Join("; ", settings) : null;
+        }
+
+        private string AddOnlyPlanProblem(Observation observed)
+        {
+            var adds = observed.Plan.Decisions.Where(d => d.Action == MergeAction.AddMissing).ToList();
+            if (adds.Count == 0) return "the approved plan adds no missing track";
+            foreach (var decision in adds)
+            {
+                var item = observed.ByCandidate[decision.CandidateKey].Item;
+                var first = item.Tracks.FirstOrDefault();
+                if (AddOnlyRules.CandidateProblem(new AddCandidate(decision.CandidateKey, item.Tracks.Count, first?.Id ?? 0, first?.TrackFileId ?? 0)) is { } problem) return problem;
+            }
+
+            return null;
+        }
+
         /// <summary>Every operation that is published (or indexed) and neither completed, abandoned nor validly resolved.</summary>
         private List<string> UnresolvedOperations(string root)
         {
@@ -1197,6 +1386,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             var artistRoot = o.Artist.Path.TrimEnd('/');
             if (!Disk.IsUnder(root, artistRoot) || Disk.HasLinkInChain(artistRoot, root)) return "artist folder escapes the root or is reached through a link";
+            if (LibraryBoundaryProblem(artistRoot) is { } outside) return outside;
             if (Disk.Probe(artistRoot) != Disk.PathState.Directory) return "artist folder is not reachable as a directory (unmounted or unavailable storage)";
             // M23: a read-only or failing library must be refused BEFORE any destructive step (stock recycles first).
             if (Disk.WriteProbeProblem(artistRoot) is { } notWritable) return "library is not writable: " + notWritable;

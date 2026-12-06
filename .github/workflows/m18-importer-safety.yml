@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [three-postmove-upgrade, three-postmove-add, three-postmove-noscan, three-alias, three-lyric-negatives, three-guards, twelve-postmove, three-journal-removed, three-journal-replaced, three-journal-admission]
+        scenario: [three-postmove-upgrade, three-postmove-add, three-postmove-noscan, three-alias, three-lyric-negatives, three-guards, twelve-postmove, three-journal-removed, three-journal-replaced, three-journal-admission, three-addonly, three-addonly-history-ambiguous, three-addonly-config-change, three-addonly-rescan-queued, three-addonly-partial, three-addonly-recovery, three-addonly-never-upgrade]
     steps:
       - uses: actions/checkout@v5
         with:

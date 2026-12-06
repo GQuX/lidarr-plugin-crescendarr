@@ -203,6 +203,9 @@ def environment(base: Path, home: Path, crescendarr: bool, seeder: bool) -> dict
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "XDG_CONFIG_HOME": str(home), "LANG": "C.UTF-8",
            "TMPDIR": str(base), "DOTNET_ROOT": os.environ.get("DOTNET_ROOT", ""), "CI": "true", "GITHUB_ACTIONS": "true",
            "Lidarr__Server__BindAddress": "127.0.0.1", "Lidarr__Server__Port": str(PORT), "CRESCENDARR_M17_ROOT": str(base)}
+    if os.environ.get("CRESCENDARR_UI_LANE") == "1":
+        # Disposable UI test host ONLY (set by the workflow for three-addonly-ui): the web UI without a login.
+        env["Lidarr__Auth__Method"] = "External"
     if crescendarr:
         env["CRESCENDARR_M17_OPT_IN"] = "DISPOSABLE_SYNTHETIC_ONLY"
     if seeder:

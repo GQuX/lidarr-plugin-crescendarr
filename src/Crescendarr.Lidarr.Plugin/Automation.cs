@@ -9,6 +9,8 @@
 // Download handling: a plugin-local durable registry (crescendarr/downloads) records what Crescendarr did with each
 // completed download. It never calls the client's RemoveItem, never deletes sources and never claims stock settlement.
 using System.Text;
+using Crescendarr.Core.Domain;
+using NzbDrone.Core.Music;
 using System.Text.Json;
 using Crescendarr.Core.Registry;
 using FluentValidation;
@@ -35,8 +37,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// <summary>Default: observe and plan only; no automatic writes (not even recovery). Imports need an explicit approval.</summary>
         AuditOnly = 1,
 
+#if !ADDONLY_BUILD
         /// <summary>Recovery first, then import ONLY fresh Ready plans; everything else goes to review.</summary>
         GuardedAuto = 2,
+#endif
     }
 
     public enum CrescendarrRetention
@@ -55,7 +59,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
         public CrescendarrSettingsValidator()
         {
+#if ADDONLY_BUILD
+            RuleFor(c => c.Mode).InclusiveBetween(0, 1);
+#else
             RuleFor(c => c.Mode).InclusiveBetween(0, 2);
+#endif
+            RuleFor(c => c.ApproveCode).Matches("^([0-9A-Fa-f]{6})?$").WithMessage("Enter the 6-character code shown in the Crescendarr health message, or leave empty.");
             RuleFor(c => c.CycleMinutes).InclusiveBetween(1, 1440);
             RuleFor(c => c.MaxImportsPerCycle).InclusiveBetween(1, 10);
             RuleFor(c => c.Retention).Equal(0).WithMessage("Only 'Keep everything' is implemented and tested.");
@@ -69,7 +78,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public CrescendarrSettings()
         {
+#if ADDONLY_BUILD
+            Mode = (int)CrescendarrMode.Disabled;   // release default: nothing runs until the operator opts in
+            ObservedClients = Array.Empty<int>();
+            AllowedDownloadFolders = string.Empty;
+            LibraryRoot = string.Empty;
+            DataRoot = string.Empty;
+#else
             Mode = (int)CrescendarrMode.AuditOnly;
+#endif
             CycleMinutes = 5;
             MaxImportsPerCycle = 1;
         }
@@ -92,20 +109,62 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             HelpText = "Journals, lyric backups and the download registry are kept. No automatic cleanup exists yet.")]
         public int Retention { get; set; }
 
+        [FieldDefinition(5, Label = "Approve Add-only (code)", Type = FieldType.Textbox,
+            HelpText = "Type the 6-character code from the Crescendarr health message to approve exactly that proposal: only its missing tracks are added. Each code works once; a changed library or download invalidates it.")]
+        public string ApproveCode { get; set; } = string.Empty;
+
+#if ADDONLY_BUILD
+        [FieldDefinition(6, Label = "Enable guarded Add-only", Type = FieldType.Checkbox,
+            HelpText = "Explicit opt-in. Crescendarr then proposes adding MISSING tracks only; nothing happens until you type an approval code. It never replaces, recycles or settles. Read the release notes first.")]
+        public bool EnableAddOnly { get; set; }
+
+        [FieldDefinition(7, Label = "Library root", Type = FieldType.Textbox, HelpText = "Exactly one of Lidarr's root folders (absolute path).")]
+        public string LibraryRoot { get; set; }
+
+        [FieldDefinition(10, Label = "Crescendarr data root", Type = FieldType.Textbox,
+            HelpText = "An absolute folder that CONTAINS the library root folder (for example /data when the library is /data/music). Crescendarr keeps its journal and staging in <data root>/crescendarr, never inside a Lidarr root folder.")]
+        public string DataRoot { get; set; }
+
+        [FieldDefinition(8, Label = "Download clients", Type = FieldType.Select, SelectOptionsProviderAction = "downloadClients",
+            HelpText = "Only completed downloads of the clients selected here are considered. Nothing is ever removed from a client.")]
+        public IEnumerable<int> ObservedClients { get; set; }
+
+        [FieldDefinition(9, Label = "Allowed download folders", Type = FieldType.Textbox,
+            HelpText = "Absolute folder(s), separated by ';', where those clients' completed downloads appear to Lidarr. Anything else is refused.")]
+        public string AllowedDownloadFolders { get; set; }
+#endif
+
+        public static List<string> ParseFolders(string value) => (value ?? string.Empty)
+            .Split(new[] { ';', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+
         public NzbDroneValidationResult Validate() => new NzbDroneValidationResult(Validator.Validate(this));
     }
 
     /// <summary>The configuration surface: Settings > Connect > Crescendarr. It never writes music and sends nothing anywhere.</summary>
     public sealed class CrescendarrConnect : NotificationBase<CrescendarrSettings>
     {
+#if ADDONLY_BUILD
+        private readonly NzbDrone.Core.Download.IDownloadClientFactory _clients;
+
+        public CrescendarrConnect(NzbDrone.Core.Download.IDownloadClientFactory clients) => _clients = clients;
+
+        public override string Name => "Crescendarr (guarded manual Add-only)";
+#else
         public override string Name => "Crescendarr (EXPERIMENTAL, disposable hosts only)";
+#endif
 
         public override string Link => "https://github.com/GQuX/lidarr-plugin-crescendarr";
 
         public override ValidationResult Test()
         {
             var failures = new List<ValidationFailure>();
+#if ADDONLY_BUILD
+            // Validates the settings being SAVED (stock runs Test on save). Disabled is always valid (the safe default).
+            if (Settings.Mode != (int)CrescendarrMode.Disabled && !CrescendarrGuard.TryRelease(Settings, out _, out var why))
+                failures.Add(new ValidationFailure("Mode", "Crescendarr cannot run with these settings: " + why));
+#else
             if (!CrescendarrGuard.TryRoot(out _, out var why)) failures.Add(new ValidationFailure("Mode", "Crescendarr is inert on this host: " + why));
+#endif
             return new ValidationResult(failures);
         }
 
@@ -116,6 +175,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public override object RequestAction(string action, IDictionary<string, string> query)
         {
+#if ADDONLY_BUILD
+            if (action == "downloadClients")
+            {
+                var clientOptions = _clients.All().OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase)
+                    .Select(d => new { value = d.Id, name = $"{d.Name} ({d.Implementation})" }).ToList();
+                return new { options = clientOptions };
+            }
+#endif
             if (action == "operations" && CrescendarrGuard.TryRoot(out var root, out _))
             {
                 var ops = Path.Combine(root, "crescendarr", "ops");
@@ -222,15 +289,54 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
         private readonly IAppFolderInfo _appFolder;
 
-        public CrescendarrHealthCheck(ILocalizationService localizationService, IAppFolderInfo appFolder)
+        public CrescendarrHealthCheck(ILocalizationService localizationService, IAppFolderInfo appFolder, INotificationFactory notifications, NzbDrone.Core.RootFolders.IRootFolderService rootFolders)
             : base(localizationService)
         {
+#if ADDONLY_BUILD
+            CrescendarrGuard.Configure(notifications, appFolder, rootFolders);
+#endif
             _appFolder = appFolder;
+        }
+
+        private string RecoveryHint()
+        {
+            var path = CrescendarrImportExecutor.RecoveriesPath(_appFolder.AppDataFolder);
+            try
+            {
+                var codes = File.Exists(path) ? JsonSerializer.Deserialize<List<ShownCode>>(File.ReadAllText(path)) ?? new List<ShownCode>() : new List<ShownCode>();
+                return codes.Count == 0 ? string.Empty : "To run recovery, type code " + string.Join(" / ", codes.Select(c => $"{c.Code} ({c.PlanId[..8]})")) +
+                    " in Settings > Connect > Crescendarr > \"Approve Add-only (code)\". ";
+            }
+            catch (Exception error) when (error is IOException or JsonException)
+            {
+                return string.Empty;
+            }
         }
 
         public override NzbDrone.Core.HealthCheck.HealthCheck Check()
         {
-            if (!CrescendarrGuard.TryRoot(out var root, out _)) return new NzbDrone.Core.HealthCheck.HealthCheck(GetType());
+            if (!CrescendarrGuard.TryRoot(out var root, out _))
+            {
+#if ADDONLY_BUILD
+                // Disabled or unconfigured: the rollback warning must still be shown while an operation is unresolved.
+                var recorded = JournalRoot.RecordedRoot(_appFolder.AppDataFolder, out var unknown);
+                if (unknown)
+                    return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Error, HealthCheckReason.ServerNotification,
+                        "Crescendarr (disabled): the writer journal marker in AppData is unreadable or corrupt, so unresolved operations cannot be ruled out. DO NOT roll back to the audit-only build or uninstall (unsupported); re-enable Add-only and resolve the journal state first.");
+                if (recorded != null)
+                {
+                    var known = JournalRoot.Read(recorded, _appFolder.AppDataFolder);
+                    var open = known.Blocks ? new List<string> { "journal store " + known.Status }
+                        : known.Operations.Select(d => (Id: Path.GetFileName(d), State: CrescendarrImportExecutor.OperationState(d)))
+                            .Where(o => o.State is "RequiresReview" or "OperatorApprovalRequired" or "Active" or "StorageUnavailable" or "Unreadable")
+                            .Select(o => $"{o.Id} ({o.State})").ToList();
+                    if (open.Count > 0)
+                        return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Error, HealthCheckReason.ServerNotification,
+                            $"Crescendarr (disabled): unresolved writer state: {string.Join(", ", open)}. DO NOT roll back to the audit-only build or uninstall while an operation is unresolved (unsupported). Re-enable Add-only and run recovery first.");
+                }
+#endif
+                return new NzbDrone.Core.HealthCheck.HealthCheck(GetType());
+            }
             // W1: a lost or unreadable journal store is an error in its own right, never "nothing blocked".
             var store = JournalRoot.Read(root, _appFolder.AppDataFolder);
             if (store.Blocks)
@@ -242,7 +348,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 .Select(o => $"{o.Id} ({o.State})").ToList();
             if (blocked.Count > 0)
                 return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Error, HealthCheckReason.ServerNotification,
-                    $"Crescendarr: {blocked.Count} operation(s) need an operator: {string.Join(", ", blocked)}. Use CrescendarrOperatorStatus, then CrescendarrPropose/CrescendarrApprove.");
+                    $"Crescendarr: {blocked.Count} operation(s) need an operator: {string.Join(", ", blocked)}. " + RecoveryHint() +
+#if ADDONLY_BUILD
+                    "DO NOT roll back to the audit-only build or uninstall while an operation is unresolved (unsupported: the album may stay inconsistent). " +
+#endif
+                    "Use CrescendarrOperatorStatus, then CrescendarrPropose/CrescendarrApprove.");
             var status = Path.Combine(root, "crescendarr", "status-cycle.json");
             if (File.Exists(status))
             {
@@ -253,6 +363,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Warning, HealthCheckReason.ServerNotification,
                         $"Crescendarr: {registryReview} completed download(s) need review in the download registry (identity conflict, unverified completion, " +
                         "unreadable record or several clients reporting one folder). Nothing is imported for them until an operator removes the record.");
+#if ADDONLY_BUILD
+                var proposalsPath = CrescendarrImportExecutor.ProposalsPath(_appFolder.AppDataFolder);
+                if (File.Exists(proposalsPath) && JsonSerializer.Deserialize<List<CrescendarrImportExecutor.AddOnlyProposalRecord>>(File.ReadAllText(proposalsPath)) is { Count: > 0 } proposals)
+                    return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Warning, HealthCheckReason.ServerNotification,
+                        "Crescendarr Add-only: " + string.Join(" | ", proposals.Take(3).Select(p =>
+                            $"\"{p.Album}\" can ADD {string.Join(", ", p.Add)}; untouched: {(p.Untouched.Count == 0 ? "none" : string.Join(", ", p.Untouched))}; " +
+                            $"upgrades excluded: {(p.UpgradesExcluded.Count == 0 ? "none" : string.Join(", ", p.UpgradesExcluded))}; approve with code {p.Code}")) +
+                        (proposals.Count > 3 ? $" (+{proposals.Count - 3} more)" : string.Empty) +
+                        $". Approve in Settings > Connect > Crescendarr. Details: {Path.Combine(_appFolder.AppDataFolder, JournalRoot.MarkerFolder, "proposals.md")}");
+#endif
                 var awaiting = Count("awaitingApproval");
                 if (awaiting > 0)
                     return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Warning, HealthCheckReason.ServerNotification,
@@ -307,9 +427,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return;
             }
 
+            var recoveries = new List<ShownCode>();
             {
                 foreach (var opRoot in store.Operations.Where(d => OperationState(d) is "Active" or "Unpublished" or "StorageUnavailable"))
                 {
+                    recoveries.Add(new ShownCode(AddOnlyRules.Code("recover:" + Path.GetFileName(opRoot)), Path.GetFileName(opRoot)));
+#if ADDONLY_BUILD
+                    counters["pendingRecovery"]++;   // recovery is an explicit operator task in this build
+                    continue;
+#else
                     if (mode != CrescendarrMode.GuardedAuto)
                     {
                         counters["pendingRecovery"]++;
@@ -330,6 +456,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     var ok = Finish(context, outcome);
                     counters[ok ? "recovered" : "review"]++;
                     CrescendarrGuard.Emit(_logger, $"CYCLE_RECOVERY op={context.OperationId} state={OperationState(opRoot)}");
+#endif
                 }
             }
 
@@ -400,6 +527,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 }
             }
 
+            var proposals = new List<AddOnlyProposalRecord>();
             foreach (var (item, clientId, watch, folder) in completed.Where(c => !ambiguous.Contains(c.Folder)))
             {
                 counters["observed"]++;
@@ -471,7 +599,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     // Evaluate: the FRESH plan decides; any import still goes through RunImport's re-observation and plan gate.
                     var state = disposition switch
                     {
+#if ADDONLY_BUILD
+                        "Ready" => "AwaitingApproval",
+#else
                         "Ready" => mode == CrescendarrMode.GuardedAuto && decision.AutoImportAllowed ? "Ready" : "AwaitingApproval",
+#endif
                         "NoImprovement" => "NoImprovement",
                         "NeedsReview" => "NeedsReview",
                         _ => "Blocked",
@@ -484,12 +616,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                             state = "AlbumBlocked";
                             counters["blockedAlbum"]++;
                         }
+#if !ADDONLY_BUILD
                         else if (imports < settings.MaxImportsPerCycle)
                         {
                             imports++;
                             var operationOutcome = RunImport(item.DownloadId, observation.Plan.PlanId);
                             state = operationOutcome == Completed ? DownloadRegistryPolicy.Imported : operationOutcome;
                         }
+#endif
                         else
                         {
                             state = "Deferred";
@@ -498,7 +632,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
                     var changed = previousRecord == null || previousRecord.State != state || previousRecord.Evaluation != evaluation;
                     if (previousRecord != null && changed) counters["reevaluated"]++;
-                    if (state == "AwaitingApproval") counters["awaitingApproval"]++;
+                    if (state == "AwaitingApproval")
+                    {
+                        counters["awaitingApproval"]++;
+                        if (AddOnlyProposal(item.DownloadId, observation) is { } proposal) proposals.Add(proposal);
+                    }
                     if (state == DownloadRegistryPolicy.Imported) counters["imported"]++;
                     if (state == "NoImprovement") counters["noImprovement"]++;
                     if (state is "NeedsReview" or "Blocked" or "RequiresReview" or "OperatorApprovalRequired" or "Refused") counters["review"]++;
@@ -519,6 +657,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 }
             }
 
+#if ADDONLY_BUILD
+            WriteProposalsAndApprove(proposals, recoveries, settings.ApproveCode);   // the Add-only operator surface only
+#endif
             WriteCycleStatus(root, mode, null, counters);
             CrescendarrGuard.Emit(_logger, "CYCLE_SUMMARY " + string.Join(" ", counters.Select(c => c.Key + "=" + c.Value)));
             if (counters["errors"] > 0) throw new CommandFailedException($"Crescendarr cycle finished with {counters["errors"]} error(s); see the download registry.");
@@ -629,6 +770,96 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (keepPrevious && previous is { } prior) record["previousRecord"] = prior.Clone();
             if (extra != null) record["details"] = extra;
             Disk.WriteDurable(path, JsonSerializer.Serialize(record, Indented), replace: true);
+        }
+
+        // ---------------------------------------------------------------- guarded manual Add-only: the operator surface
+
+        public sealed record AddOnlyProposalRecord(string Code, string DownloadId, string PlanId, string Album, List<string> Add, List<string> Untouched, List<string> UpgradesExcluded);
+
+        public static string ProposalsPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "proposals.json");
+
+        public static string ApprovalCode(string planId) => AddOnlyRules.Code(planId);
+
+        public static string RecoveriesPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "recoveries.json");
+
+        /// <summary>What an approval would do, in the operator's words: tracks added, tracks untouched, upgrades excluded.</summary>
+        private static AddOnlyProposalRecord AddOnlyProposal(string downloadId, Observation o)
+        {
+            if (o.Plan == null || o.Album == null) return null;
+            string Name(Track t) => $"{t.AbsoluteTrackNumber} {t.Title}";
+            var add = o.Plan.Decisions.Where(d => d.Action == MergeAction.AddMissing && o.ByCandidate.ContainsKey(d.CandidateKey))
+                .SelectMany(d => o.ByCandidate[d.CandidateKey].Item.Tracks).OrderBy(t => t.AbsoluteTrackNumber).ToList();
+            if (add.Count == 0) return null;
+            var upgrades = o.Plan.Decisions.Where(d => d.Action == MergeAction.Upgrade && o.ByCandidate.ContainsKey(d.CandidateKey))
+                .SelectMany(d => o.ByCandidate[d.CandidateKey].Item.Tracks).OrderBy(t => t.AbsoluteTrackNumber).ToList();
+            var untouched = o.AlbumTracks.Where(t => t.TrackFileId > 0).OrderBy(t => t.AbsoluteTrackNumber).ToList();
+            return new AddOnlyProposalRecord(ApprovalCode(o.Plan.PlanId), downloadId, o.Plan.PlanId, o.Album.Title,
+                add.Select(Name).ToList(), untouched.Select(Name).ToList(), upgrades.Select(Name).ToList());
+        }
+
+        /// <summary>
+        /// Writes the proposals (JSON for the health check, Markdown for the operator) to local AppData and, when the operator
+        /// typed a CURRENT code that was not used before, queues exactly that plan's Add-only import (it re-validates
+        /// everything). Each code is consumed once; a stale code is reported, never acted upon.
+        /// </summary>
+        private void WriteProposalsAndApprove(List<AddOnlyProposalRecord> proposals, List<ShownCode> recoveries, string approveCode)
+        {
+            var folder = Path.Combine(_appFolder.AppDataFolder, JournalRoot.MarkerFolder);
+            Directory.CreateDirectory(folder);
+            // What the operator was SHOWN in the previous cycle: a code approves only a proposal shown under that same code.
+            var shownProposals = ReadList<AddOnlyProposalRecord>(ProposalsPath(_appFolder.AppDataFolder)).Select(p => new ShownCode(p.Code, p.PlanId)).ToList();
+            var shownRecoveries = ReadList<ShownCode>(RecoveriesPath(_appFolder.AppDataFolder));
+            Disk.WriteDurable(ProposalsPath(_appFolder.AppDataFolder), JsonSerializer.Serialize(proposals), replace: true);
+            Disk.WriteDurable(RecoveriesPath(_appFolder.AppDataFolder), JsonSerializer.Serialize(recoveries), replace: true);
+            var md = new StringBuilder("# Crescendarr Add-only proposals\n\nApprove one by typing its code in Settings > Connect > Crescendarr > \"Approve Add-only (code)\".\n");
+            foreach (var p in proposals)
+                md.Append($"\n## {p.Album} (code {p.Code})\n\n- Will ADD (missing): {string.Join("; ", p.Add)}\n- Untouched (kept exactly as they are): {(p.Untouched.Count == 0 ? "none" : string.Join("; ", p.Untouched))}\n- Upgrades available but EXCLUDED (Add-only never replaces): {(p.UpgradesExcluded.Count == 0 ? "none" : string.Join("; ", p.UpgradesExcluded))}\n");
+            Disk.WriteDurable(Path.Combine(folder, "proposals.md"), md.ToString(), replace: true);
+
+            var code = (approveCode ?? string.Empty).Trim().ToUpperInvariant();
+            if (code.Length == 0) return;
+            var consumedPath = Path.Combine(folder, "approvals.json");
+            var consumed = ReadList<string>(consumedPath);
+
+            // A recovery code queues the explicit recovery command (an operator task); it never imports anything new.
+            if (AddOnlyRules.Approve(code, shownRecoveries, recoveries, consumed, out _) is { } operationId)
+            {
+                consumed.Add(code);
+                Disk.WriteDurable(consumedPath, JsonSerializer.Serialize(consumed), replace: true);
+                _commandQueue.Push(new CrescendarrRecoverCommand());
+                CrescendarrGuard.Emit(_logger, $"RECOVERY_APPROVED code={code} op={operationId} recovery=queued");
+                return;
+            }
+
+            var current = proposals.Select(p => new ShownCode(p.Code, p.PlanId)).ToList();
+            var planId = AddOnlyRules.Approve(code, shownProposals, current, consumed, out var why);
+            if (planId == null)
+            {
+                CrescendarrGuard.Emit(_logger, (why.Contains("already used", StringComparison.Ordinal) ? "APPROVAL_CODE_ALREADY_USED" : "APPROVAL_CODE_STALE") + $" code={code} reason=\"{why}\"");
+                return;
+            }
+
+            var match = proposals.Single(p => p.PlanId == planId);
+            consumed.Add(code);
+            Disk.WriteDurable(consumedPath, JsonSerializer.Serialize(consumed), replace: true);
+#if ADDONLY_BUILD
+            _commandQueue.Push(new CrescendarrImportCommand { DownloadId = match.DownloadId, PlanId = match.PlanId });
+#else
+            _commandQueue.Push(new CrescendarrImportCommand { DownloadId = match.DownloadId, PlanId = match.PlanId, AddOnly = true });
+#endif
+            CrescendarrGuard.Emit(_logger, $"APPROVAL_ACCEPTED code={code} album=\"{match.Album}\" add=[{string.Join("; ", match.Add)}] import=queued");
+        }
+
+        private static List<T> ReadList<T>(string path)
+        {
+            try
+            {
+                return File.Exists(path) ? JsonSerializer.Deserialize<List<T>>(File.ReadAllText(path)) ?? new List<T>() : new List<T>();
+            }
+            catch (JsonException)
+            {
+                return new List<T>();   // an unreadable list approves nothing (everything must be shown again)
+            }
         }
 
         private static void WriteCycleStatus(string root, CrescendarrMode mode, string problem, Dictionary<string, int> counters)

@@ -1,0 +1,148 @@
+# Release gate: guarded manual Add-only beta (DRAFT; no release candidate)
+
+**Status:** preparation only. **Write-enabled Crescendarr is NO-GO.** Nothing is tagged, packaged for release or published. This document lists what a candidate must prove; the evidence sections are filled from the final milestone validation.
+
+## 1. What the build is
+
+- **Build:** `-p:CrescendarrAddOnlyBuild=true` (`ADDONLY_BUILD`) over the shared writer implementation (design: `docs/architecture/addonly-release-boundary.md`).
+- **It can:** add **missing** tracks of one explicitly approved completed download.
+- **It cannot** (compiled out, then proven by the scan, §3):
+  - replace or upgrade a track;
+  - recycle or delete existing audio or lyrics;
+  - rewrite existing lyrics (no salvage);
+  - import or recover automatically;
+  - settle or remove downloads;
+  - accept an "add-only" parameter (there is none).
+- **Approval** happens only through the operator surface (`docs/architecture/addonly-operator-surface.md`): a code shown in System > Status, typed into Settings > Connect > Crescendarr. **Direct API submission** of `CrescendarrImport` with a fresh plan ID is also manual approval, by a holder of the Lidarr API key. It is re-validated exactly like the UI path (fresh plan, settings pre-flight, stock History, the track still missing), and it can only add.
+
+## 2. Supported deployment (first Add-only beta)
+
+**Release guard (implemented, Add-only flavor only).** The full experimental writer keeps its disposable-only guard: it refuses to build without `CrescendarrDisposableHostBuild=true` and to run outside a marked CI runner. The Add-only flavor builds without that flag and runs only when **all** of the following hold, checked by every entry point (plan, import, recovery, propose, approve, re-initialization, cycle, health, the startup line):
+- the Crescendarr Connect entry is valid and **Mode** is not **Disabled** (Disabled is the default);
+- **Enable guarded Add-only** is ticked (an explicit opt-in);
+- the host is Linux running Lidarr **3.1.6.5079**;
+- AppData is on persistent **local** storage;
+- **Library root** is exactly one of Lidarr's root folders, reached without links;
+- the **Crescendarr data root** contains that library root folder as a strict subfolder (journal and staging live in `<data root>/crescendarr`, never inside a Lidarr root folder: the journal refuses overlapping roots);
+- AppData is on a supported persistent local filesystem: an **allowlist** of ext2/3/4, xfs, btrfs, zfs and f2fs; network, FUSE, overlay and tmpfs are refused;
+- at least one **approved download client** is selected, and only completed folders inside the **Allowed download folders** are considered.
+
+Unconfigured, the build logs `READY configured=false reason=…` and does nothing. Even when disabled, the health check reads the journal root recorded in AppData and keeps the **unresolved-operation rollback warning** visible.
+
+**Separate trees:** the library root and the completed-download folders are separate trees, as in SABnzbd deployments; the lifecycle lane asserts it.
+
+**Test-only paths:**
+- writer fault points exist only on a marked disposable host;
+- the UI lane's login-free access (`Lidarr__Auth__Method=External`) is set only for that lane's disposable host (`CRESCENDARR_UI_LANE=1`).
+
+- **Lidarr:** 3.1.6.5079 stable only (official binary or LinuxServer.io `3.1.6.5079-ls49`), Linux, .NET 8.
+- **One Lidarr host manages the library.** Several Lidarr instances or hosts on the same library are unsupported; a second instance is refused by the instance-bound journal identity, which is not claimed as general cross-host locking.
+- **Lidarr AppData on persistent local storage** (refused on network or unknown filesystems). The library may be local or on kernel CIFS/SMB.
+- **Required stock settings,** enforced and named by the pre-flight:
+  - Completed Download Handling **Off** (a global stock setting: every download then needs a manual import or a Crescendarr approval);
+  - `RescanAfterRefresh` **Never**;
+  - Watch Root Folders **Off**;
+  - Unmonitor deleted tracks **Off**;
+  - Recycle Bin **set**.
+- **NAS behaviour (#72):**
+  - a frozen share is detected before each step: the operation records StorageUnavailable and the album stays blocked;
+  - a freeze inside stock's own file I/O can hold the import, and Lidarr's disk-access commands, until the NAS returns;
+  - no second writer runs meanwhile;
+  - recovery is conservative.
+
+## 3. Mechanical gates (every candidate)
+
+| Gate | Requirement | Draft evidence (local, `e04fc30`+) |
+|---|---|---|
+| Reproducible DLL | Two clean builds, byte-identical | CI job `addonly-scan` |
+| `audit-scan --profile=addonly` | `ADDONLY_SCAN_OK`: exactly two native `Import` sites (the addition step and `register-placed`), both with a constant `replaceExisting=false`; `RunImport` and `RecoverOne` called once each (never from the cycle); no `RunSalvage`; no `AddOnly` parameter; no `GuardedAuto`; no recycle, delete or settle members; the import command constructed only by the approval path | Local: `ADDONLY_SCAN_OK` |
+| Positive control | The full writer DLL is **rejected** by the profile | Local: rejected, 6 violations |
+| Not an audit build | `audit-scan` (audit profile) rejects the flavor | Local: rejected |
+| Disk specs | W1 journal, storage gate, writer reservation, Add-only rules | Local: 67/67 (Windows); 65/65 W1, gate and reservation specs on Linux non-root |
+
+**Known limits of the scan:**
+- `replaceExisting=false` is necessary but not sufficient (the full writer's upgrade call also passes `false`). Replacement is impossible because no upgrade path exists, and because "the track is still missing" is re-validated immediately before every native add and every operator registration.
+- **Multi-recording files** are refused by rule (`AddOnlyRules.CandidateProblem`) and tested with **synthetic decisions**. No practical stock fixture makes Lidarr map one file to several tracks, so no daemon lane exercises it.
+
+## 4. Behavioural gates (disposable real Lidarr, `addonly-build.yml`, with the flavor DLL)
+
+The baseline row (`three-addonly`) shows the format for each lane's evidence.
+
+| Lane | Proves |
+|---|---|
+| `three-addonly` | Stock defaults are refused by setting name, with nothing staged. Only the missing track is added. Existing audio, rows and lyrics are untouched; nothing is recycled; the download is intact. A stock rescan afterwards changes nothing. A stale approval is refused |
+| `three-addonly-history-ambiguous` | A download stock already imported is refused (History, or the planner's NeedsReview). An ambiguous candidate set never imports |
+| `three-addonly-config-change` | A settings change after approval stops the operation **before** the native add (`NothingAdded`, review) |
+| `three-addonly-rescan-queued` | A stock rescan pushed during the add stays queued (no race) and changes nothing afterwards |
+| `three-addonly-partial` | Two additions, settings changed after the first: an honest `PartialApplied`, never Completed |
+| `three-addonly-recovery` | Killed between two additions: recovery after a restart completes them under the **persisted** Add-only mode |
+| `three-addonly-never-upgrade` | A plan with an upgrade and an add: no upgrade step ever runs, before or after a restart |
+| `three-addonly-foreign-journal` | An interrupted **full-writer** operation is not recovered, registered or linked by the Add-only build |
+| `three-addonly-tamper` | A linked row whose file has the wrong bytes is **not** reported Completed (an addition counts only when proven by path and bytes, after final verification) |
+| `three-addonly-approval` | The proposal lists what is added, untouched and excluded. A code approves exactly the shown plan, once; stale codes do nothing; `GuardedAuto` is rejected; injected salvage and upgrade commands replace nothing |
+| `three-addonly-ui` | Approval **and recovery** through the actual Lidarr web UI (headless Chromium): System > Status shows the code; it is typed into Settings > Connect > Crescendarr; after an interrupted add, the recovery code is typed the same way and recovery completes |
+
+**Also required** (shared writer foundations, #92, #93, #97):
+- the W1 journal lanes;
+- the #72 matrix;
+- different-album exclusion;
+- LinuxServer.io stop and restart;
+- the `cifs-server-loss` repetitions.
+
+## 5. Upgrade and rollback from audit beta 2
+
+**Same plugin identity.** The Add-only beta must use the same assembly and repository (`GQuX/lidarr-plugin-crescendarr`), so Lidarr offers it as an update to audit beta 2. The release must follow `docs/release/publication-procedure.md`:
+- the tag is created at the validated commit;
+- the release is created from that tag with `target_commitish=main`;
+- installer discovery is verified against the real API.
+
+**Settings.** The audit build's Connect entry (`CrescendarrAuditConnect`) and the writer's (`CrescendarrConnect`) are different providers. The upgrade must keep the audit entry harmless, either inert or removed by the operator per the guide. The writer entry starts with **mode Audit-only/proposals**, an empty approval code, and no writer action until the operator approves.
+
+**Rollback to audit beta 2** is allowed only with **no unresolved writer operation**:
+- the operator runs recovery, or resolves the operation, first;
+- the audit build ignores `crescendarr-writer/` and `<root>/crescendarr/`;
+- upgrading again finds the journal intact (same instance identity).
+
+**Implemented lane** `addonly-lifecycle` (LinuxServer.io 3.1.6.5079-ls49):
+1. The **published** audit beta 2 asset is pinned by SHA-256, configured and run.
+2. Upgrade to the candidate: it loads **inert**, creates no writer state, and leaves the audit state and the library unchanged.
+3. Explicit configuration, then approval by code; the import is killed mid-add. While it is unresolved, the health message carries **"DO NOT roll back to the audit-only build or uninstall while an operation is unresolved"**. The recovery code completes it.
+4. Rollback to audit beta 2, after resolution: it runs, and every writer state file is byte-identical.
+5. Re-upgrade: the journal reopens Present.
+6. Stock `UninstallPlugin`: no Crescendarr code runs; the library is unchanged; state files remain.
+
+The upgrade step places the candidate DLL in the stock installer's folder. Installer discovery of an Add-only release is verified only after publication, with the real-API post-publication check, as for beta 2.
+
+**Rollback while an operation is unresolved is unsupported.** The health message, the release notes and the operator guide must say so prominently.
+
+## 6. Packaging requirements
+
+- **Asset:** `Crescendarr-v<version>.net8.0.zip` with `<version>` = `X.Y.Z-addonly-beta.N` (implemented: `tools/package_addonly.py`), containing exactly `Lidarr.Plugin.Crescendarr.dll`, with its `.sha256` file.
+- **Packager:** must verify, before zipping, that the DLL:
+  - passes `--profile=addonly`;
+  - carries the `ADDONLY_BUILD` startup marker;
+  - is **not** the full writer, and **not** the audit build.
+
+  It must be deterministic (two runs, byte-identical), and the artifact must come from CI at the validated commit, never a local build.
+
+  **Implemented:**
+  - the packager requires the scan report of the same DLL (`ADDONLY_SCANNED sha256=…`, plus `ADDONLY_SCAN_OK` with no violations);
+  - it refuses the audit build and the full writer by marker;
+  - `addonly-scan` packages twice (byte-identical) and requires the packager to refuse the full writer.
+- **Release notes** must state:
+  - Add-only only;
+  - the CDH-off cost;
+  - the required settings;
+  - one host;
+  - the NAS behaviour;
+  - the recovery procedure;
+  - rollback preconditions;
+  - minimum Lidarr 3.1.6.5079.
+
+## 7. Blockers before any Add-only release candidate
+
+1. **Release guard:** implemented for the Add-only flavor (§2). It needs **review**. The full writer remains disposable-only.
+2. Review and merge of #92 → #93 → #97 → #98, with the final milestone validation green.
+3. A green `addonly-build.yml` (scan, packaging, lanes, lifecycle) at the candidate commit.
+4. #72 remains open until the matrix is green on the final head. The residual risk (a freeze inside stock I/O holds the import) must be stated in the release notes.
+5. Owner approval of the candidate (commit, run, artifact, checksums), then publication per the procedure.

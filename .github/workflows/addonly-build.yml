@@ -1,0 +1,221 @@
+name: Guarded manual Add-only BUILD (flavor scan and daemon lanes; disposable)
+
+# M18 (#48) EXPERIMENTAL, TEST ONLY. Crash/data-integrity lanes of the ONE Crescendarr plugin. Official SHA-256-pinned Lidarr v3.1.6.5079 binary in a fresh ephemeral runner,
+# empty config, synthetic tagged audio, stock Usenet Blackhole client with CDH OFF. No production host,
+# media, NAS, SMB, downloader or secrets. Production write-enabled stays NO-GO.
+on:
+  pull_request:
+    paths:
+      - 'src/Crescendarr.Lidarr.Plugin/**'
+      - 'src/Crescendarr.Core/**'
+      - 'src/Crescendarr.Lidarr.Preflight/**'
+      - 'tools/experiments/m17-seeder/**'
+      - 'tools/experiments/run_disposable_m17.py'
+      - 'tools/experiments/run_disposable_m18.py'
+      - '.github/workflows/addonly-build.yml'
+      - 'tools/audit-scan/**'
+      - 'tools/package_addonly.py'
+      - 'tools/experiments/run_addonly_lifecycle_lsio.py'
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: "Run only this Add-only lane (empty: everything)"
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  addonly-scan:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scenario == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Retrieve SHA-256-pinned upstream Lidarr stable runtime
+        id: runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/lidarr.tar.gz"
+          curl --fail --location --retry 3 --retry-delay 2 --output "$archive" \
+            "https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
+          printf '%s  %s\n' 'fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc' "$archive" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/lidarr" && tar -xzf "$archive" -C "${RUNNER_TEMP}/lidarr"
+          echo "bin=$(dirname "$(find "${RUNNER_TEMP}/lidarr" -type f -name Lidarr.Core.dll -print -quit)")" >> "$GITHUB_OUTPUT"
+      - name: Build the Add-only flavor twice (byte-identical) and the full writer (positive control)
+        shell: bash
+        run: |
+          set -euo pipefail
+          build() {
+            rm -rf src/Crescendarr.Lidarr.Plugin/bin src/Crescendarr.Lidarr.Plugin/obj
+            dotnet build src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj -c Release --nologo --output "$1" \
+              $([ "$2" = true ] || echo -p:CrescendarrDisposableHostBuild=true) -p:CrescendarrAddOnlyBuild=$2 -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}" >/dev/null
+          }
+          build "${RUNNER_TEMP}/addonly-a" true
+          build "${RUNNER_TEMP}/addonly-b" true
+          build "${RUNNER_TEMP}/writer" false
+          a=$(sha256sum "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" | cut -d' ' -f1)
+          b=$(sha256sum "${RUNNER_TEMP}/addonly-b/Lidarr.Plugin.Crescendarr.dll" | cut -d' ' -f1)
+          echo "ADDONLY_DLL first=$a second=$b" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$a" = "$b"
+      - name: Mechanical scan, profile addonly (the flavor must pass; the full writer must be rejected)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build tools/audit-scan/Crescendarr.AuditScan.csproj -c Release --nologo --output "${RUNNER_TEMP}/scan" >/dev/null
+          dotnet "${RUNNER_TEMP}/scan/Crescendarr.AuditScan.dll" "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" --profile=addonly | tee "${RUNNER_TEMP}/addonly-scan.txt"
+          grep -q '^ADDONLY_SCAN_OK' "${RUNNER_TEMP}/addonly-scan.txt"
+          if dotnet "${RUNNER_TEMP}/scan/Crescendarr.AuditScan.dll" "${RUNNER_TEMP}/writer/Lidarr.Plugin.Crescendarr.dll" --profile=addonly > "${RUNNER_TEMP}/writer-scan.txt"; then
+            echo "the addonly profile did not reject the FULL writer: it cannot be trusted" >&2; exit 1
+          fi
+          echo "WRITER_BUILD_REJECTED_BY_ADDONLY_PROFILE $(grep -c '^VIOLATION' "${RUNNER_TEMP}/writer-scan.txt") violations (positive control)" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^(IMPORT_SITE|ADDONLY_)' "${RUNNER_TEMP}/addonly-scan.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Package twice (deterministic) and require the packager to refuse the full writer
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.1 "${RUNNER_TEMP}/candidate"
+          python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.1 "${RUNNER_TEMP}/candidate-again"
+          cmp "${RUNNER_TEMP}/candidate/Crescendarr-v0.26.0-addonly-beta.1.net8.0.zip" "${RUNNER_TEMP}/candidate-again/Crescendarr-v0.26.0-addonly-beta.1.net8.0.zip"
+          if python3 tools/package_addonly.py "${RUNNER_TEMP}/writer/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.1 "${RUNNER_TEMP}/must-reject"; then
+            echo "the Add-only packager accepted the FULL writer" >&2; exit 1
+          fi
+          ( cd "${RUNNER_TEMP}/candidate" && sha256sum *.zip | tee -a "$GITHUB_STEP_SUMMARY" )
+      - uses: actions/upload-artifact@v6
+        with:
+          name: crescendarr-addonly-candidate-dryrun
+          path: |
+            ${{ runner.temp }}/candidate/*
+            ${{ runner.temp }}/addonly-scan.txt
+
+  addonly-lanes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.scenario != '' && format('["{0}"]', inputs.scenario) || '["three-addonly","three-addonly-history-ambiguous","three-addonly-config-change","three-addonly-rescan-queued","three-addonly-partial","three-addonly-recovery","three-addonly-never-upgrade","three-addonly-approval","three-addonly-foreign-journal","three-addonly-tamper","three-addonly-ui","three-addonly-sibling-root"]') }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Retrieve SHA-256-pinned upstream Lidarr stable runtime
+        id: runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/lidarr-3.1.6.5079-linux-core-x64.tar.gz"
+          curl --fail --location --retry 3 --retry-delay 2 --output "$archive" \
+            "https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
+          printf '%s  %s\n' 'fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc' "$archive" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/crescendarr-clean-host"
+          tar -xzf "$archive" -C "${RUNNER_TEMP}/crescendarr-clean-host"
+          bin="$(dirname "$(find "${RUNNER_TEMP}/crescendarr-clean-host" -type f -name Lidarr.Core.dll -print -quit)")"
+          test -f "$bin/Lidarr"
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Build the ONE experimental Crescendarr plugin and the separate test-harness seeder
+        shell: bash
+        run: |
+          set -euo pipefail
+          for project in src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj tools/experiments/m17-seeder/Crescendarr.M17FixtureSeeder.csproj; do
+            name="$(basename "$project" .csproj)"
+            dotnet build "$project" -c Release --nologo --output "${RUNNER_TEMP}/out-$name" \
+              -p:CrescendarrDisposableHostBuild=true -p:CrescendarrAddOnlyBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
+          done
+      - name: Full writer DLL (only to create a foreign journal) and the browser (only for the UI lane)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj -c Release --nologo --output "${RUNNER_TEMP}/full-writer" \
+            -p:CrescendarrDisposableHostBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}" >/dev/null
+          echo "CRESCENDARR_FULL_WRITER_DLL=${RUNNER_TEMP}/full-writer/Lidarr.Plugin.Crescendarr.dll" >> "$GITHUB_ENV"
+          if [ "${{ matrix.scenario }}" = three-addonly-ui ]; then
+            echo "CRESCENDARR_UI_LANE=1" >> "$GITHUB_ENV"
+            python3 -m pip install --quiet playwright==1.49.1
+            python3 -m playwright install --with-deps chromium >/dev/null
+          fi
+      - name: Real daemon vertical slice (${{ matrix.scenario }})
+        shell: bash
+        run: |
+          python3 tools/experiments/run_disposable_m18.py "${{ steps.runtime.outputs.bin }}" \
+            "${RUNNER_TEMP}/out-Crescendarr.Lidarr.Plugin/Lidarr.Plugin.Crescendarr.dll" \
+            "${RUNNER_TEMP}/out-Crescendarr.M17FixtureSeeder/Lidarr.Plugin.CrescendarrFixtureSeeder.dll" \
+            "${{ matrix.scenario }}"
+      - name: Upload evidence (logs, DB copies, journals, plans)
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: addonly-build-${{ matrix.scenario }}-evidence
+          path: |
+            ${{ runner.temp }}/m18-*-evidence.txt
+            ${{ runner.temp }}/crescendarr-m18-*/boot*.log
+            ${{ runner.temp }}/ui-connect-failure.png
+            ${{ runner.temp }}/crescendarr-m18-*/db/**
+            ${{ runner.temp }}/crescendarr-m18-*/crescendarr/ops/**/*.json
+            ${{ runner.temp }}/crescendarr-m18-*/crescendarr/plans/**
+            ${{ runner.temp }}/crescendarr-m18-*/seed.json
+            ${{ runner.temp }}/crescendarr-m18-*/config/logs/**
+          retention-days: 7
+
+  addonly-lifecycle:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scenario == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      LIDARR_IMAGE: lscr.io/linuxserver/lidarr@sha256:8fb40ada166dd1880cb1b166df5bcbb081107523f20ab60df05c313e2052a467
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Retrieve SHA-256-pinned upstream Lidarr stable runtime (fixture seeding)
+        id: runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/lidarr.tar.gz"
+          curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors --output "$archive" \
+            "https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
+          printf '%s  %s\n' 'fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc' "$archive" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/lidarr" && tar -xzf "$archive" -C "${RUNNER_TEMP}/lidarr"
+          echo "bin=$(dirname "$(find "${RUNNER_TEMP}/lidarr" -type f -name Lidarr.Core.dll -print -quit)")" >> "$GITHUB_OUTPUT"
+      - name: Pull the digest-pinned LinuxServer.io Lidarr image
+        shell: bash
+        run: for attempt in 1 2 3 4 5; do docker pull "$LIDARR_IMAGE" >/dev/null && break; sleep $((attempt * 30)); done
+      - name: Build the Add-only candidate (release guard, no disposable flag) and the test seeder
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj -c Release --nologo --output "${RUNNER_TEMP}/addonly" \
+            -p:CrescendarrAddOnlyBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
+          dotnet build tools/experiments/m17-seeder/Crescendarr.M17FixtureSeeder.csproj -c Release --nologo --output "${RUNNER_TEMP}/seeder" \
+            -p:CrescendarrDisposableHostBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
+      - name: "audit beta 2 -> Add-only (inert) -> approve -> interrupted -> recovery -> rollback -> re-upgrade -> uninstall"
+        shell: bash
+        run: |
+          python3 tools/experiments/run_addonly_lifecycle_lsio.py "${{ steps.runtime.outputs.bin }}" \
+            "${RUNNER_TEMP}/addonly/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/seeder/Lidarr.Plugin.CrescendarrFixtureSeeder.dll" "$LIDARR_IMAGE"
+      - name: Remove the container
+        if: always()
+        shell: bash
+        run: docker rm -f crescendarr-m27-lidarr >/dev/null 2>&1 || true
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: addonly-lifecycle-evidence
+          path: |
+            ${{ runner.temp }}/addonly-lifecycle-evidence.txt
+            ${{ runner.temp }}/crescendarr-addonly-lifecycle-*/container.log

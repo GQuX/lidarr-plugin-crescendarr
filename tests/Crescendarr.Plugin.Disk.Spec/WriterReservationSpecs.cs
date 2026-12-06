@@ -115,10 +115,11 @@ internal static class WriterReservationSpecs
 
     private static void Refusals()
     {
-        Check(WriterReservation.IsNetworkFileSystem("cifs") && WriterReservation.IsNetworkFileSystem("nfs4") && WriterReservation.IsNetworkFileSystem("fuse.sshfs") && WriterReservation.IsNetworkFileSystem(null),
-            "network and unknown filesystems are refused for AppData");
-        Check(!WriterReservation.IsNetworkFileSystem("ext4") && !WriterReservation.IsNetworkFileSystem("xfs") && !WriterReservation.IsNetworkFileSystem("btrfs") && !WriterReservation.IsNetworkFileSystem("overlay"),
-            "local filesystems are accepted");
+        foreach (var refused in new[] { "cifs", "nfs4", "fuse.sshfs", "overlay", "tmpfs", "9p", "vfat", "made-up" })
+            Check(!WriterReservation.IsSupportedLocalFileSystem(refused), $"{refused} is not on the AppData allowlist");
+        Check(!WriterReservation.IsSupportedLocalFileSystem(null), "an unknown filesystem is refused");
+        foreach (var supported in new[] { "ext4", "xfs", "btrfs", "zfs" })
+            Check(WriterReservation.IsSupportedLocalFileSystem(supported), $"{supported} is on the AppData allowlist");
         if (LinuxOnly("refusal cases")) return;
 
         var appData = NewAppData();

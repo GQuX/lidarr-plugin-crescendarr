@@ -29,8 +29,18 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             var result = new ClientObservation();
             var downloads = Path.Combine(root, "downloads");
+#if ADDONLY_BUILD
+            // Release: ONLY the download clients the operator approved; completed folders must lie in an allowed folder.
+            var release = CrescendarrGuard.ReleaseSettings;
+            var approved = new HashSet<int>(release?.ObservedClients ?? Array.Empty<int>());
+            var allowed = CrescendarrSettings.ParseFolders(release?.AllowedDownloadFolders).Select(f => Path.GetFullPath(f).TrimEnd('/')).ToList();
+#endif
             foreach (var client in _clients.DownloadHandlingEnabled())
             {
+#if ADDONLY_BUILD
+                if (!approved.Contains(client.Definition.Id)) continue;
+                var confine = string.Empty;
+#else
                 if (client.Definition.Name == null || !client.Definition.Name.StartsWith(CrescendarrGuard.ClientNamePrefix, StringComparison.Ordinal)) continue;
                 var confine = downloads;
                 if (client is UsenetBlackhole)
@@ -39,6 +49,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     confine = Path.GetFullPath(settings.WatchFolder).TrimEnd('/');
                     if (!Disk.IsUnder(root, confine)) throw new CrescendarrGuardException("Synthetic client watch folder is outside the disposable root.");
                 }
+#endif
 
                 List<DownloadClientItem> items;
                 try
@@ -56,6 +67,23 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     result.Notes.Add($"{client.Definition.Implementation}:{item.DownloadId}:{item.Status}");
                     if (item.Status != DownloadItemStatus.Completed || item.OutputPath.IsEmpty) continue;
                     var output = Path.GetFullPath(item.OutputPath.FullPath).TrimEnd('/');
+#if ADDONLY_BUILD
+                    confine = allowed.FirstOrDefault(a => Disk.IsUnder(a, output)) ?? string.Empty;
+                    if (confine.Length == 0)
+                    {
+                        result.Refused.Add((item, client.Definition.Id, output, "completed folder is outside every allowed download folder"));
+                        continue;
+                    }
+
+                    if (Disk.HasLinkInChain(output, confine))
+                    {
+                        result.Refused.Add((item, client.Definition.Id, output, "completed folder is reached through a symbolic link"));
+                        continue;
+                    }
+
+                    result.Completed.Add((item, client.Definition.Id, confine));
+                    continue;
+#endif
                     if (!Disk.IsUnder(confine, output))
                         result.Refused.Add((item, client.Definition.Id, output, $"completed folder is outside the disposable downloads folder ({confine}); check the client's category folder or a remote path mapping"));
                     else if (Disk.HasLinkInChain(output, root))

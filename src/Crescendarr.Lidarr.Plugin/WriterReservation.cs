@@ -47,8 +47,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public static string OwnerPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "writer.owner");
 
-        public static bool IsNetworkFileSystem(string? fsType) =>
-            fsType == null || NetworkFileSystems.Contains(fsType, StringComparer.OrdinalIgnoreCase) || fsType.StartsWith("fuse.", StringComparison.OrdinalIgnoreCase) && fsType != "fuse.overlayfs";
+        /// <summary>
+        /// ALLOWLIST of supported persistent local filesystems for Lidarr's AppData. Anything else (network, FUSE, overlay or
+        /// tmpfs container layers, unknown) is refused: the reservation and the journal marker must survive restarts locally.
+        /// </summary>
+        private static readonly string[] SupportedLocalFileSystems = { "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs" };
+
+        public static bool IsSupportedLocalFileSystem(string? fsType) =>
+            fsType != null && SupportedLocalFileSystems.Contains(fsType, StringComparer.OrdinalIgnoreCase);
+
+        public static bool IsNetworkFileSystem(string? fsType) => !IsSupportedLocalFileSystem(fsType);
 
         public static bool FileLockingDisabled() =>
             Environment.GetEnvironmentVariable("DOTNET_SYSTEM_IO_DISABLEFILELOCKING") is { } value && (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase)) ||
@@ -83,7 +91,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 var fsType = mount?.Split('|')[0];
                 if (IsNetworkFileSystem(fsType))
                 {
-                    why = $"Lidarr's AppData is on a network or unknown filesystem ({fsType ?? "unknown"}): the writer requires persistent LOCAL AppData";
+                    why = $"Lidarr's AppData is not on a supported persistent local filesystem ({fsType ?? "unknown"}; supported: {string.Join(", ", SupportedLocalFileSystems)})";
                     return null;
                 }
 
