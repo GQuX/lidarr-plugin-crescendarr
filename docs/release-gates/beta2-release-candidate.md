@@ -42,6 +42,18 @@
 
 **What did not change:** the file budget (2,000), the rotation strategy and zero action-eligible space.
 
+**Final consistency correction (second review):**
+- **The defect:** `ProbeRoots` checked every root, but the window probe (`BoundedProbe.Run`) checks the window's roots again. A root that passed the first check and failed the second, without latching the worker, still let earlier observations of its files **outside** the window be used, because suppression saw only the first result.
+- **The fix:**
+  - `Run` now reports the root outcomes it decided (`ProbeReport.Roots`, an optional trailing field);
+  - `BoundedProbe.UnavailableRoots` combines both checks, and any root not confirmed available by both is unavailable (all of them after a stuck worker);
+  - suppression uses that combined snapshot.
+- **Not changed:** the worker, the file budget, the timestamps and the rotation progress.
+- **Regression test:** disk spec *a root available at the pre-check but unavailable at the window probe suppresses history OUTSIDE the window*. It drives the real probe and the real rotation; the mutation that drops the second check fails it.
+- **Report wording** now says that a copy which could not be checked is unavailable and uses no earlier observation, while an unreached copy keeps only its earlier, **dated** observation.
+- **Specs:** Core 130/130; disk 49/49 locally; the release scan still shows `AUDIT_SCAN_OK` and `PROCESS_SITE none`.
+- **Evidence for the final, merged commit:** recorded in §9 after merge.
+
 **Evidence:**
 - Core specs **130/130**. Mutation-checked: disabling `RecordLater` fails V09, and disabling the suppression fails V10.
 - Linux disk specs green in CI (run 47595561299).
@@ -153,3 +165,7 @@ The library is cloned from the stock-seeded M25 fixture (MusicBrainz ids remappe
 - **After the merge:** RC validation of the exact merged commit (step 8), then your separate publication decision.
 - **Non-blocking, by your decision:** the memory soak; servarr-independent CI.
 - **Separate and independent:** W1 slice 1 (draft #92, writer prototype only; write-enabled stays NO-GO).
+
+## 9. Final release validation of the merged commit
+
+(Recorded after #90 is squash-merged: full commit SHA, workflow run URLs, artifact name and ID, DLL and ZIP SHA-256.)

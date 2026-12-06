@@ -132,8 +132,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var requests = plan.Requests.Select(c => new ProbeRequest(c.TrackFileId, c.Path, c.Size, rootOf[c.TrackFileId])).ToList();
             var probe = BoundedProbe.Shared.Run(requests, PerProbe, ProbeTotal, ProbeBudget);
             var answers = probe.Answers.ToDictionary(a => a.Key, a => Enum.Parse<Availability>(a.Value.ToString()));
-            var historyUnusable = rootOf.Where(p => probe.WorkerStuck || !rootStates.TryGetValue(p.Value, out var s) || s != ProbeAnswer.Available)
-                .Select(p => p.Key).ToHashSet();
+            var unavailableRoots = BoundedProbe.UnavailableRoots(rootOf.Values, rootStates, probe);
+            var historyUnusable = rootOf.Where(p => unavailableRoots.Contains(p.Value)).Select(p => p.Key).ToHashSet();
             var rotation = AvailabilityRotation.Apply(plan, eligible, rotationState, answers, runUtc, historyUnusable);
             // Saved before anything else: a run interrupted from here on repeats nothing it already observed; one interrupted
             // before this point simply probes the same window again (conservative).
@@ -173,9 +173,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (outsideRoots.Count > 0) notes.Add($"{outsideRoots.Count} cop(ies) lie outside every configured root folder: treated as unknown");
             if (rotationReset != null) notes.Add(rotationReset);
             notes.Add($"availability coverage: this run confirmed {rotation.Counters["confirmedThisRun"]} of {rotation.Counters["eligibleFiles"]} eligible copies " +
-                $"({rotation.Counters["windowGroups"]} of {rotation.Counters["eligibleGroups"]} recordings in this run's window); {rotation.Counters["uncheckableThisRun"]} could not be checked and " +
-                $"{rotation.Counters["unreachedThisRun"]} were not reached (both stay unknown); {rotation.Counters["historySuppressedStorageUnavailable"]} copies on storage that is unavailable now " +
-                $"ignore earlier observations; {rotation.Counters["usableFromEarlierRuns"]} copies use an earlier run's " +
+                $"({rotation.Counters["windowGroups"]} of {rotation.Counters["eligibleGroups"]} recordings in this run's window); {rotation.Counters["uncheckableThisRun"]} could not be checked " +
+                $"(unavailable now: no earlier observation is used for them); {rotation.Counters["unreachedThisRun"]} were not reached this run (each keeps only its earlier, DATED observation, if any, " +
+                $"and is otherwise unknown); {rotation.Counters["historySuppressedStorageUnavailable"]} copies on storage that is unavailable now are unavailable and ignore earlier observations; " +
+                $"{rotation.Counters["usableFromEarlierRuns"]} copies use an earlier run's " +
                 $"observation (at most {AvailabilityRotation.MaxObservationAge.TotalDays:0} days old); {rotation.Counters["neverObserved"] + rotation.Counters["expiredObservations"]} have no current observation and stay undecided; " +
                 $"full passes completed: {rotation.Counters["completedCycles"]}");
             WriteReports(state, input, result, paths, notes, probe, rotation.Counters, dbSeconds, clock.Elapsed.TotalSeconds, message.Reason, settings, inspection);

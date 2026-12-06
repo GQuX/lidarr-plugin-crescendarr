@@ -18,7 +18,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
     public sealed record ProbeRequest(int Id, string Path, long ExpectedSize, string Root);
 
-    public sealed record ProbeReport(IReadOnlyDictionary<int, ProbeAnswer> Answers, IReadOnlyList<string> Notes, bool WorkerStuck, int Performed);
+    /// <param name="Roots">Beta 2: the root-folder outcome this run actually decided for each root of its requests.</param>
+    public sealed record ProbeReport(IReadOnlyDictionary<int, ProbeAnswer> Answers, IReadOnlyList<string> Notes, bool WorkerStuck, int Performed,
+        IReadOnlyDictionary<string, ProbeAnswer>? Roots = null);
 
     /// <summary>M31b: outcome of one arbitrary storage job on the shared worker.</summary>
     public enum WorkStatus { Completed, TimedOut, WorkerBusy, WorkerStuck, Failed }
@@ -66,15 +68,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 foreach (var r in requests) answers[r.Id] = ProbeAnswer.Unavailable;
                 notes.Add("a previous storage call is still blocked; nothing was probed and every copy is treated as unknown");
-                return new ProbeReport(answers, notes, true, 0);
+                return new ProbeReport(answers, notes, true, 0,
+                    requests.Select(r => r.Root).Distinct(StringComparer.Ordinal).ToDictionary(r => r, _ => ProbeAnswer.Unavailable, StringComparer.Ordinal));
             }
 
-            var roots = new Dictionary<string, bool>(StringComparer.Ordinal);
+            var roots = new Dictionary<string, ProbeAnswer>(StringComparer.Ordinal);
             foreach (var group in requests.GroupBy(r => r.Root, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
             {
                 var remaining = total - clock.Elapsed;
                 var root = remaining < MinimumSlice ? ProbeAnswer.NotProbed : Execute(() => _rootProbe(group.Key), Min(perProbe, remaining), perProbe, out _);
-                roots[group.Key] = root == ProbeAnswer.Available;
+                roots[group.Key] = root;
                 if (root != ProbeAnswer.Available)
                 {
                     foreach (var r in group) answers[r.Id] = root == ProbeAnswer.NotProbed ? ProbeAnswer.NotProbed : ProbeAnswer.Unavailable;
@@ -108,7 +111,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             if (answers.Values.Any(a => a == ProbeAnswer.NotProbed))
                 notes.Add($"{answers.Values.Count(a => a == ProbeAnswer.NotProbed)} cop(ies) not probed (budget {budget} stats / {total.TotalSeconds:0} s): treated as unknown");
-            return new ProbeReport(answers, notes, Stuck, performed);
+            return new ProbeReport(answers, notes, Stuck, performed, roots);
         }
 
         /// <summary>
@@ -126,6 +129,25 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 result[root] = Stuck ? ProbeAnswer.Unavailable
                     : remaining < MinimumSlice ? ProbeAnswer.NotProbed
                     : Execute(() => _rootProbe(root), Min(perProbe, remaining), perProbe, out _);
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Beta 2: the roots whose storage is NOT confirmed available in this run, combining BOTH root checks: the pre-check
+        /// of every root (<see cref="ProbeRoots"/>) and the root outcomes the window probe decided itself. A root that passed
+        /// the first check but failed the second is unavailable; after a stuck worker every root is. Earlier observations
+        /// of files on these roots must not support current availability.
+        /// </summary>
+        public static IReadOnlySet<string> UnavailableRoots(IEnumerable<string> roots, IReadOnlyDictionary<string, ProbeAnswer> preCheck, ProbeReport window)
+        {
+            var result = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var root in roots)
+            {
+                var first = preCheck.TryGetValue(root, out var a) ? a : ProbeAnswer.NotProbed;
+                var second = window.Roots != null && window.Roots.TryGetValue(root, out var b) ? b : ProbeAnswer.Available;   // not in the window: only the pre-check applies
+                if (window.WorkerStuck || first != ProbeAnswer.Available || second != ProbeAnswer.Available) result.Add(root);
             }
 
             return result;
