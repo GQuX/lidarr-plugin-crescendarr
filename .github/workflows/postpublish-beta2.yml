@@ -1,0 +1,44 @@
+name: Post-publication verification of v0.25.0-audit-beta.2 (real GitHub release API)
+
+# Disposable runner only. The digest-pinned LinuxServer.io Lidarr 3.1.6.5079 container with a throwaway /config talks to
+# the REAL api.github.com (no mock): beta 1 -> beta 2 update offer and upgrade, exact validated DLL, restart, preserved
+# configuration, recording inventory Off, audit-only identity; and a fresh install. Read-only use of the public release.
+on:
+  pull_request:
+    paths:
+      - 'tools/experiments/run_postpublish_beta2.py'
+      - '.github/workflows/postpublish-beta2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LIDARR_IMAGE: lscr.io/linuxserver/lidarr@sha256:8fb40ada166dd1880cb1b166df5bcbb081107523f20ab60df05c313e2052a467
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Pull the digest-pinned LinuxServer.io Lidarr image
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4 5; do docker pull "$LIDARR_IMAGE" >/dev/null && break; sleep $((attempt * 30)); done
+          docker image inspect --format '{{index .RepoDigests 0}} {{index .Config.Labels "build_version"}}' "$LIDARR_IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify the published release through Lidarr's real installer
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/experiments/run_postpublish_beta2.py "$LIDARR_IMAGE"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: postpublish-beta2-evidence
+          path: |
+            ${{ runner.temp }}/postpublish-beta2-evidence.txt
+            ${{ runner.temp }}/crescendarr-postpublish-*/container-*.log

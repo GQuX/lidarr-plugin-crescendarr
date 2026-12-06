@@ -42,6 +42,10 @@ NAME = "crescendarr-m27-lidarr"
 URL = "https://github.com/GQuX/lidarr-plugin-crescendarr"
 ASSET_PORT = 18999
 V1, V2 = "0.25.0-audit-beta.1", "0.25.0-audit-beta.2"
+# Beta 2 RC: V1 is the ACTUAL published beta 1 asset (downloaded by the workflow), pinned by its published SHA-256.
+PUBLISHED_V1_ZIP_SHA256 = "70063a9e74b002e329e303838da88fa3c10c029f377a94349c2d752f459c83a6"
+# A release target that is a raw commit SHA (what `gh release create --target <sha>` records); see the regression below.
+SHA_TARGET = "5a6f4e15e714cd2670d3ffe40497e4e54036192b"
 WRONG = "Crescendarr Synthetic Album [wrong edition]"
 # History event types that are stock's own library writes (Lidarr EntityHistoryEventType).
 STOCK_WRITE_EVENTS = {2: "ArtistFolderImported", 3: "TrackFileImported", 5: "TrackFileDeleted", 6: "TrackFileRenamed", 7: "AlbumImportIncomplete", 8: "DownloadImported", 9: "TrackFileRetagged"}
@@ -174,17 +178,47 @@ def attribute(lane: Lane, host: Host, before: Snapshot, label: str, stock_may_im
     check(not diff, f"{label}: stock settings unchanged ({diff})")
 
 
-def connect(host: Host, mode: int, clients: list[int], allowed: str) -> None:
+def connect(host: Host, mode: int, clients: list[int], allowed: str, extra: dict | None = None) -> None:
     existing = [n for n in host.api("GET", "notification") if n.get("implementation") == "CrescendarrAuditConnect"]
     resource = existing[0] if existing else [s for s in host.api("GET", "notification/schema") if s.get("implementation") == "CrescendarrAuditConnect"][0]
+    values = {"mode": mode, "observedClients": clients, "allowedDownloadFolders": allowed, "cycleMinutes": 1, **(extra or {})}
     for f in resource["fields"]:
-        f["value"] = {"mode": mode, "observedClients": clients, "allowedDownloadFolders": allowed, "cycleMinutes": 1}.get(f["name"], f.get("value"))
+        f["value"] = values.get(f["name"], f.get("value"))
     resource.update({"name": "Crescendarr", "onHealthIssue": True, "tags": resource.get("tags") or []})
     if existing:
         host.api("PUT", f"notification/{resource['id']}", resource)
     else:
         host.api("POST", "notification", resource)  # not forceSave: the provider's own Test() must pass
     note(f"CONNECT mode={mode} clients={clients}")
+
+
+def connect_fields(host: Host) -> dict:
+    """The Connect entry as the RUNNING build exposes it (its own settings class)."""
+    entry = [n for n in host.api("GET", "notification") if n.get("implementation") == "CrescendarrAuditConnect"][0]
+    return {f["name"]: f.get("value") for f in entry["fields"]}
+
+
+def connect_json_in_db(lane: Lane) -> dict:
+    """The Connect entry's settings exactly as stored by stock (independent of which build reads them)."""
+    connection = sqlite3.connect(f"file:{lane.data / 'lidarr.db'}?mode=ro", uri=True, timeout=30)
+    try:
+        row = connection.execute('SELECT "Settings" FROM "Notifications" WHERE "Implementation" = ?', ("CrescendarrAuditConnect",)).fetchone()
+    finally:
+        connection.close()
+    return json.loads(row[0]) if row else {}
+
+
+def inventory(host: Host, lane: Lane) -> str:
+    start = len(host.text())
+    result = host.command({"name": "CrescendarrRecordingInventory", "reason": "m27"}, deadline=300)
+    check(status(result) == "completed", "recording inventory command completed")
+    found = re.findall(r"CRESCENDARR AUDIT_RECORDINGS_(?:SUMMARY|SKIPPED) [^\n]*", host.text()[start:])
+    note("INVENTORY " + (found[-1] if found else "<none>")[:600])
+    return found[-1] if found else ""
+
+
+def build_ready(host: Host) -> str:
+    return host.text().rsplit("AUDIT_BUILD_READY", 1)[1][:80]
 
 
 def cycle(host: Host) -> str:
@@ -260,14 +294,18 @@ def run(bin_dir: Path, seeder: Path, candidate: Path, sab_dir: Path, python: str
     share.mount()
     note(f"CIFS_EVIDENCE {json.dumps(share.evidence())}")
     native1, native2 = candidate / f"Crescendarr-v{V1}.net8.0.zip", candidate / f"Crescendarr-v{V2}.net8.0.zip"
+    check(sha_bytes(native1.read_bytes()) == PUBLISHED_V1_ZIP_SHA256, "V1 is the ACTUAL published beta 1 release asset (pinned SHA-256)")
     with zipfile.ZipFile(native1) as z:
-        check(z.namelist() == ["Lidarr.Plugin.Crescendarr.dll"], f"the release asset contains only the plugin DLL ({z.namelist()})")
+        check(z.namelist() == ["Lidarr.Plugin.Crescendarr.dll"], f"the published beta 1 asset contains only the plugin DLL ({z.namelist()})")
         dll1 = z.read("Lidarr.Plugin.Crescendarr.dll")
+    with zipfile.ZipFile(native2) as z:
+        check(z.namelist() == ["Lidarr.Plugin.Crescendarr.dll"], f"the beta 2 candidate asset contains only the plugin DLL ({z.namelist()})")
+        dll2 = z.read("Lidarr.Plugin.Crescendarr.dll")
     scanned = (candidate / "audit-scan.dll.sha256").read_text().split()[0]
-    check(sha_bytes(dll1) == scanned, "the release asset's DLL is byte-identical to the independently scanned audit DLL")
+    check(sha_bytes(dll2) == scanned, "the beta 2 candidate asset's DLL is byte-identical to the independently scanned release DLL")
     seed_plugin = base.parent / f"{base.name}-seed" / "Lidarr.Plugin.Crescendarr.dll"
     seed_plugin.parent.mkdir()
-    seed_plugin.write_bytes(dll1)
+    seed_plugin.write_bytes(dll2)
     lane = prepare(bin_dir, seed_plugin, seeder, base, "three")
     shutil.rmtree(lane.data / "plugins")  # installed ONLY through the stock installer below
     complete = base / "downloads" / "sab-complete"
@@ -313,8 +351,8 @@ def run(bin_dir: Path, seeder: Path, candidate: Path, sab_dir: Path, python: str
         result = host.command({"name": "InstallPlugin", "githubUrl": URL}, deadline=240)
         check(status(result) == "completed", "stock InstallPlugin completed")
         folder = lane.data / "plugins" / "GQuX" / "lidarr-plugin-crescendarr"
-        check(sorted(p.name for p in folder.iterdir()) == ["Lidarr.Plugin.Crescendarr.dll"] and sha(folder / "Lidarr.Plugin.Crescendarr.dll") == scanned,
-              "stock installer placed exactly the scanned DLL in plugins/GQuX/lidarr-plugin-crescendarr/")
+        check(sorted(p.name for p in folder.iterdir()) == ["Lidarr.Plugin.Crescendarr.dll"] and sha(folder / "Lidarr.Plugin.Crescendarr.dll") == sha_bytes(dll1),
+              "stock installer placed exactly the published beta 1 DLL in plugins/GQuX/lidarr-plugin-crescendarr/")
         check(re.search(r"Plugin \[GQuX/lidarr-plugin-crescendarr\] v0\.25\.0-audit-beta\.1 installed", host.text()), "stock parsed the tag version 0.25.0-audit-beta.1")
         requests = (base / "mock-github" / "requests.log").read_text()
         note("MOCK_REQUESTS " + requests.replace("\n", " | ")[:800])
@@ -328,18 +366,46 @@ def run(bin_dir: Path, seeder: Path, candidate: Path, sab_dir: Path, python: str
         check(len(listed) == 1 and listed[0]["installedVersion"] == "0.25.0.0 (audit-beta.1)" and listed[0]["updateAvailable"] is False,
               "System > Plugins lists GQuX/lidarr-plugin-crescendarr 0.25.0 (audit-beta.1), no update offered")
 
-        # --- 2. default Disabled ------------------------------------------------------------------------------------------
-        base_snap = Snapshot(lane, host, "installed")
+        # --- 2. beta 1 in ordinary use, then UPGRADE to the beta 2 candidate through the stock installer ----------------
+        allowed = f"{complete};{base / 'downloads' / 'bh-watch'}"
+        connect(host, 1, [sab_client["id"], bh["id"]], allowed)
+        before = Snapshot(lane, host, "beta1-in-use")
+        v1_summary = cycle(host)
+        check("AUDIT_CYCLE_SUMMARY" in v1_summary and (lane.data / "crescendarr-audit" / "report.json").exists(), "beta 1 ran an audit cycle and wrote its own state")
+        v1_settings = connect_fields(host)
+        note(f"BETA1_CONNECT {json.dumps(v1_settings)}")
+        # Regression (beta 2 publication, 2026-12-06): stock PluginService keeps only releases whose target_commitish is a
+        # default tree (master/main) for a repository URL without a tree. A release created with target_commitish = a
+        # commit SHA is invisible to the installer and the update check, even with a correct tag and assets.
+        write_releases(releases, [release(f"v{V2}", native2.name, ASSET_PORT, "2026-11-24T00:00:00Z", BODY, target=SHA_TARGET),
+                                  release(f"v{V1}", native1.name, ASSET_PORT, "2026-11-23T00:00:00Z", BODY)])
+        listed = [p for p in plugins(host) if p["name"] == "lidarr-plugin-crescendarr"][0]
+        check(listed["updateAvailable"] is False and listed["availableVersion"] == "0.25.0.0 (audit-beta.1)",
+              "regression: a release whose target_commitish is a commit SHA is NOT discovered for the default repository URL")
+        write_releases(releases, [release(f"v{V2}", native2.name, ASSET_PORT, "2026-11-24T00:00:00Z", BODY, target="main"),
+                                  release(f"v{V1}", native1.name, ASSET_PORT, "2026-11-23T00:00:00Z", BODY)])
+        listed = [p for p in plugins(host) if p["name"] == "lidarr-plugin-crescendarr"][0]
+        check(listed["updateAvailable"] is True and listed["availableVersion"] == "0.25.0.0 (audit-beta.2)", "beta 2 (target_commitish=main) is detected as an update to the published beta 1")
+        check(status(host.command({"name": "InstallPlugin", "githubUrl": URL}, deadline=240)) == "completed", "stock installer upgraded beta 1 to beta 2 in place")
+        host.restart("CRESCENDARR AUDIT_BUILD_READY")
+        check(f"version={V2}+" in build_ready(host), "after restart the beta 2 candidate runs")
+        check(sha(folder / "Lidarr.Plugin.Crescendarr.dll") == scanned, "the upgraded plugin is exactly the scanned beta 2 DLL")
+        v2_settings = connect_fields(host)
+        note(f"BETA2_CONNECT_AFTER_UPGRADE {json.dumps(v2_settings)}")
+        check(all(v2_settings.get(k) == v1_settings.get(k) for k in ("mode", "observedClients", "allowedDownloadFolders", "cycleMinutes")),
+              "upgrade preserved the beta 1 Connect configuration (mode, clients, folders, interval)")
+        check(v2_settings.get("recordingInventory") == 0 and v2_settings.get("audioInspection") == 0,
+              "the new settings read as their defaults: recording inventory Off, audio inspection Off")
+        v2_summary = cycle(host)
+        check("AUDIT_CYCLE_SUMMARY" in v2_summary and "errors=0" in v2_summary, "beta 2 continues from beta 1's state without errors")
+        check(json.loads((lane.data / "crescendarr-audit" / "report.json").read_text()).get("schema") == 2, "beta 2 rewrites the report in schema 2")
         mark = len(host.text())
-        time.sleep(70)
-        check("AUDIT_CYCLE_START" not in host.text()[mark:] and not (lane.data / "crescendarr-audit" / "report.json").exists(),
-              "installed but unconfigured: nothing observed for 70 s")
-        connect(host, 0, [], "")
-        time.sleep(70)
-        check("AUDIT_CYCLE_START" not in host.text()[mark:], "Connect entry with defaults (Disabled): nothing observed")
+        skipped = inventory(host, lane)
+        check("recording inventory is Off" in skipped and not (lane.data / "crescendarr-audit" / "recordings").exists(),
+              "recording inventory stays inactive until enabled: an explicitly pushed command does nothing, no recordings folder")
+        attribute(lane, host, before, "after-upgrade-from-published-beta1", stock_may_import=False)
 
         # --- 3. audit with stock CDH ON: wrong edition first, then the good album ------------------------------------------
-        connect(host, 1, [sab_client["id"], bh["id"]], f"{complete};{base / 'downloads' / 'bh-watch'}")
         before = Snapshot(lane, host, "before-wrong")
         wrong_folder = sab_job(lane, sab, store, WRONG, "Crescendarr Synthetic Artist - Crescendarr Synthetic Album (Wrong Edition)")
         wrong = wait_report(host, lane, wrong_folder.name, "the wrong-edition SAB job is previewed")
@@ -426,21 +492,52 @@ def run(bin_dir: Path, seeder: Path, candidate: Path, sab_dir: Path, python: str
         check((lane.data / "crescendarr-audit" / "status.json").exists(), "audit state persists in /config across restarts")
         attribute(lane, host, before, "after-restart", stock_may_import=False)
 
-        # --- 8. update detection, upgrade and rollback through the real installer --------------------------------------
-        write_releases(releases, [release(f"v{V2}", native2.name, ASSET_PORT, "2026-11-24T00:00:00Z", BODY), release(f"v{V1}", native1.name, ASSET_PORT, "2026-11-23T00:00:00Z", BODY)])
-        listed = [p for p in plugins(host) if p["name"] == "lidarr-plugin-crescendarr"][0]
-        check(listed["updateAvailable"] is True and listed["availableVersion"] == "0.25.0.0 (audit-beta.2)", "a newer pre-release is detected as an update")
-        check(status(host.command({"name": "InstallPlugin", "githubUrl": URL}, deadline=240)) == "completed", "stock installer upgraded in place")
-        host.restart("CRESCENDARR AUDIT_BUILD_READY")
-        check(f"version={V2}+" in host.text().rsplit("AUDIT_BUILD_READY", 1)[1][:80], "after restart the upgraded build runs")
-        check(any(n.get("implementation") == "CrescendarrAuditConnect" for n in host.api("GET", "notification")), "upgrade kept the Connect settings")
-        write_releases(releases, [release(f"v{V1}", native1.name, ASSET_PORT, "2026-11-25T00:00:00Z", BODY)])
-        check(status(host.command({"name": "InstallPlugin", "githubUrl": URL}, deadline=240)) == "completed", "rollback: reinstall the previous release")
-        host.restart("CRESCENDARR AUDIT_BUILD_READY")
-        check(f"version={V1}+" in host.text().rsplit("AUDIT_BUILD_READY", 1)[1][:80], "after rollback the previous build runs")
-        cycle(host)
+        # --- 8. beta 2 features on: recording inventory Daily and embedded-tag inspection --------------------------------
+        before = Snapshot(lane, host, "before-inventory")
+        connect(host, 1, [sab_client["id"], bh["id"]], allowed, extra={"recordingInventory": 1, "audioInspection": 1})
+        summary = inventory(host, lane)
+        recordings = lane.data / "crescendarr-audit" / "recordings"
+        check("AUDIT_RECORDINGS_SUMMARY" in summary and (recordings / "inventory.json").exists() and (recordings / "availability-observations.json").exists(),
+              "with the inventory enabled, beta 2 writes the inventory and its rotation state under crescendarr-audit/recordings")
+        coverage = json.loads((recordings / "inventory.json").read_text()).get("availabilityCoverage")
+        note(f"INVENTORY_COVERAGE {json.dumps(coverage)}")
+        check(coverage is not None and coverage["neverObserved"] == 0, "the small synthetic library fits one rotation window")
+        attribute(lane, host, before, "after-inventory", stock_may_import=False)
+        beta2_state = {str(p.relative_to(recordings)): sha(p) for p in recordings.rglob("*") if p.is_file()}
+        stored = connect_json_in_db(lane)
+        check(stored.get("recordingInventory") == 1 and stored.get("audioInspection") == 1, f"the new settings are stored by stock ({stored})")
 
-        # --- 9. uninstall through the stock command (Connect entry left in place, as a user might) -----------------------
+        # --- 9. ROLLBACK to the published beta 1 with the new settings and state present ---------------------------------
+        before = Snapshot(lane, host, "before-rollback")
+        write_releases(releases, [release(f"v{V1}", native1.name, ASSET_PORT, "2026-11-25T00:00:00Z", BODY)])
+        check(status(host.command({"name": "InstallPlugin", "githubUrl": URL}, deadline=240)) == "completed", "rollback: the stock installer reinstalls the published beta 1")
+        host.restart("CRESCENDARR AUDIT_BUILD_READY")
+        check(f"version={V1}+" in build_ready(host) and sha(folder / "Lidarr.Plugin.Crescendarr.dll") == sha_bytes(dll1), "after rollback the published beta 1 runs")
+        rolled = connect_fields(host)
+        check(rolled.get("mode") == 1 and rolled.get("observedClients") == v1_settings.get("observedClients"), "beta 1 reads its own settings from the beta 2 entry")
+        check("recordingInventory" not in rolled, "beta 1 does not know the new fields (and does not need to)")
+        rollback_summary = cycle(host)
+        check("AUDIT_CYCLE_SUMMARY" in rollback_summary and "errors=0" in rollback_summary, "beta 1 runs its audit cycle on beta 2's state without errors")
+        check(not any("Crescendarr" in m and "not observing" in m for m in health(host)), "beta 1 reports no configuration error after rollback")
+        check(connect_json_in_db(lane).get("recordingInventory") == 1, "the stored beta 2 settings survive the rollback untouched")
+        check({str(p.relative_to(recordings)): sha(p) for p in recordings.rglob("*") if p.is_file()} == beta2_state, "beta 1 leaves beta 2's inventory state untouched")
+        attribute(lane, host, before, "after-rollback-to-published-beta1", stock_may_import=False)
+
+        # --- 10. RE-UPGRADE to beta 2 after the rollback -----------------------------------------------------------------
+        before = Snapshot(lane, host, "before-reupgrade")
+        write_releases(releases, [release(f"v{V2}", native2.name, ASSET_PORT, "2026-11-26T00:00:00Z", BODY), release(f"v{V1}", native1.name, ASSET_PORT, "2026-11-25T00:00:00Z", BODY)])
+        check(status(host.command({"name": "InstallPlugin", "githubUrl": URL}, deadline=240)) == "completed", "re-upgrade to beta 2 through the stock installer")
+        host.restart("CRESCENDARR AUDIT_BUILD_READY")
+        check(f"version={V2}+" in build_ready(host), "beta 2 runs again")
+        again = connect_fields(host)
+        check(again.get("recordingInventory") == 1 and again.get("audioInspection") == 1 and again.get("mode") == 1, "re-upgrade: every beta 2 setting is back as it was")
+        again_summary = inventory(host, lane)
+        notes_text = json.dumps(json.loads((recordings / "inventory.json").read_text()).get("probe", {}).get("notes", []))
+        check("AUDIT_RECORDINGS_SUMMARY" in again_summary and "rotation restarts" not in notes_text, "re-upgrade: the inventory reuses its saved rotation state")
+        check("errors=0" in cycle(host), "re-upgrade: the audit cycle runs")
+        attribute(lane, host, before, "after-reupgrade", stock_may_import=False)
+
+        # --- 11. uninstall through the stock command (Connect entry left in place, as a user might) ----------------------
         before = Snapshot(lane, host, "before-uninstall")
         check(status(host.command({"name": "UninstallPlugin", "githubUrl": URL}, deadline=120)) == "completed", "stock UninstallPlugin completed")
         check(not (lane.data / "plugins" / "GQuX" / "lidarr-plugin-crescendarr").exists(), "uninstall removed exactly plugins/GQuX/lidarr-plugin-crescendarr")
@@ -457,6 +554,28 @@ def run(bin_dir: Path, seeder: Path, candidate: Path, sab_dir: Path, python: str
         check(host.ping() and host.api("GET", "system/status")["version"] == "3.1.6.5079", "stock Lidarr is healthy after uninstall")
         attribute(lane, host, before, "after-uninstall", stock_may_import=False)
         note(f"LEFTOVER_STATE crescendarr-audit exists={(lane.data / 'crescendarr-audit').exists()} (documented manual removal)")
+
+        # --- 12. REINSTALL beta 2, then a fresh default-Disabled configuration -----------------------------------------
+        before = Snapshot(lane, host, "before-reinstall")
+        check(status(host.command({"name": "InstallPlugin", "githubUrl": URL}, deadline=240)) == "completed", "reinstall beta 2 through the stock installer")
+        host.restart("CRESCENDARR AUDIT_BUILD_READY")
+        check(f"version={V2}+" in build_ready(host) and sha(folder / "Lidarr.Plugin.Crescendarr.dll") == scanned, "the reinstalled build is the scanned beta 2 DLL")
+        for entry in [n for n in host.api("GET", "notification") if n.get("implementation") == "CrescendarrAuditConnect"]:
+            host.api("DELETE", f"notification/{entry['id']}")
+        # Stop Lidarr BEFORE removing the audit state: the reinstall's startup cycle (the Connect entry still existed then)
+        # may still be writing its report; removing the folder under a running cycle would race with it.
+        host.stop()
+        shutil.rmtree(lane.data / "crescendarr-audit")
+        host.start("CRESCENDARR AUDIT_BUILD_READY")
+        mark = len(host.text())
+        time.sleep(70)
+        check("AUDIT_CYCLE_START" not in host.text()[mark:] and not (lane.data / "crescendarr-audit" / "report.json").exists(),
+              "fresh beta 2, no Connect entry: nothing observed for 70 s")
+        connect(host, 0, [], "")
+        check(connect_fields(host).get("recordingInventory") == 0 and connect_fields(host).get("audioInspection") == 0, "a new Connect entry defaults to Disabled, inventory Off, tags Off")
+        time.sleep(70)
+        check("AUDIT_CYCLE_START" not in host.text()[mark:] and "AUDIT_RECORDINGS_START" not in host.text()[mark:], "defaults: nothing observed and no inventory")
+        attribute(lane, host, before, "after-reinstall-defaults", stock_may_import=False)
     finally:
         if host:
             host.stop()
