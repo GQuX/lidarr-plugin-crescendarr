@@ -137,6 +137,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// </summary>
         private string RunImport(string downloadId, string planId)
         {
+            // #72 latch: never start an operation while an earlier storage probe is still blocked in the kernel.
+            if (StorageGate.Latched is { } latched)
+            {
+                CrescendarrGuard.Emit(_logger, $"IMPORT_REFUSED download=\"{downloadId}\" reason=\"{latched}\" mutations=0");
+                return Refused;
+            }
+
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
             var match = _adapter.CompletedItems(root, out _).Where(i => i.Item.DownloadId == downloadId).ToList();
@@ -307,6 +314,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public void Execute(CrescendarrRecoverCommand message)
         {
+            if (StorageGate.Latched is { } latched)
+            {
+                CrescendarrGuard.Emit(_logger, "RECOVERY_REFUSED " + latched);
+                throw new CommandFailedException("Crescendarr recovery refused: " + latched);
+            }
+
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
             var ops = Path.Combine(root, "crescendarr", "ops");
@@ -461,6 +474,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 var freshArtist = _artists.GetArtist(context.Artist.Id);
                 if (!string.Equals(freshArtist?.Metadata?.Value?.ForeignArtistId, context.ArtistMbid, StringComparison.OrdinalIgnoreCase) && manifest.Status == OperationStatus.Active)
                     return Review("artist MusicBrainz identity changed");
+
+                // #72: a bounded metadata probe of the library BEFORE the step. A frozen share answers nothing: the
+                // operation returns StorageUnavailable (durable, album blocked) instead of hanging the command thread.
+                if (!StorageGate.Responsive(manifest.Binding.ArtistRoot, StorageGate.DefaultDeadline, out var gate))
+                {
+                    context.StorageProblem = gate;
+                    CrescendarrGuard.Emit(_logger, $"STORAGE_UNAVAILABLE op={context.OperationId} gate=\"{gate}\"");
+                    return StorageUnavailable + ":" + gate;
+                }
 
                 var host = HostSnapshot(manifest, context.Artist.Id);
                 var fs = Observe(context, manifest);

@@ -38,7 +38,7 @@ from run_disposable_m17 import Failure, check, files_state, library_view, note, 
 from run_disposable_m18 import (Lane, check_cascade, crash_at_post_move, import_body, prepare, ready_plan, recover,  # noqa: E402
                                 replay_and_restart, restart_after_kill, stock_scan, verify_consistent)
 
-LANES = ("cifs-three", "cifs-twelve", "cifs-sigkill-rescan", "cifs-server-loss", "cifs-unmounted", "cifs-readonly")
+LANES = ("cifs-three", "cifs-twelve", "cifs-sigkill-rescan", "cifs-server-loss", "cifs-unmounted", "cifs-readonly", "cifs-72-resume", "cifs-72-kill")
 SHARE: CifsShare | None = None
 
 
@@ -219,6 +219,119 @@ def lane_readonly(lane: Lane) -> None:
         host.stop()
 
 
+
+
+# ---------------------------------------------------------------------------------------------------------- issue #72
+# Deterministic reproduction of the post-import SMB stall (design docs/architecture/writer-w1-journal-root-and-72-plan.md,
+# part B). The writer pauses at its own fault point AFTER the first native import and BEFORE the lyric relink; every smbd
+# is then SIGSTOPped and the writer released, so it continues INTO the frozen share at exactly the reported boundary.
+# While frozen, every Lidarr thread's state, wchan and kernel stack is sampled (sudo; disposable runner only).
+
+def stall_sample(pid: int, label: str) -> dict:
+    import subprocess
+    script = (f"for t in /proc/{pid}/task/*; do s=$(cut -d' ' -f3 $t/stat 2>/dev/null); w=$(cat $t/wchan 2>/dev/null); "
+              "k=$(cat $t/stack 2>/dev/null | head -14 | sed 's/^\\[<0>\\] //' | tr '\\n' '<'); echo \"$(basename $t) $s $w $k\"; done")
+    out = subprocess.run(["sudo", "sh", "-c", script], capture_output=True, text=True).stdout.splitlines()
+    rows = [l.split(" ", 3) + [""] * (4 - len(l.split(" ", 3))) for l in out if l.strip()]
+    blocked = [r for r in rows if r[1] == "D" or any(k in r[3] for k in ("cifs", "smb2", "netfs", "folio_wait", "wait_for_response"))]
+    states = {}
+    for r in rows:
+        states[r[1]] = states.get(r[1], 0) + 1
+    exists = Path(f"/proc/{pid}").exists()
+    note(f"STALL_SAMPLE {label} pid={pid} alive={exists} threads={len(rows)} states={json.dumps(states)} kernelWaits={len(blocked)} :: "
+         + " || ".join(f"tid={r[0]} {r[1]} {r[2]} {r[3][:400]}" for r in blocked[:10]))
+    return {"alive": exists, "dstate": sum(1 for r in blocked if r[1] == "D"), "cifsFrames": sum(1 for r in blocked if any(k in r[3] for k in ("cifs", "smb2")))}
+
+
+def recover_after_latch(host, attempts: int = 12) -> tuple[str, str]:
+    """Recovery, retried only while the #72 latch refuses it (the stuck probe thread returns once the share is back)."""
+    for attempt in range(attempts):
+        state, text = recover(host)
+        if "RECOVERY_REFUSED a storage probe" not in text:
+            return state, text
+        note(f"STALL_LATCH recovery refused while the probe thread is still blocked (attempt {attempt + 1})")
+        time.sleep(5)
+    return state, text
+
+
+def lane_72(lane: Lane, after: str) -> None:
+    mode = "hard" if os.environ.get("CRESCENDARR_CIFS_HARD") == "1" else "soft"
+    note(f"STALL_SETUP mount={mode} after={after} boundary=after-native-1 (post native import, before lyric relink)")
+    host = lane.boot()
+    try:
+        storage_layout(lane)
+        plan = ready_plan(lane, host)
+        before_lyrics = {n: lane.track(n)["lyricSha"] for n in (1, 2)}
+        (lane.base / "faults" / "pause-after-native-1").write_text("armed\n")
+        start = len(host.text())
+        host.push(import_body(plan))
+        host.wait_log(r"FAULT_PAUSED after-native-1", deadline=180, start=start)
+        native = re.findall(r"NATIVE_IMPORT[^\n]*", host.text()[start:])
+        note("STALL_NATIVE " + (native[-1][:300] if native else "(no NATIVE_IMPORT line yet)"))
+        SHARE.signal_server(signal.SIGSTOP)
+        (lane.base / "faults" / "release-after-native-1").write_text("go\n")
+        frozen_at = time.monotonic()
+        pid = host.process.pid
+        samples, outcome_at = {}, None
+        for at in (2, 10, 60, 170):
+            while time.monotonic() - frozen_at < at:
+                if outcome_at is None and re.search(r"IMPORT_OUTCOME", host.text()[start:]):
+                    outcome_at = time.monotonic() - frozen_at
+                time.sleep(0.5)
+            samples[at] = stall_sample(pid, f"t+{at}s")
+            if after == "kill" and at == 10:
+                break
+        text = host.text()[start:]
+        outcome = re.findall(r"IMPORT_OUTCOME[^\n]*", text)
+        last = re.findall(r"CRESCENDARR [A-Z_]+[^\n]*", text)
+        note(f"STALL_WHILE_FROZEN outcome={'none' if not outcome else outcome[-1][:240]} outcomeAfterSeconds={outcome_at} lastCrescendarrLine={(last[-1][:240] if last else '(none)')}")
+        classification = ("returned while frozen" if outcome else
+                          "kernel wait in CIFS (thread in D)" if any(s["dstate"] for s in samples.values()) else
+                          "kernel wait in CIFS (interruptible)" if any(s["cifsFrames"] for s in samples.values()) else
+                          "no kernel wait observed: blocked or slow managed code")
+        note(f"STALL_CLASSIFICATION mount={mode} {classification}")
+        check(not outcome or "outcome=Completed" not in outcome[-1], "while the share was frozen the operation did NOT report Completed")
+        gate = re.findall(r"STORAGE_UNAVAILABLE[^\n]*gate=[^\n]*", text)
+        note("STALL_GATE " + (gate[-1][:300] if gate else "(no gate line)"))
+        if after == "resume":
+            # #72 fix: the bounded pre-step probe returns the command while the share is still frozen.
+            check(bool(outcome) and "StorageUnavailable" in outcome[-1] and outcome_at is not None and outcome_at < 60,
+                  f"the import returned StorageUnavailable WHILE frozen, within the gate deadline (after {outcome_at} s)")
+
+        if after == "kill":
+            killed_at = time.monotonic()
+            host.process.kill()   # SIGKILL while the share is still frozen
+            try:
+                host.process.wait(timeout=20)
+                note(f"STALL_KILL exited while frozen after {time.monotonic() - killed_at:.1f} s (the wait was killable)")
+                killable = True
+            except Exception:  # noqa: BLE001 - subprocess.TimeoutExpired
+                killable = False
+                stall_sample(pid, "after-SIGKILL-still-frozen")
+                note("STALL_KILL did NOT exit within 20 s of SIGKILL while frozen (unkillable kernel wait)")
+            SHARE.signal_server(signal.SIGCONT)
+            note("SMB_SERVER_RESUMED (SIGCONT)")
+            if not killable:
+                host.process.wait(timeout=180)
+                note(f"STALL_KILL exited after the share resumed ({time.monotonic() - killed_at:.1f} s after SIGKILL)")
+            host = lane.boot()
+            state, recovered = recover_after_latch(host)
+            note("STALL_RECOVERY " + (re.findall(r"IMPORT_OUTCOME[^\n]*", recovered) or ["(none)"])[-1][:300] + f" command={state}")
+        else:
+            SHARE.signal_server(signal.SIGCONT)
+            note("SMB_SERVER_RESUMED (SIGCONT)")
+            resumed = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=420).group(0)
+            note(f"STALL_AFTER_RESUME {resumed[:300]} totalSecondsSinceFreeze={time.monotonic() - frozen_at:.1f}")
+            state, recovered = recover_after_latch(host)
+            note("STALL_RECOVERY " + (re.findall(r"IMPORT_OUTCOME[^\n]*", recovered) or ["(none)"])[-1][:300] + f" command={state}")
+        final = verify_consistent(lane, f"after-72-{after}", [1], 2, [3])
+        check(all(sha(lane.lyric(n)) == s for n, s in before_lyrics.items()), "every album lyric still has its original bytes")
+        note(f"STALL_FINAL consistent=True lyricsPreserved=True mount={mode} after={after}")
+    finally:
+        SHARE.signal_server(signal.SIGCONT)
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path, export: Path, state: Path) -> None:
     global SHARE
     SHARE = CifsShare(export, base / "library", state)
@@ -229,7 +342,8 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path, export
     lane = prepare(bin_dir, plugin, seeder, base, "twelve" if name == "cifs-twelve" else "three")
     {"cifs-three": lambda: lane_baseline(lane, [1], 2, [3]), "cifs-twelve": lambda: lane_baseline(lane, list(range(1, 12)), 12, []),
      "cifs-sigkill-rescan": lambda: lane_sigkill_rescan(lane), "cifs-server-loss": lambda: lane_server_loss(lane),
-     "cifs-unmounted": lambda: lane_unmounted(lane), "cifs-readonly": lambda: lane_readonly(lane)}[name]()
+     "cifs-unmounted": lambda: lane_unmounted(lane), "cifs-readonly": lambda: lane_readonly(lane),
+     "cifs-72-resume": lambda: lane_72(lane, "resume"), "cifs-72-kill": lambda: lane_72(lane, "kill")}[name]()
     note(f"M23_LANE_COMPLETE {name}")
 
 

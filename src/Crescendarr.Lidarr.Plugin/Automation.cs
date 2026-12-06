@@ -259,6 +259,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
         public void Execute(CrescendarrCycleCommand message)
         {
+            // #72 latch: no cycle (no recovery, no new work) while a storage probe is still blocked.
+            if (StorageGate.Latched is { } latched)
+            {
+                CrescendarrGuard.Emit(_logger, "CYCLE_REFUSED " + latched);
+                return;
+            }
+
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
             var counters = new Dictionary<string, int>(StringComparer.Ordinal)
