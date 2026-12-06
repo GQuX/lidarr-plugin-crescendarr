@@ -168,4 +168,46 @@ The library is cloned from the stock-seeded M25 fixture (MusicBrainz ids remappe
 
 ## 9. Final release validation of the merged commit
 
-(Recorded after #90 is squash-merged: full commit SHA, workflow run URLs, artifact name and ID, DLL and ZIP SHA-256.)
+**Release commit (tag and asset target): `5a6f4e15e714cd2670d3ffe40497e4e54036192b`** (squash merge of #90, 2026-12-06).
+- **Reviewed PR head** before the merge: `c1038e8c769d1d4fa25f43fb7b79ebff85a3acca`, with all 65 checks green. It was merged with `--match-head-commit`.
+- **Merged tree** `9c34f0a0…` equals the merge of that head with the docs-only #89 and #91, which touch no file in common with #90.
+- **Code identity:** `src/`, `tests/`, `tools/` and `.github/` are byte-identical to the reviewed head.
+
+**This section is recorded by a later docs-only commit.** That commit is **not** the release commit: the tag `v0.25.0-audit-beta.2` and its asset must point at `5a6f4e1` (the commit built and validated below), not at this docs commit. The release notes at `5a6f4e1` already state that checksums and runs are recorded separately, so no release-surface file changes after validation.
+
+| Gate (all at `5a6f4e1`) | Run | Result |
+|---|---|---|
+| M25 candidate: reproducible build, IL scan, packaging; daemon lanes audit-readonly, recording-inventory (local, CIFS), package-lifecycle | [47607010056](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47607010056) | success |
+| M27 LinuxServer.io 3.1.6.5079-ls49, real SABnzbd, kernel CIFS, real plugin installer: install, restart, upgrade, rollback to published beta 1, re-upgrade, reinstall with defaults, uninstall | [47607012133](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47607012133) | success (140 `CHECK_OK`, 0 failed) |
+| M23 kernel CIFS durability (6 lanes) | [47607014222](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47607014222) | success |
+| M24 registry re-evaluation (4 lanes) | [47607016161](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47607016161) | success |
+| Native Lidarr safety characterization | [47607017988](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47607017988) | success |
+| Core (pure planner) specs | [47606991964](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47606991964) (push) | success |
+| Journal and recovery lab (disk specs) | [47606991969](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47606991969) (push), [47607020000](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47607020000) | success |
+| Inventory specs | [47606992036](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47606992036) (push), [47607021837](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47607021837) | success |
+| Running-Lidarr scale (10k / 50k / 100k / 250k tracks, 3 runs each) | [47607025884](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47607025884) | success; 250k: wall 23.2–23.5 s, DB 9.2–9.5 s, ~2,000 files probed per run |
+| Lidarr 3.2.1.5196 develop smoke (informational, non-blocking) | [47607023675](https://github.com/GQuX/lidarr-plugin-crescendarr/actions/runs/47607023675) | success |
+
+**Required results (M25 run 47607010056):**
+- `REPRODUCIBLE_DLL first=c4f1434e… second=c4f1434e…` (two clean builds, byte-identical); candidate ZIPs packaged twice, byte-identical.
+- `AUDIT_SCAN_OK no library-mutation capability found`
+- `PROCESS_SITE none`, `FPCALC_CALLERS 0`, `FPCALC_REACHABLE_FROM 0`
+- `RELEASE_SURFACE_OK no writer, process-execution or fingerprint type in the release DLL`
+- `WRITER_BUILD_REJECTED 36 violations (positive control)`; the native packager also refused the writer DLL ("audit-only build markers are missing").
+- `FOUNDATION_SCAN_OK` (fingerprint foundation, never released)
+- `M26_NATIVE_ASSET_OK net8.0.zip only pre-scanned DLL, deterministic, checksum verified`
+
+**Release artifact:** CI artifact `crescendarr-audit-beta-candidate`, id `15969089630`. The artifact ZIP's digest is `sha256:453f2ed280eb478a768d1f7b88364c5cafda19af93c85a3c1030ca638b6c43f8`.
+
+| File | SHA-256 |
+|---|---|
+| `Lidarr.Plugin.Crescendarr.dll` (release DLL, inside both beta.2 packages) | `c4f1434ea65599dee6b648179730a0437465170db8da1b09638a26f065edde16` |
+| `Crescendarr-v0.25.0-audit-beta.2.net8.0.zip` (**the release asset** for Lidarr's native installer; contains only the DLL) | `2ce2b0e4ee057d617104bdc7212fcf1ebe66d1e7b6b617ccb2f6fba5699bc4df` |
+| `crescendarr-audit-beta-0.25.0-audit-beta.2.zip` (manual bundle: DLL, README, CHANGELOG, LICENSE, notices, SHA256SUMS) | `a3edd411e81579a6aeade16f52ae42b1d75640048b668c5b6c048c61f4b95396` |
+| `crescendarr-audit-beta-0.25.0-audit-beta.3.zip` | **test-only** upgrade target for the lifecycle lanes (DLL `4ccbbceb…`); **not a release asset** |
+
+**Minimum Lidarr version:** `3.1.6.5079` (stable; the official binary or LinuxServer.io `3.1.6.5079-ls49`).
+
+**Release notes:** [`docs/release/v0.25.0-audit-beta.2.md`](../release/v0.25.0-audit-beta.2.md) as at `5a6f4e1`.
+
+**Status:** audit-only, zero process sites, ready for the owner's publication decision. **Not tagged, not published.**
