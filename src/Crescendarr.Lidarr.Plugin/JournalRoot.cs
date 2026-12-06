@@ -77,6 +77,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public static bool IsOperationId(string? value) =>
             value is { Length: 36 } && Guid.TryParseExact(value, "D", out var parsed) && parsed.ToString("D") == value;
 
+        /// <summary>The library root recorded in this instance's marker (for warnings while the plugin is disabled), or null.</summary>
+        public static string? RecordedRoot(string appData)
+        {
+            var path = MarkerPath(appData);
+            if (Disk.Probe(path) != Disk.PathState.File || !TryReadBounded(path, MaxMarkerBytes, out var text, out _) || !TryParseMarker(text!, out var marker, out _)) return null;
+            return marker!.Root;
+        }
+
         /// <summary>The journal root's state for <paramref name="root"/>, judged against the marker in <paramref name="appData"/>.</summary>
         public static JournalRootRead Read(string root, string appData) => Inspect(root, appData).Read;
 

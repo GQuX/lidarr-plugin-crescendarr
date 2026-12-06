@@ -75,11 +75,12 @@ def run(bin_dir: Path, addonly: Path, seeder: Path, image: str, base: Path) -> N
         client = [c["id"] for c in host.api("GET", "downloadclient") if c.get("name", "").startswith("Crescendarr Synthetic")]
         connect(host, 1, client, str(base / "downloads"))
         check("AUDIT_CYCLE_SUMMARY" in cycle(host), "audit beta 2 ran an audit cycle")
+
+        # 2. upgrade to the Add-only candidate: inert by default (baseline taken once Lidarr has STOPPED: audit beta 2
+        #    may still finish its own startup cycle after the explicit one)
+        host.stop()
         audit_state = tree(lane.data / "crescendarr-audit")
         library_before = files_state(library)
-
-        # 2. upgrade to the Add-only candidate: inert by default
-        host.stop()
         put(candidate, folder)
         host.start("CRESCENDARR READY")
         text = host.text().rsplit("WRITER_BUILD_READY", 1)[-1]
@@ -92,6 +93,10 @@ def run(bin_dir: Path, addonly: Path, seeder: Path, image: str, base: Path) -> N
 
         # 3. explicit configuration, approval, an interrupted add, the rollback warning, recovery
         plan = ready_plan(lane, host)          # performs the operator's release configuration (release guard)
+        downloads, library_root = (base / "downloads").resolve(), library.resolve()
+        check(not str(downloads).startswith(str(library_root) + "/") and not str(library_root).startswith(str(downloads) + "/"),
+              "the completed-download root and the library root are SEPARATE trees (as in SABnzbd deployments)")
+        check(not (library_root / "downloads").exists(), "no completed download lives inside the library root")
         addonly_settings(host)
         host.command({"name": "CrescendarrCycle", "reason": "lifecycle-propose"})
         proposals = json.loads((lane.data / "crescendarr-writer" / "proposals.json").read_text())

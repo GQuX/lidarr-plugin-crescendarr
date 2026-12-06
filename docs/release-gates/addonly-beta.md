@@ -23,9 +23,13 @@
 - the host is Linux running Lidarr **3.1.6.5079**;
 - AppData is on persistent **local** storage;
 - **Library root** is exactly one of Lidarr's root folders, reached without links;
+- the **Crescendarr data root** contains that library root folder as a strict subfolder (journal and staging live in `<data root>/crescendarr`, never inside a Lidarr root folder: the journal refuses overlapping roots);
+- AppData is on a supported persistent local filesystem: an **allowlist** of ext2/3/4, xfs, btrfs, zfs and f2fs; network, FUSE, overlay and tmpfs are refused;
 - at least one **approved download client** is selected, and only completed folders inside the **Allowed download folders** are considered.
 
-Unconfigured, the build logs `READY configured=false reason=…` and does nothing.
+Unconfigured, the build logs `READY configured=false reason=…` and does nothing. Even when disabled, the health check reads the journal root recorded in AppData and keeps the **unresolved-operation rollback warning** visible.
+
+**Separate trees:** the library root and the completed-download folders are separate trees, as in SABnzbd deployments; the lifecycle lane asserts it.
 
 **Test-only paths:**
 - writer fault points exist only on a marked disposable host;

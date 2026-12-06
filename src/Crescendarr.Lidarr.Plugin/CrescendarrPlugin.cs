@@ -146,13 +146,22 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (!s.EnableAddOnly) { why = "Add-only is not enabled (explicit operator opt-in required)"; return false; }
             if (!OperatingSystem.IsLinux()) { why = "only Linux hosts are supported"; return false; }
             if (NzbDrone.Common.EnvironmentInfo.BuildInfo.Version.ToString() != SupportedLidarr) { why = $"unsupported Lidarr version {NzbDrone.Common.EnvironmentInfo.BuildInfo.Version} (supported: {SupportedLidarr})"; return false; }
-            if (string.IsNullOrEmpty(_appData) || WriterReservation.IsNetworkFileSystem(Disk.MountIdentity(_appData)?.Split('|')[0]))
-            { why = "Lidarr's AppData must be persistent LOCAL storage"; return false; }
+            if (string.IsNullOrEmpty(_appData) || !WriterReservation.IsSupportedLocalFileSystem(Disk.MountIdentity(_appData)?.Split('|')[0]))
+            { why = "Lidarr's AppData must be on a supported persistent local filesystem (ext4, xfs, btrfs, zfs, ...)"; return false; }
             var library = s.LibraryRoot ?? string.Empty;
             if (!Path.IsPathFullyQualified(library)) { why = "the library root is not an absolute path"; return false; }
-            var full = Path.GetFullPath(library).TrimEnd('/');
-            if (Disk.Probe(full) != Disk.PathState.Directory || Disk.HasLinkInChain(full, "/")) { why = "the library root is not a reachable directory without links"; return false; }
-            if (!(_rootFolders?.Invoke() ?? Enumerable.Empty<string>()).Contains(full, StringComparer.Ordinal)) { why = "the library root must be exactly one of Lidarr's root folders"; return false; }
+            var libraryFull = Path.GetFullPath(library).TrimEnd('/');
+            if (Disk.Probe(libraryFull) != Disk.PathState.Directory || Disk.HasLinkInChain(libraryFull, "/")) { why = "the library root is not a reachable directory without links"; return false; }
+            if (!(_rootFolders?.Invoke() ?? Enumerable.Empty<string>()).Contains(libraryFull, StringComparer.Ordinal)) { why = "the library root must be exactly one of Lidarr's root folders"; return false; }
+            // Crescendarr's journal and staging live in <data root>/crescendarr: the data root CONTAINS the library root folder
+            // (strict subfolder), so its own data is never inside a Lidarr root folder (stock scans never see staged copies).
+            var data = s.DataRoot ?? string.Empty;
+            if (!Path.IsPathFullyQualified(data)) { why = "the Crescendarr data root is not an absolute path"; return false; }
+            var full = Path.GetFullPath(data).TrimEnd('/');
+            if (Disk.Probe(full) != Disk.PathState.Directory || Disk.HasLinkInChain(full, "/")) { why = "the Crescendarr data root is not a reachable directory without links"; return false; }
+            if (!Disk.IsUnder(full, libraryFull)) { why = "the library root must be a subfolder of the Crescendarr data root"; return false; }
+            if ((_rootFolders?.Invoke() ?? Enumerable.Empty<string>()).Any(r => r == full || Disk.IsUnder(r, full) || Disk.IsUnder(r, Path.Combine(full, "crescendarr"))))
+            { why = "Crescendarr's data folder (<data root>/crescendarr) must not be inside a Lidarr root folder"; return false; }
             if (!(s.ObservedClients ?? Array.Empty<int>()).Any()) { why = "no download client is approved"; return false; }
             var folders = CrescendarrSettings.ParseFolders(s.AllowedDownloadFolders);
             if (folders.Count == 0 || !folders.All(Path.IsPathFullyQualified)) { why = "no absolute allowed download folder is configured"; return false; }
@@ -189,9 +198,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public static void RequireHostConfined(string root, IRootFolderService rootFolders, IConfigService config)
         {
 #if ADDONLY_BUILD
-            // Release: the library root must be exactly one of Lidarr's root folders; the recycle bin must be set; CDH off.
-            if (!rootFolders.All().Any(f => string.Equals(Path.GetFullPath(f.Path).TrimEnd('/'), root, StringComparison.Ordinal)))
-                throw new CrescendarrGuardException("The configured library root is not one of Lidarr's root folders.");
+            // Release: the library root is one of Lidarr's root folders INSIDE the data root; the recycle bin is set; CDH off.
+            var library = Path.GetFullPath(ReleaseSettings?.LibraryRoot ?? "/").TrimEnd('/');
+            if (!rootFolders.All().Any(f => string.Equals(Path.GetFullPath(f.Path).TrimEnd('/'), library, StringComparison.Ordinal)) || !Disk.IsUnder(root, library))
+                throw new CrescendarrGuardException("The configured library root is not one of Lidarr's root folders inside the Crescendarr data root.");
             if (string.IsNullOrWhiteSpace(config.RecycleBin)) throw new CrescendarrGuardException("The stock recycle bin must be set.");
             if (config.EnableCompletedDownloadHandling)
                 throw new CrescendarrGuardException("Completed download handling must be OFF so stock never races Crescendarr.");

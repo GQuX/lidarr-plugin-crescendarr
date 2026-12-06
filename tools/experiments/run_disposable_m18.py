@@ -61,7 +61,7 @@ class Lane:
 
     @property
     def root(self) -> Path:
-        return self.base / "library" if self.release else self.base
+        return self.base   # release: the Crescendarr data root contains <base>/library (and <base>/crescendarr)
 
     @property
     def faults(self) -> Path:
@@ -153,8 +153,8 @@ def ready_plan(lane: Lane, host: Host) -> str:
 def release_configure(lane: Lane, host: Host) -> None:
     """The Add-only build's release guard: the operator's explicit configuration (default is Disabled)."""
     clients = [c["id"] for c in host.api("GET", "downloadclient") if c.get("name", "").startswith("Crescendarr Synthetic")]
-    writer_connect(host, 1, extra={"enableAddOnly": True, "libraryRoot": str(lane.base / "library"), "observedClients": clients,
-                                   "allowedDownloadFolders": str(lane.base / "downloads")})
+    writer_connect(host, 1, extra={"enableAddOnly": True, "libraryRoot": str(lane.base / "library"), "dataRoot": str(lane.base),
+                                   "observedClients": clients, "allowedDownloadFolders": str(lane.base / "downloads")})
     lane.release = True
     note(f"RELEASE_CONFIGURED clients={clients} libraryRoot={lane.base / 'library'}")
 
