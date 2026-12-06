@@ -446,13 +446,20 @@ def lane_72m(lane: Lane, boundary: str, after: str) -> None:
             host = lane.boot()
         elif after == "journal":
             journal = lane.base / "crescendarr"
+            # Only an outcome produced AFTER the journal became inaccessible is judged (at before-finish the operation may
+            # already have completed, honestly, before this point).
+            finished_before = re.findall(r"IMPORT_OUTCOME[^\n]*", host.text()[start:])
             os.chmod(journal, 0)
+            mark = len(host.text())
             note("MATRIX_JOURNAL journal folder made inaccessible (mode 000) during the stall")
             SHARE.signal_server(signal.SIGCONT)
             note("SMB_SERVER_RESUMED")
-            outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=420).group(0)
-            note("MATRIX_JOURNAL_OUTCOME " + outcome[:300])
-            check("outcome=Completed" not in outcome, "with the journal inaccessible, the operation did NOT report Completed")
+            if finished_before:
+                note("MATRIX_JOURNAL_OUTCOME (finished before the journal became inaccessible) " + finished_before[-1][:240])
+            else:
+                outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=mark, deadline=420).group(0)
+                note("MATRIX_JOURNAL_OUTCOME " + outcome[:300])
+                check("outcome=Completed" not in outcome, "with the journal inaccessible, the operation did NOT report Completed")
             time.sleep(5)
             os.chmod(journal, 0o755)
             note("MATRIX_JOURNAL journal folder accessible again")
