@@ -1035,13 +1035,21 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (store.Blocks) return new List<string> { "journal-store-" + store.Status.ToString().ToLowerInvariant() };
             foreach (var opRoot in store.Operations)
             {
-                var operation = Path.Combine(opRoot, "operation.json");
-                if (!File.Exists(operation) || JsonDocument.Parse(File.ReadAllText(operation)).RootElement.GetProperty("albumId").GetInt32() != albumId) continue;
-                var outcome = Path.Combine(opRoot, "outcome.json");
-                // M19: an operator RESOLUTION releases the album block (it is not import completion or settlement).
-                var finished = (File.Exists(outcome) && JsonDocument.Parse(File.ReadAllText(outcome)).RootElement.GetProperty("outcome").GetString() is Completed or Abandoned) ||
-                    File.Exists(Path.Combine(opRoot, "resolution.json"));
-                if (!finished) result.Add(Path.GetFileName(opRoot));
+                try
+                {
+                    var operation = Path.Combine(opRoot, "operation.json");
+                    if (!File.Exists(operation) || JsonDocument.Parse(File.ReadAllText(operation)).RootElement.GetProperty("albumId").GetInt32() != albumId) continue;
+                    var outcome = Path.Combine(opRoot, "outcome.json");
+                    // M19: an operator RESOLUTION releases the album block (it is not import completion or settlement).
+                    var finished = (File.Exists(outcome) && JsonDocument.Parse(File.ReadAllText(outcome)).RootElement.GetProperty("outcome").GetString() is Completed or Abandoned) ||
+                        File.Exists(Path.Combine(opRoot, "resolution.json"));
+                    if (!finished) result.Add(Path.GetFileName(opRoot));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or InvalidOperationException)
+                {
+                    // W1: an operation whose record cannot be read may belong to ANY album: block them all.
+                    return new List<string> { "operation-unreadable-" + Path.GetFileName(opRoot) };
+                }
             }
 
             return result;

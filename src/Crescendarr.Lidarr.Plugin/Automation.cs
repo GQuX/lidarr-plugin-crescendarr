@@ -238,7 +238,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     $"Crescendarr: journal store {store.Status}: {store.Why}. Every writer action is blocked until an operator verifies the library.");
             var blocked = store.Operations
                 .Select(d => (Id: Path.GetFileName(d), State: CrescendarrImportExecutor.OperationState(d)))
-                .Where(o => o.State is "RequiresReview" or "OperatorApprovalRequired" or "Active" or "StorageUnavailable")
+                .Where(o => o.State is "RequiresReview" or "OperatorApprovalRequired" or "Active" or "StorageUnavailable" or "Unreadable")
                 .Select(o => $"{o.Id} ({o.State})").ToList();
             if (blocked.Count > 0)
                 return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Error, HealthCheckReason.ServerNotification,

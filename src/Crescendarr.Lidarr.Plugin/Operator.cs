@@ -241,6 +241,20 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// <summary>Durable state of one operation as an operator sees it.</summary>
         internal static string OperationState(string opRoot)
         {
+            // W1: a corrupt or unreadable operation record is its own state ("Unreadable"), which blocks; it is never
+            // skipped and never crashes the caller.
+            try
+            {
+                return OperationStateUnchecked(opRoot);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or KeyNotFoundException or InvalidOperationException)
+            {
+                return "Unreadable";
+            }
+        }
+
+        private static string OperationStateUnchecked(string opRoot)
+        {
             if (File.Exists(Path.Combine(opRoot, "resolution.json"))) return "Resolved";
             var outcome = Path.Combine(opRoot, "outcome.json");
             if (File.Exists(outcome)) return JsonDocument.Parse(File.ReadAllText(outcome)).RootElement.GetProperty("outcome").GetString();
