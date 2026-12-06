@@ -108,13 +108,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly NzbDrone.Core.Notifications.INotificationFactory _notifications;
         private readonly IAppFolderInfo _appFolder;
         private readonly NzbDrone.Core.History.IHistoryService _history;
+        private readonly IManageCommandQueue _commandQueue;
         private readonly Logger _logger;
 
         public CrescendarrImportExecutor(HostAdapter adapter, IRootFolderService rootFolders, IConfigService config, IImportApprovedTracks importer,
             IBuildFileNames fileNames, IArtistService artists, IAlbumService albums, IReleaseService releases, ITrackService tracks,
             ITrackRepository trackRepository, IAlbumRepository albumRepository, IMediaFileService mediaFiles, IExtraFileService<LyricFile> lyrics,
-            NzbDrone.Core.Notifications.INotificationFactory notifications, IAppFolderInfo appFolder, NzbDrone.Core.History.IHistoryService history, Logger logger)
+            NzbDrone.Core.Notifications.INotificationFactory notifications, IAppFolderInfo appFolder, NzbDrone.Core.History.IHistoryService history,
+            IManageCommandQueue commandQueue, Logger logger)
         {
+            _commandQueue = commandQueue;
             _history = history;
             _appFolder = appFolder;
             _notifications = notifications;
@@ -147,7 +150,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return;
             }
 
+#if ADDONLY_BUILD
+            var outcome = RunImport(message.DownloadId, message.PlanId, addOnly: true);
+#else
             var outcome = RunImport(message.DownloadId, message.PlanId, message.AddOnly);
+#endif
             if (outcome != Completed && outcome != Refused) throw new CommandFailedException($"Crescendarr import ended {outcome}.");
         }
 
@@ -157,6 +164,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// </summary>
         private string RunImport(string downloadId, string planId, bool addOnly = false)
         {
+#if ADDONLY_BUILD
+            addOnly = true;
+#endif
             // #72 latch: never start an operation while an earlier storage probe is still blocked in the kernel.
             if (StorageGate.Latched is { } latched)
             {
@@ -653,6 +663,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         break;
                     case RecoveryAction.InvokeNativeUpgrade:
                     {
+#if ADDONLY_BUILD
+                        return Review($"track {trackId} would be REPLACED: this build cannot replace tracks");
+#else
                         if (context.AddOnly)
                             return Review($"add-only operation: track {trackId} would be REPLACED; an Add-only operation (or its recovery) never upgrades");
                         if (!context.StagedDecisionByTrack.ContainsKey(trackId) && context.LoadStagedDecisions != null && !context.LoadStagedDecisions())
@@ -672,6 +685,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         CrescendarrGuard.Emit(_logger, $"NATIVE_IMPORT kind=upgrade track={trackId} results=[{Results(results)}]");
                         Faults.Point(_logger, context.Root, "after-native-" + nativeCount);
                         break;
+#endif
                     }
 
                     case RecoveryAction.InvokeNativeAdd:
@@ -1014,7 +1028,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 !Disk.HasLinkInChain(context.Staging, context.Root))
                 Directory.Delete(context.Staging, recursive: true);
             // M19: entering review triggers the protective lyric salvage (lyric-only, no overwrite, verified rows only).
-            if (outcome == RequiresReview) RunSalvage(context);
+#if !ADDONLY_BUILD
+            if (outcome == RequiresReview) RunSalvage(context);   // rewrites existing lyric files: not in the Add-only build
+#endif
             if (outcome is RequiresReview or OperatorApprovalRequired or StorageUnavailable) WriteSummary(context, outcome, detail);
 
             // OperatorApprovalRequired and StorageUnavailable are not terminal (the album stays blocked; recovery re-evaluates).

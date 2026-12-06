@@ -14,7 +14,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 {
     public sealed partial class CrescendarrImportExecutor
     {
+#if ADDONLY_BUILD
+        // register-placed and link-placed-row act on the NEWLY placed file of an interrupted add; salvage rewrites existing lyrics.
+        private static readonly string[] OperatorActions = { "register-placed", "link-placed-row", "resolve" };
+#else
         private static readonly string[] OperatorActions = { "register-placed", "link-placed-row", "salvage-lyrics", "resolve" };
+#endif
 
         private sealed class Proposal
         {
@@ -159,12 +164,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     return;
                 }
 
+#if !ADDONLY_BUILD
                 case "salvage-lyrics":
                     RunSalvage(context);
                     WriteSummary(context, OperationState(context.OperationRoot), null);
                     CrescendarrGuard.Emit(_logger, $"APPROVAL_APPLIED op={context.OperationId} action={action} salvaged=[{string.Join(",", context.Salvaged)}]");
                     Audit(context, $"APPLIED action={action} salvaged={string.Join(",", context.Salvaged)}");
                     return;
+#endif
                 case "resolve":
                     Disk.WriteDurable(Path.Combine(context.OperationRoot, "resolution.json"), JsonSerializer.Serialize(new
                     {

@@ -115,7 +115,14 @@ internal static class Program
 
     public static int Main(string[] args)
     {
-        if (args.Length != 1) { Console.Error.WriteLine("usage: audit-scan <dll>"); return 2; }
+        if (args.Length == 2 && args[1] == "--profile=addonly")
+        {
+            using var addOnlyStream = File.OpenRead(args[0]);
+            using var addOnlyPe = new PEReader(addOnlyStream);
+            return ScanAddOnly(addOnlyPe.GetMetadataReader(), addOnlyPe);
+        }
+
+        if (args.Length != 1) { Console.Error.WriteLine("usage: audit-scan <dll> [--profile=addonly]"); return 2; }
         using var stream = File.OpenRead(args[0]);
         using var pe = new PEReader(stream);
         var md = pe.GetMetadataReader();
@@ -195,6 +202,136 @@ internal static class Program
     }
 
     private sealed record Instruction(OpCode Op, string Callee, bool HasThis, int Parameters, int? PreviousInt);
+
+    // ------------------------------------------------------------------------------------------------------------------
+    // Profile "addonly" (docs/architecture/addonly-release-boundary.md): the guarded manual Add-only WRITER build. It is a
+    // writer, so the audit rules above do not apply; instead its capability is pinned mechanically. The full experimental
+    // writer DLL must FAIL this profile (positive control).
+    private const string ImportSite = "NzbDrone.Core.MediaFiles.TrackImport.IImportApprovedTracks::Import";
+    private const string Executor = "NzbDrone.Core.Plugins.Crescendarr.CrescendarrImportExecutor";
+
+    private static readonly (string Type, string Member)[] AddOnlyForbiddenHostMembers =
+    {
+        ("NzbDrone.Core.MediaFiles.IRecycleBinProvider", "*"), ("NzbDrone.Core.MediaFiles.RecycleBinProvider", "*"),
+        ("NzbDrone.Core.MediaFiles.IMediaFileService", "Delete"), ("NzbDrone.Core.MediaFiles.IDeleteMediaFiles", "*"),
+        ("NzbDrone.Core.MediaFiles.IUpgradeMediaFiles", "*"), ("NzbDrone.Core.MediaFiles.IMediaFileTableCleanupService", "*"),
+        ("NzbDrone.Core.Download.IDownloadClient", "RemoveItem"), ("NzbDrone.Core.Download.IDownloadClient", "MarkItemAsImported"),
+        ("NzbDrone.Core.Download.ICompletedDownloadService", "*"),
+    };
+
+    private static bool IsIntConstant(OpCode op) =>
+        op == OpCodes.Ldc_I4_0 || op == OpCodes.Ldc_I4_1 || op == OpCodes.Ldc_I4_2 || op == OpCodes.Ldc_I4_3 || op == OpCodes.Ldc_I4_S || op == OpCodes.Ldc_I4;
+
+    /// <summary>Every IL instruction (opcode, and callee for method operands), for argument-sequence checks.</summary>
+    private static IEnumerable<(OpCode Op, string Callee)> AllOps(MetadataReader md, MethodBodyBlock body)
+    {
+        var reader = body.GetILReader();
+        while (reader.RemainingBytes > 0)
+        {
+            short value = reader.ReadByte();
+            if (value == 0xFE) value = unchecked((short)(0xFE00 | reader.ReadByte()));
+            if (!OpCodesByValue.TryGetValue(value, out var op)) yield break;
+            string callee = null;
+            switch (op.OperandType)
+            {
+                case OperandType.InlineNone: break;
+                case OperandType.ShortInlineBrTarget:
+                case OperandType.ShortInlineVar:
+                case OperandType.ShortInlineI: reader.ReadByte(); break;
+                case OperandType.InlineVar: reader.ReadInt16(); break;
+                case OperandType.InlineI8:
+                case OperandType.InlineR: reader.ReadInt64(); break;
+                case OperandType.InlineSwitch:
+                    var count = reader.ReadInt32();
+                    for (var i = 0; i < count; i++) reader.ReadInt32();
+                    break;
+                case OperandType.InlineMethod:
+                    callee = MethodName(md, MetadataTokens.EntityHandle(reader.ReadInt32()));
+                    break;
+                default:
+                    reader.ReadInt32();
+                    break;
+            }
+
+            yield return (op, callee);
+        }
+    }
+
+    private static int ScanAddOnly(MetadataReader md, PEReader pe)
+    {
+        var violations = new List<string>();
+        foreach (var typeHandle in md.TypeDefinitions)
+        {
+            var type = md.GetTypeDefinition(typeHandle);
+            var name = md.GetString(type.Name);
+            if (name == "CrescendarrImportCommand" && type.GetProperties().Any(h => md.GetString(md.GetPropertyDefinition(h).Name) == "AddOnly"))
+                violations.Add("CrescendarrImportCommand defines an AddOnly parameter (the Add-only build has no parameter path)");
+            if (name == "CrescendarrMode" && type.GetFields().Any(h => md.GetString(md.GetFieldDefinition(h).Name) == "GuardedAuto"))
+                violations.Add("CrescendarrMode defines GuardedAuto (automatic imports)");
+        }
+
+        foreach (var handle in md.MemberReferences)
+        {
+            var member = md.GetMemberReference(handle);
+            var owner = ParentName(md, member.Parent);
+            var name = md.GetString(member.Name);
+            if (AddOnlyForbiddenHostMembers.Any(f => f.Type == owner && (f.Member == "*" || f.Member == name)))
+                violations.Add($"references {owner}::{name} (replace, recycle, delete or settle)");
+        }
+
+        // The two allowed native import sites: the Add-only addition step and the operator's register-placed recovery of an
+        // interrupted ADD (it registers the newly placed file). Both must pass replaceExisting as a constant false.
+        var allowedImportCallers = new[] { Executor + "::RunJournal", Executor + "::RegisterPlaced" };
+        var importCallers = new List<string>();
+        var importSites = 0;
+        var runImportSites = 0;
+        var recoverSites = 0;
+        var salvageSites = 0;
+        foreach (var typeHandle in md.TypeDefinitions)
+        {
+            var type = md.GetTypeDefinition(typeHandle);
+            var typeName = OuterTypeName(md, typeHandle);
+            foreach (var methodHandle in type.GetMethods())
+            {
+                var method = md.GetMethodDefinition(methodHandle);
+                if (method.RelativeVirtualAddress == 0) continue;
+                var caller = typeName + "::" + LogicalMethodName(md.GetString(method.Name));
+                var all = AllOps(md, pe.GetMethodBody(method.RelativeVirtualAddress)).ToList();
+                for (var i = 0; i < all.Count; i++)
+                {
+                    var callee = all[i].Callee;
+                    if (callee == null) continue;
+                    if (callee == ImportSite)
+                    {
+                        importSites++;
+                        importCallers.Add(caller);
+                        // Import(decisions, replaceExisting, downloadClientItem, importMode): the three arguments after the list are
+                        // pushed immediately before the call: ldc.i4.0 (false), ldnull, then the ImportMode constant.
+                        var falseThenNull = i >= 3 && all[i - 3].Op == OpCodes.Ldc_I4_0 && all[i - 2].Op == OpCodes.Ldnull && IsIntConstant(all[i - 1].Op);
+                        Console.WriteLine($"IMPORT_SITE {caller} replaceExisting={(falseThenNull ? "false" : "NOT-PROVEN-FALSE")}");
+                        if (!falseThenNull) violations.Add($"{caller} calls Import without a constant replaceExisting=false");
+                        if (!allowedImportCallers.Contains(caller)) violations.Add($"{caller} calls Import (only the Add-only addition and register-placed may)");
+                    }
+
+                    if (callee == Executor + "::RunImport") runImportSites++;
+                    if (callee == Executor + "::RecoverOne") recoverSites++;
+                    if (callee == Executor + "::RunSalvage") salvageSites++;
+                    if (callee == "NzbDrone.Core.Plugins.Crescendarr.CrescendarrImportCommand::.ctor" && !caller.EndsWith("::WriteProposalsAndApprove", StringComparison.Ordinal))
+                        violations.Add($"{caller} constructs CrescendarrImportCommand (only the operator approval may queue an import)");
+                }
+            }
+        }
+
+        Console.WriteLine($"ADDONLY_COUNTS importSites={importSites} runImportSites={runImportSites} recoverSites={recoverSites} salvageSites={salvageSites}");
+        if (importSites != 2 || importCallers.Distinct().Count() != 2)
+            violations.Add($"{importSites} native Import call sites [{string.Join(", ", importCallers)}] (exactly the Add-only addition and register-placed, once each)");
+        if (runImportSites != 1) violations.Add($"{runImportSites} RunImport call sites (only the explicit import command; never the cycle)");
+        if (recoverSites != 1) violations.Add($"{recoverSites} RecoverOne call sites (only the explicit recovery command; never the cycle)");
+        if (salvageSites != 0) violations.Add($"{salvageSites} RunSalvage call sites (lyric salvage rewrites existing lyrics)");
+        foreach (var v in violations) Console.WriteLine("VIOLATION " + v);
+        Console.WriteLine(violations.Count == 0 ? "ADDONLY_SCAN_OK replace=impossible recycle=impossible automatic=impossible" : $"ADDONLY_SCAN_FAILED {violations.Count} violation(s)");
+        return violations.Count == 0 ? 0 : 1;
+    }
 
     private static void ScanProcessAndNative(MetadataReader md, PEReader pe, List<string> violations)
     {

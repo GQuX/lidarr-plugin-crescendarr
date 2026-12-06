@@ -34,11 +34,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public string DownloadId { get; set; } = string.Empty;
         public string PlanId { get; set; } = string.Empty;
 
+#if !ADDONLY_BUILD
         /// <summary>
         /// Guarded manual Add-only (design docs/architecture/writer-guarded-manual-addonly.md): import ONLY the missing tracks
         /// of the explicitly approved plan; never replace, never recycle. Requires the stock settings pre-flight to pass.
+        /// In the Add-only build this parameter does not exist: Add-only is the only behaviour.
         /// </summary>
         public bool AddOnly { get; set; }
+#endif
         public override bool RequiresDiskAccess => true;
         public override bool SendUpdatesToClient => true;
         public override bool UpdateScheduledTask => false;
@@ -177,6 +180,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             var clients = _clients.DownloadHandlingEnabled().Count(c => c is UsenetBlackhole && c.Definition.Name == CrescendarrGuard.ClientName);
+#if ADDONLY_BUILD
+            CrescendarrGuard.Emit(_logger, "WRITER_BUILD_READY flavor=\"guarded manual Add-only\" replace=impossible recycle=impossible automatic=impossible");
+#endif
             CrescendarrGuard.Emit(_logger, $"READY root={root} cdh={_config.EnableCompletedDownloadHandling} syntheticClients={clients} " +
                 $"assembly={typeof(CrescendarrStartup).Assembly.GetName().Name}");
         }

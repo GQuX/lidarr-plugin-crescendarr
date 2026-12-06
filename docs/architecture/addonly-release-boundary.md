@@ -63,3 +63,23 @@ The scanner gains a profile with an explicit allow-list. The release DLL must pa
 - An operator surface (`addonly-operator-surface.md`).
 - The `addonly` scanner profile with positive control.
 - A new release-gate document analogous to the audit beta's.
+
+## 6. Implementation status (draft, disposable builds only)
+
+- **Flavor:** `-p:CrescendarrAddOnlyBuild=true` (`ADDONLY_BUILD`) compiles out the following; the startup line reads `WRITER_BUILD_READY flavor="guarded manual Add-only"`.
+  - the `AddOnly` parameter;
+  - `GuardedAuto`;
+  - the upgrade step;
+  - the cycle's automatic recovery and import;
+  - `salvage-lyrics`, including the automatic salvage on review.
+- **Deviation from §2:** the cycle **stays** in the flavor, read-only. It observes, writes the proposals and queues an import only for a typed approval code. `link-placed-row` stays as well: it acts on the newly placed file of an interrupted add.
+- **Scanner `--profile=addonly`:**
+  - exactly two native `Import` sites, the Add-only addition step and `register-placed`, both proven to pass `replaceExisting` as a constant `false`;
+  - one `RunImport` site and one `RecoverOne` site, so neither is reachable from the cycle;
+  - no `RunSalvage` site;
+  - no `AddOnly` parameter and no `GuardedAuto`;
+  - no recycle, delete or settle members;
+  - `CrescendarrImportCommand` constructed only by the approval path.
+- **Local results:** the flavor passes (`ADDONLY_SCAN_OK`); the full writer is rejected with 6 violations; the audit profile rejects the flavor (it is a writer).
+- **Finding:** the full writer's **upgrade** call also passes `replaceExisting=false`, so the constant is necessary but **not sufficient**. In the flavor, replacement is impossible because no upgrade path exists and because "the track is still missing" is re-validated immediately before every native add.
+- **CI:** `.github/workflows/addonly-build.yml` builds the flavor twice (byte-identical), scans it with the positive control, and runs every Add-only daemon lane plus `three-addonly-approval` (the operator surface and the injection tests) **with the flavor DLL**.

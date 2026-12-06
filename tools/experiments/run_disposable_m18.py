@@ -41,7 +41,7 @@ from run_disposable_m17 import (Failure, Host, check, configure_and_seed, db_sta
 
 LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan", "three-alias", "three-lyric-negatives",
          "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced", "three-journal-admission", "three-addonly", "three-addonly-history-ambiguous", "three-addonly-config-change",
-         "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade")
+         "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval")
 GOOD = "Crescendarr Synthetic Album [good]"
 MP3_256, FLAC = 3, 6
 
@@ -986,6 +986,87 @@ def lane_addonly_never_upgrade(lane: Lane) -> None:
         host.stop()
 
 
+def writer_connect(host: Host, mode: int, approve: str = "") -> dict:
+    existing = [n for n in host.api("GET", "notification") if n.get("implementation") == "CrescendarrConnect"]
+    resource = existing[0] if existing else [s for s in host.api("GET", "notification/schema") if s.get("implementation") == "CrescendarrConnect"][0]
+    for f in resource["fields"]:
+        if f["name"] == "mode":
+            f["value"] = mode
+        if f["name"] == "approveCode":
+            f["value"] = approve
+    resource.update({"name": "Crescendarr", "onHealthIssue": False, "tags": resource.get("tags") or []})
+    if existing:
+        return host.api("PUT", f"notification/{resource['id']}", resource)
+    return host.api("POST", "notification", resource)
+
+
+def lane_addonly_approval(lane: Lane) -> None:
+    """The guarded manual Add-only BUILD (CrescendarrAddOnlyBuild) and its operator surface on the real daemon: a read-only
+    cycle proposes; the health message shows what would be added, untouched and excluded, with a code; the code typed into
+    the Connect settings queues exactly that plan's Add-only import; codes work once; injected commands cannot widen it."""
+    host = lane.boot()
+    try:
+        check("WRITER_BUILD_READY flavor=\"guarded manual Add-only\"" in host.text(), "the daemon runs the Add-only BUILD (not a parameter)")
+        plan = ready_plan(lane, host)
+        addonly_settings(host)
+        library = lane.base / "library"
+        writer_connect(host, 1)
+        try:
+            writer_connect(host, 2)
+            check(False, "GuardedAuto (automatic imports) must not be accepted by the Add-only build")
+        except Failure as error:
+            note("ADDONLY_GUARDEDAUTO_REJECTED " + str(error)[:200])
+        start = len(host.text())
+        host.command({"name": "CrescendarrCycle", "reason": "approval-lane"})
+        check("NATIVE_IMPORT" not in host.text()[start:] and "OPERATION_PUBLISHED" not in host.text()[start:], "the cycle is read-only: it proposes, it never imports")
+        proposals = json.loads((lane.data / "crescendarr-writer" / "proposals.json").read_text())
+        note(f"ADDONLY_PROPOSALS {json.dumps(proposals)[:600]}")
+        check(len(proposals) == 1 and any(a.startswith("3 ") for a in proposals[0]["Add"]), "one proposal: add missing track 3")
+        check(any(u.startswith("1 ") for u in proposals[0]["Untouched"]) and any(u.startswith("1 ") for u in proposals[0]["UpgradesExcluded"]),
+              "track 1 is listed as untouched, and its upgrade as excluded")
+        code = proposals[0]["Code"]
+        host.command({"name": "CheckHealth"})
+        health = [h.get("message", "") for h in host.api("GET", "health")]
+        note(f"ADDONLY_HEALTH {[m[:400] for m in health if 'Add-only' in m]}")
+        check(any(code in m and "can ADD" in m and "upgrades excluded" in m for m in health), "the health message shows the code and what would be added, untouched and excluded")
+        before = files_state(library)
+
+        writer_connect(host, 1, "ABCDEF" if code != "ABCDEF" else "123456")
+        start = len(host.text())
+        host.command({"name": "CrescendarrCycle", "reason": "stale-code"})
+        check("APPROVAL_CODE_STALE" in host.text()[start:] and files_state(library) == before, "a code that matches no current proposal does nothing")
+
+        writer_connect(host, 1, code)
+        start = len(host.text())
+        host.command({"name": "CrescendarrCycle", "reason": "approve"})
+        check("APPROVAL_ACCEPTED code=" + code in host.text()[start:], "the typed code was accepted and queued the import")
+        outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=300).group(0)
+        note("ADDONLY_APPROVED " + outcome[:240])
+        check("outcome=Completed" in outcome, "the approved Add-only import completed")
+        album_untouched(lane, "approved")
+        check(lane.view("approved")[3]["trackFileId"] > 0, "track 3 was added")
+
+        start = len(host.text())
+        host.command({"name": "CrescendarrCycle", "reason": "replay"})
+        text = host.text()[start:]
+        check(("APPROVAL_CODE_ALREADY_USED" in text or "APPROVAL_CODE_STALE" in text) and "OPERATION_PUBLISHED" not in text, "a code works once")
+
+        # Injection attempts against the Add-only BUILD.
+        op = lane.op_root().name
+        allowed, token, line = propose(host, op, "salvage-lyrics")
+        check(not allowed, "salvage-lyrics (rewrites existing lyrics) does not exist in the Add-only build")
+        fresh = plan_until_completed(host, GOOD)
+        start = len(host.text())
+        host.command({"name": "CrescendarrImport", "downloadId": field(fresh, "download"), "planId": field(fresh, "planId") or "none", "addOnly": False, "replaceExisting": True})
+        text = host.text()[start:]
+        note("ADDONLY_INJECTION " + (re.findall(r"IMPORT_REFUSED[^\n]*", text) or ["(none)"])[-1][:300])
+        check("NATIVE_IMPORT" not in text and "kind=upgrade" not in host.text(), "an injected full import (addOnly=false, replaceExisting=true) for an upgrade-only plan replaces nothing")
+        album_untouched(lane, "after-injection")
+        note("ADDONLY_APPROVAL_LANE_COMPLETE")
+    finally:
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> None:
     fixture = "twelve" if name.startswith("twelve") else "three-second-album" if name in ("three-addonly-partial", "three-addonly-recovery") else "three"
     lane = prepare(bin_dir, plugin, seeder, base, fixture)
@@ -1007,6 +1088,7 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "three-addonly-partial": lambda: lane_addonly_partial(lane),
         "three-addonly-recovery": lambda: lane_addonly_recovery(lane),
         "three-addonly-never-upgrade": lambda: lane_addonly_never_upgrade(lane),
+        "three-addonly-approval": lambda: lane_addonly_approval(lane),
     }[name]()
     note(f"M18_LANE_COMPLETE {name}")
 
