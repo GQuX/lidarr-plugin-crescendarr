@@ -69,12 +69,15 @@ public sealed record InventoryInput(
     ImmutableArray<CatalogFile> Files,
     IReadOnlyDictionary<int, Availability> FileAvailability,
     IReadOnlyDictionary<int, AudioEvidence>? FileEvidence = null,
-    IReadOnlyDictionary<int, AudioIdentityResult>? FileIdentity = null);
+    IReadOnlyDictionary<int, AudioIdentityResult>? FileIdentity = null,
+    IReadOnlyDictionary<int, DateTime>? AvailabilityObservedUtc = null,
+    DateTime? ObservationRunUtc = null);
 
 public sealed record CopyView(
     int TrackFileId, int AlbumId, string Path, long Size, string QualityName, ReleaseCategory Category, bool AlbumMonitored,
     Availability Availability, AudioEvidence Evidence, int LinkedTracks, bool MultiRecordingFile, bool HasLyric, string Role, string? Note,
-    AudioIdentityState IdentityState = AudioIdentityState.NotInspected, ImmutableArray<string> IdentityReasons = default);
+    AudioIdentityState IdentityState = AudioIdentityState.NotInspected, ImmutableArray<string> IdentityReasons = default,
+    DateTime? AvailabilityObservedUtc = null);
 
 public sealed record AppearanceView(int TrackId, int AlbumId, ReleaseCategory Category, bool AlbumMonitored, bool OnMonitoredRelease, int Medium, int Position, string Title, int DurationMs, int TrackFileId);
 
@@ -161,6 +164,15 @@ public static class RecordingInventory
             var copyFiles = g.Where(t => t.TrackFileId > 0).Select(t => t.TrackFileId).Distinct().Where(files.ContainsKey).Select(id => files[id]).OrderBy(f => f.TrackFileId).ToList();
             var onlyRelease = g.Select(t => t.AlbumId).Distinct().Count() == 1;
             var (decision, preferred, reasons, lyricOnly) = Choose(copyFiles, albums, input.FileAvailability, evidence, fileKeys, quality, onlyRelease, identity);
+            // Beta 2 rotation: a decision that relies on availability observed in an EARLIER run says so, with the date.
+            if (decision == GroupDecision.Decided && input.ObservationRunUtc is { } runUtc && input.AvailabilityObservedUtc != null)
+            {
+                var earlier = copyFiles.Select(f => input.AvailabilityObservedUtc.TryGetValue(f.TrackFileId, out var at) ? at : (DateTime?)null)
+                    .Where(at => at != null && at < runUtc).Select(at => at!.Value).ToList();
+                if (earlier.Count > 0)
+                    reasons = reasons.Add($"availability of {earlier.Count} cop{(earlier.Count == 1 ? "y" : "ies")} observed in an earlier run (oldest {earlier.Min():yyyy-MM-dd}); recheck before acting");
+            }
+
             preferredByKey[g.Key] = (decision, preferred);
 
             var copies = copyFiles.Select(f =>
@@ -176,7 +188,8 @@ public static class RecordingInventory
                 var id = identity.TryGetValue(f.TrackFileId, out var found) ? found : AudioIdentityResult.NotInspected;
                 var view = new CopyView(f.TrackFileId, f.AlbumId, f.Path, f.Size, f.QualityName, Category(albums, f.AlbumId),
                     albums.TryGetValue(f.AlbumId, out var al) && al.Monitored, availability, evidence.TryGetValue(f.TrackFileId, out var ev) ? ev : AudioEvidence.NotRead,
-                    linkedCount, multi, f.HasLyric, role, note, id.State, id.Reasons);
+                    linkedCount, multi, f.HasLyric, role, note, id.State, id.Reasons,
+                    input.AvailabilityObservedUtc != null && input.AvailabilityObservedUtc.TryGetValue(f.TrackFileId, out var seen) ? seen : null);
                 if (preferred != null) preferredOf[f.TrackFileId] = preferred.TrackFileId;
                 copyRoles[f.TrackFileId] = view;
                 return view;
@@ -310,6 +323,8 @@ public static class RecordingInventory
             ["fullyContainedEditions"] = overlaps.Count(o => o.AContainedInB || o.BContainedInA),
             ["versionNeighbourSets"] = neighbours.Count,
             ["actionEligible"] = 0,
+            ["copiesAvailabilityFromEarlierRuns"] = input.ObservationRunUtc is { } run
+                ? copyRoles.Values.Count(c => c.AvailabilityObservedUtc is { } at && at < run) : 0,
             ["copiesInspected"] = copyRoles.Values.Count(c => c.IdentityState != AudioIdentityState.NotInspected),
             ["copiesVerified"] = copyRoles.Values.Count(c => c.IdentityState == AudioIdentityState.Agrees),
             ["copiesIncomplete"] = copyRoles.Values.Count(c => c.IdentityState == AudioIdentityState.Incomplete),

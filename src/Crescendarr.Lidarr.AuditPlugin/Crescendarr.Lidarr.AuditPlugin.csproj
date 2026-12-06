@@ -16,7 +16,7 @@
     <NoWarn>$(NoWarn);CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625;CA1031;CA1062;CA1303;CA1305;CA1307;CA1309;CA1310;CA1822;CA1848;CA2254;CA1716;CA1720</NoWarn>
     <!-- Reproducible identity: same inputs => byte-identical DLL (verified twice in CI). -->
     <CrescendarrVersion Condition="'$(CrescendarrVersion)' == ''">0.25.0</CrescendarrVersion>
-    <CrescendarrChannel Condition="'$(CrescendarrChannel)' == ''">audit-beta.1</CrescendarrChannel>
+    <CrescendarrChannel Condition="'$(CrescendarrChannel)' == ''">audit-beta.2</CrescendarrChannel>
     <CrescendarrCommit Condition="'$(CrescendarrCommit)' == ''">unknown</CrescendarrCommit>
     <Version>$(CrescendarrVersion)</Version>
     <AssemblyVersion>$(CrescendarrVersion).0</AssemblyVersion>
@@ -31,6 +31,14 @@
     <Product>Crescendarr audit-only beta</Product>
     <Description>Read-only Lidarr plugin: previews per-track upgrades for completed downloads. It never writes library audio, lyrics or track links.</Description>
   </PropertyGroup>
+  <!-- Beta 2 (decision D2): the RELEASE artifact contains NO fingerprint foundation: no fpcalc runner, no process-isolation
+       types, no slot store, stager or orchestrator, and therefore no process-execution site at all. The sources stay in
+       this folder for research and are still compiled by the spec programs (which link them directly) and by
+       -p:CrescendarrFingerprintFoundation=true builds, which CI scans separately. Names of files that are not on this
+       branch yet are listed so a later merge cannot slip them into a release build. -->
+  <ItemGroup Condition="'$(CrescendarrFingerprintFoundation)' != 'true'">
+    <Compile Remove="FpcalcIsolation.cs;FpcalcRunner.cs;FileSlotStore.cs;SlotRecovery.cs;AudioStager.cs;FingerprintScanOrchestrator.cs" />
+  </ItemGroup>
   <Target Name="RejectUnconfiguredAuditBuild" BeforeTargets="ResolveReferences">
     <Error Condition="'$(LidarrBinDir)' == ''" Text="Set -p:LidarrBinDir=/ABSOLUTE/PATH/TO/THE/PINNED/LIDARR/BIN (official v3.1.6.5079)" />
   </Target>

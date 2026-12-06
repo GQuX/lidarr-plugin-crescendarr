@@ -58,9 +58,9 @@ jobs:
             dotnet build src/Crescendarr.Lidarr.AuditPlugin/Crescendarr.Lidarr.AuditPlugin.csproj -c Release --nologo --output "$1" \
               -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}" -p:CrescendarrCommit="$commit" -p:CrescendarrChannel="$2"
           }
-          build "${RUNNER_TEMP}/audit-a" audit-beta.1
-          build "${RUNNER_TEMP}/audit-b" audit-beta.1
-          build "${RUNNER_TEMP}/audit-next" audit-beta.2
+          build "${RUNNER_TEMP}/audit-a" audit-beta.2
+          build "${RUNNER_TEMP}/audit-b" audit-beta.2
+          build "${RUNNER_TEMP}/audit-next" audit-beta.3
           a=$(sha256sum "${RUNNER_TEMP}/audit-a/Lidarr.Plugin.Crescendarr.dll" | cut -d' ' -f1)
           b=$(sha256sum "${RUNNER_TEMP}/audit-b/Lidarr.Plugin.Crescendarr.dll" | cut -d' ' -f1)
           echo "REPRODUCIBLE_DLL first=$a second=$b" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -79,25 +79,43 @@ jobs:
           fi
           echo "WRITER_BUILD_REJECTED $(grep -c '^VIOLATION' "${RUNNER_TEMP}/writer-scan.txt") violations (positive control)" | tee -a "$GITHUB_STEP_SUMMARY"
           grep -E 'AUDIT_SCAN|FILE_MUTATOR|PROCESS_SITE|FPCALC_CALLERS' "${RUNNER_TEMP}/audit-scan.txt" | tee -a "$GITHUB_STEP_SUMMARY"
-          # M31b-2a: exactly one process site (fpcalc), and nothing in this build may start it (no operational scan yet).
-          grep -qx 'PROCESS_SITE NzbDrone.Core.Plugins.Crescendarr.FpcalcRunner::Launch (the only allowed process site: fpcalc)' "${RUNNER_TEMP}/audit-scan.txt"
+          # Beta 2 (D2): the RELEASE DLL has NO process-execution site at all (the dormant fpcalc runner is compiled out).
+          grep -qx 'PROCESS_SITE none' "${RUNNER_TEMP}/audit-scan.txt"
           grep -qx 'FPCALC_CALLERS 0' "${RUNNER_TEMP}/audit-scan.txt"
-          grep -qx 'FPCALC_REACHABLE_FROM 0' "${RUNNER_TEMP}/audit-scan.txt"
+          # Release surface: no writer, recovery, approval, import-boundary, fingerprint or process-isolation type is present at
+          # all (metadata names). The IL scan above independently proves there is no library-mutation capability.
+          dll="${RUNNER_TEMP}/audit-a/Lidarr.Plugin.Crescendarr.dll"
+          for name in CrescendarrImportExecutor CrescendarrImportCommand CrescendarrRecoverCommand CrescendarrApproveCommand CrescendarrProposeCommand \
+                      CrescendarrCycleCommand CrescendarrImportBoundary FpcalcRunner FpcalcLocator LinuxProcView FingerprintSlot FileSlotStore AudioStager \
+                      FingerprintScanOrchestrator SlotRecovery; do
+            if grep -aq "$name" "$dll"; then echo "release DLL contains $name" >&2; exit 1; fi
+          done
+          echo "RELEASE_SURFACE_OK no writer, process-execution or fingerprint type in the release DLL" | tee -a "$GITHUB_STEP_SUMMARY"
+          # The fingerprint FOUNDATION (kept for research, never released) is still scanned: one fpcalc site, nothing reaches it.
+          rm -rf src/Crescendarr.Lidarr.AuditPlugin/bin src/Crescendarr.Lidarr.AuditPlugin/obj
+          dotnet build src/Crescendarr.Lidarr.AuditPlugin/Crescendarr.Lidarr.AuditPlugin.csproj -c Release --nologo --output "${RUNNER_TEMP}/foundation" \
+            -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}" -p:CrescendarrFingerprintFoundation=true
+          dotnet "${RUNNER_TEMP}/scan/Crescendarr.AuditScan.dll" "${RUNNER_TEMP}/foundation/Lidarr.Plugin.Crescendarr.dll" | tee "${RUNNER_TEMP}/foundation-scan.txt"
+          grep -q '^AUDIT_SCAN_OK' "${RUNNER_TEMP}/foundation-scan.txt"
+          grep -qx 'PROCESS_SITE NzbDrone.Core.Plugins.Crescendarr.FpcalcRunner::Launch (the only allowed process site: fpcalc)' "${RUNNER_TEMP}/foundation-scan.txt"
+          grep -qx 'FPCALC_CALLERS 0' "${RUNNER_TEMP}/foundation-scan.txt"
+          grep -qx 'FPCALC_REACHABLE_FROM 0' "${RUNNER_TEMP}/foundation-scan.txt"
+          echo "FOUNDATION_SCAN_OK fingerprint foundation (not released): one fpcalc site, 0 callers, 0 reachable" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Package twice and require byte-identical candidate zips
         shell: bash
         run: |
           set -euo pipefail
-          python3 tools/package_audit_beta.py "${RUNNER_TEMP}/audit-a/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.1 "${RUNNER_TEMP}/candidate"
-          python3 tools/package_audit_beta.py "${RUNNER_TEMP}/audit-b/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.1 "${RUNNER_TEMP}/candidate-again"
-          cmp "${RUNNER_TEMP}/candidate/crescendarr-audit-beta-0.25.0-audit-beta.1.zip" "${RUNNER_TEMP}/candidate-again/crescendarr-audit-beta-0.25.0-audit-beta.1.zip"
-          python3 tools/package_audit_beta.py "${RUNNER_TEMP}/audit-next/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.2 "${RUNNER_TEMP}/candidate"
+          python3 tools/package_audit_beta.py "${RUNNER_TEMP}/audit-a/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.2 "${RUNNER_TEMP}/candidate"
+          python3 tools/package_audit_beta.py "${RUNNER_TEMP}/audit-b/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.2 "${RUNNER_TEMP}/candidate-again"
+          cmp "${RUNNER_TEMP}/candidate/crescendarr-audit-beta-0.25.0-audit-beta.2.zip" "${RUNNER_TEMP}/candidate-again/crescendarr-audit-beta-0.25.0-audit-beta.2.zip"
+          python3 tools/package_audit_beta.py "${RUNNER_TEMP}/audit-next/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.3 "${RUNNER_TEMP}/candidate"
           # M26: same scanned audit DLL, now also packaged for Lidarr's native GitHub-URL installer.
           # No tag or release is published here; the asset stays in a CI artifact until owner approval.
-          python3 tools/package_lidarr_native.py "${RUNNER_TEMP}/audit-a/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.1 "${RUNNER_TEMP}/candidate"
-          python3 tools/package_lidarr_native.py "${RUNNER_TEMP}/audit-b/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.1 "${RUNNER_TEMP}/candidate-again"
-          cmp "${RUNNER_TEMP}/candidate/Crescendarr-v0.25.0-audit-beta.1.net8.0.zip" "${RUNNER_TEMP}/candidate-again/Crescendarr-v0.25.0-audit-beta.1.net8.0.zip"
+          python3 tools/package_lidarr_native.py "${RUNNER_TEMP}/audit-a/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.2 "${RUNNER_TEMP}/candidate"
+          python3 tools/package_lidarr_native.py "${RUNNER_TEMP}/audit-b/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.2 "${RUNNER_TEMP}/candidate-again"
+          cmp "${RUNNER_TEMP}/candidate/Crescendarr-v0.25.0-audit-beta.2.net8.0.zip" "${RUNNER_TEMP}/candidate-again/Crescendarr-v0.25.0-audit-beta.2.net8.0.zip"
           # Positive/negative flavor controls. The native packager must independently refuse a writer DLL.
-          if python3 tools/package_lidarr_native.py "${RUNNER_TEMP}/writer/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.1 "${RUNNER_TEMP}/must-reject"; then
+          if python3 tools/package_lidarr_native.py "${RUNNER_TEMP}/writer/Lidarr.Plugin.Crescendarr.dll" 0.25.0-audit-beta.2 "${RUNNER_TEMP}/must-reject"; then
             echo "A WRITE-ENABLED DLL passed native plugin packaging; unsafe" >&2; exit 1
           fi
           python3 - <<'PY'
@@ -105,7 +123,7 @@ jobs:
           import hashlib, zipfile
           root = Path(__import__('os').environ['RUNNER_TEMP'])
           dll = (root / 'audit-a/Lidarr.Plugin.Crescendarr.dll').read_bytes()
-          pkg = root / 'candidate/Crescendarr-v0.25.0-audit-beta.1.net8.0.zip'
+          pkg = root / 'candidate/Crescendarr-v0.25.0-audit-beta.2.net8.0.zip'
           with zipfile.ZipFile(pkg) as z:
               assert z.namelist() == ['Lidarr.Plugin.Crescendarr.dll'], z.namelist()
               assert z.read('Lidarr.Plugin.Crescendarr.dll') == dll
@@ -155,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "${RUNNER_TEMP}/candidate" && sha256sum --check SHA256SUMS
-          python3 -c "import zipfile,sys; z=zipfile.ZipFile('crescendarr-audit-beta-0.25.0-audit-beta.1.zip'); open('${RUNNER_TEMP}/candidate-dll.dll','wb').write(z.read('Lidarr.Plugin.Crescendarr.dll'))"
+          python3 -c "import zipfile,sys; z=zipfile.ZipFile('crescendarr-audit-beta-0.25.0-audit-beta.2.zip'); open('${RUNNER_TEMP}/candidate-dll.dll','wb').write(z.read('Lidarr.Plugin.Crescendarr.dll'))"
           mkdir -p "${RUNNER_TEMP}/candidate-plugin" && mv "${RUNNER_TEMP}/candidate-dll.dll" "${RUNNER_TEMP}/candidate-plugin/Lidarr.Plugin.Crescendarr.dll"
       - name: M31a CIFS lane only - install Samba and the kernel CIFS client
         if: matrix.scenario == 'recording-inventory-cifs'
