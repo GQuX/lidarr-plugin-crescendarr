@@ -56,7 +56,7 @@ jobs:
           build() {
             rm -rf src/Crescendarr.Lidarr.Plugin/bin src/Crescendarr.Lidarr.Plugin/obj
             dotnet build src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj -c Release --nologo --output "$1" \
-              $([ "$2" = true ] || echo -p:CrescendarrDisposableHostBuild=true) -p:CrescendarrAddOnlyBuild=$2 -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}" >/dev/null
+              $([ "$2" = true ] || echo -p:CrescendarrDisposableHostBuild=true) -p:CrescendarrAddOnlyBuild=$2 -p:CrescendarrCommit="$(git rev-parse --short=12 HEAD)" -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}" >/dev/null
           }
           build "${RUNNER_TEMP}/addonly-a" true
           build "${RUNNER_TEMP}/addonly-b" true
@@ -81,6 +81,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          stamp="0.26.0-addonly-beta.2+$(git rev-parse --short=12 HEAD)"
+          python3 - "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "$stamp" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          stamp = sys.argv[2].encode()
+          assert stamp in data and b"+unknown" not in data, f"the DLL does not carry the informational version {sys.argv[2]}"
+          print("ADDONLY_VERSION_STAMP", sys.argv[2])
+          PY
           python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.2 "${RUNNER_TEMP}/candidate"
           python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.2 "${RUNNER_TEMP}/candidate-again"
           cmp "${RUNNER_TEMP}/candidate/Crescendarr-v0.26.0-addonly-beta.2.net8.0.zip" "${RUNNER_TEMP}/candidate-again/Crescendarr-v0.26.0-addonly-beta.2.net8.0.zip"
@@ -130,7 +138,7 @@ jobs:
           for project in src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj tools/experiments/m17-seeder/Crescendarr.M17FixtureSeeder.csproj; do
             name="$(basename "$project" .csproj)"
             dotnet build "$project" -c Release --nologo --output "${RUNNER_TEMP}/out-$name" \
-              -p:CrescendarrDisposableHostBuild=true -p:CrescendarrAddOnlyBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
+              -p:CrescendarrDisposableHostBuild=true -p:CrescendarrAddOnlyBuild=true -p:CrescendarrCommit="$(git rev-parse --short=12 HEAD)" -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
           done
       - name: Full writer DLL (only to create a foreign journal) and the browser (only for the UI lane)
         shell: bash
@@ -199,7 +207,7 @@ jobs:
         run: |
           set -euo pipefail
           dotnet build src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj -c Release --nologo --output "${RUNNER_TEMP}/addonly" \
-            -p:CrescendarrAddOnlyBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
+            -p:CrescendarrAddOnlyBuild=true -p:CrescendarrCommit="$(git rev-parse --short=12 HEAD)" -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
           dotnet build tools/experiments/m17-seeder/Crescendarr.M17FixtureSeeder.csproj -c Release --nologo --output "${RUNNER_TEMP}/seeder" \
             -p:CrescendarrDisposableHostBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
       - name: "audit beta 2 -> Add-only (inert) -> approve -> interrupted -> recovery -> rollback -> re-upgrade -> uninstall"
