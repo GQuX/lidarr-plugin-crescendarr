@@ -47,6 +47,14 @@ def build_ready(host) -> str:
     return lines[-1] if lines else ""
 
 
+def rate_limited(host, listed: dict) -> None:
+    """Lidarr's own GitHub request is unauthenticated (60/h per runner IP, shared). A 403 rate-limit answer makes it report
+    'unavailable': that is INCONCLUSIVE infrastructure, never evidence about the release."""
+    if "unavailable" in (listed.get("availableVersion") or "") and "API rate limit exceeded" in host.text():
+        note("POSTPUBLISH_INCONCLUSIVE Lidarr's unauthenticated GitHub request was rate-limited (HTTP 403) on this runner IP; re-run")
+        raise Failure("INCONCLUSIVE (infrastructure): GitHub API rate limit for the runner IP; not evidence about the release")
+
+
 def github(path: str):
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "crescendarr-ci"}
     token = os.environ.get("GITHUB_TOKEN")
@@ -127,6 +135,7 @@ def upgrade_path(image: str, base: Path, v1_dll: bytes) -> None:
 
         listed = [p for p in plugins(host) if p["name"] == "lidarr-plugin-crescendarr"]
         check(len(listed) == 1 and listed[0]["installedVersion"] == "0.25.0.0 (audit-beta.1)", "System > Plugins shows the installed beta 1")
+        rate_limited(host, listed[0])
         check(listed[0]["updateAvailable"] is True and listed[0]["availableVersion"] == "0.25.0.0 (audit-beta.2)",
               "against the REAL GitHub API, Lidarr offers beta 2 as the update to beta 1")
 
