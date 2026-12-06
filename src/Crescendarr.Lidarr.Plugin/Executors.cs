@@ -132,6 +132,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public void Execute(CrescendarrImportCommand message)
         {
+            // Ownership: the writer reservation is taken BEFORE any state is read for a mutation decision.
+            using var reservation = Reserve(CrescendarrGuard.RequireRoot(), "import", out var unreserved);
+            if (reservation == null)
+            {
+                CrescendarrGuard.Emit(_logger, $"IMPORT_REFUSED download=\"{message.DownloadId}\" reason=\"{unreserved}\" mutations=0");
+                return;
+            }
+
             var outcome = RunImport(message.DownloadId, message.PlanId);
             if (outcome != Completed && outcome != Refused) throw new CommandFailedException($"Crescendarr import ended {outcome}.");
         }
@@ -188,6 +196,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (blocking.Count > 0)
             {
                 return Refuse(downloadId, $"album has an unfinished operation [{string.Join(",", blocking)}]; it is not auto-resumed and blocks new imports until an operator resolves it", observed);
+            }
+
+            // Ownership: at most ONE writer operation globally. An unresolved operation for ANY album (active, awaiting
+            // approval, storage unavailable or under review) blocks every new operation until it is completed or resolved.
+            var unresolved = UnresolvedOperations(root);
+            if (unresolved.Count > 0)
+            {
+                return Refuse(downloadId, $"an earlier writer operation is unresolved [{string.Join(",", unresolved)}]; at most one writer operation exists at a time: recover or resolve it first", observed);
             }
 
             if (Disk.Occupied(opRoot) || Disk.Occupied(staging))
@@ -335,6 +351,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public void Execute(CrescendarrRecoverCommand message)
         {
+            using var reservation = Reserve(CrescendarrGuard.RequireRoot(), "recover", out var unreserved);
+            if (reservation == null)
+            {
+                CrescendarrGuard.Emit(_logger, "RECOVERY_REFUSED " + unreserved);
+                throw new CommandFailedException("Crescendarr recovery refused: " + unreserved);
+            }
+
             if (StorageGate.Latched is { } latched)
             {
                 CrescendarrGuard.Emit(_logger, "RECOVERY_REFUSED " + latched);
@@ -1090,6 +1113,37 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
         /// <summary>Operation IDs for this album that are not finished (no outcome, or an outcome other than Completed/Abandoned).</summary>
+        /// <summary>
+        /// The writer reservation for one mutation-capable command: refused while a storage probe is stuck (#72 latch) or
+        /// while another process holds the reservation. Null with the reason when refused.
+        /// </summary>
+        private WriterReservation Reserve(string root, string command, out string why)
+        {
+            if (StorageGate.Latched is { } latched)
+            {
+                why = latched;
+                return null;
+            }
+
+            return WriterReservation.TryAcquire(root, command, out why);
+        }
+
+        /// <summary>Every operation that is published (or indexed) and neither completed, abandoned nor validly resolved.</summary>
+        private List<string> UnresolvedOperations(string root)
+        {
+            var result = new List<string>();
+            var store = JournalRoot.Read(root, _appFolder.AppDataFolder);
+            if (store.Blocks) return new List<string> { "journal-store-" + store.Status.ToString().ToLowerInvariant() };
+            foreach (var opRoot in store.Operations)
+            {
+                var state = OperationState(opRoot);
+                if (state is Completed or Abandoned or "Resolved" or "Unpublished") continue;
+                result.Add(Path.GetFileName(opRoot) + "=" + state);
+            }
+
+            return result;
+        }
+
         private static List<string> UnfinishedOperations(string root, string appData, int albumId)
         {
             var result = new List<string>();

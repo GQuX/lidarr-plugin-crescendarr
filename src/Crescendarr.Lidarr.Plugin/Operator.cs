@@ -78,6 +78,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
+            // Ownership: no re-initialization while any writer execution may still exist (stuck probe or another process).
+            using var reservation = Reserve(root, "reinitialize", out var unreserved);
+            if (reservation == null)
+            {
+                CrescendarrGuard.Emit(_logger, $"JOURNAL_REINITIALIZE done=False why=\"{unreserved}\"");
+                throw new CommandFailedException("Journal store NOT re-initialized: " + unreserved);
+            }
+
             var (done, why) = JournalRoot.Reinitialize(root, _appFolder.AppDataFolder, message.Confirmation ?? string.Empty, message.Attestation ?? string.Empty);
             CrescendarrGuard.Emit(_logger, $"JOURNAL_REINITIALIZE done={done} why=\"{why}\"");
             if (!done) throw new CommandFailedException("Journal store NOT re-initialized: " + why);
@@ -94,6 +102,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
+            using var reservation = Reserve(root, "propose", out var unreserved) ?? throw Refusal("propose", unreserved);
             Admit(root, "propose");
             var context = OperatorContext(root, message.OperationId);
             Propose(context, message.Action);
@@ -110,6 +119,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
+            using var reservation = Reserve(root, "approve", out var unreserved) ?? throw Refusal("approve", unreserved);
             Admit(root, "approve");
             var context = OperatorContext(root, message.OperationId);
             var action = message.Action ?? string.Empty;
@@ -321,6 +331,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             var store = JournalRoot.Read(root, _appFolder.AppDataFolder);
             return store.Blocks ? $"journal store {store.Status}: {store.Why}" : null;
+        }
+
+        private Exception Refusal(string command, string why)
+        {
+            CrescendarrGuard.Emit(_logger, $"WRITER_REFUSED command={command} reason=\"{why}\" mutations=0");
+            return new CommandFailedException($"Crescendarr {command} refused: {why}");
         }
 
         private void Admit(string root, string command)
