@@ -556,6 +556,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     return StorageUnavailable + ":" + gate;
                 }
 
+                // #72 matrix: freeze IMMEDIATELY after a probe that answered (the probe promises nothing about the next call).
+                Faults.Point(_logger, context.Root, "after-gate-" + (guard + 1));
+
                 var host = HostSnapshot(manifest, context.Artist.Id);
                 var fs = Observe(context, manifest);
                 if (!fs.Available)
@@ -631,6 +634,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         Disk.RequireConfined(context.Root, binding.OriginalPath, "replacement original");
                         Declared(JournalStep.NativeUpgrade);
                         List<ImportResult> results;
+                        Faults.Point(_logger, context.Root, "before-native-" + (nativeCount + 1));
                         using (ImportScope.Enter(context.Root, context.OperationRoot, trackId, "upgrade"))
                             results = _importer.Import(new List<ImportDecision<LocalTrack>> { decision }, false, null, ImportMode.Move);
                         nativeCount++;
@@ -653,6 +657,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         manifest = JournalEngine.MarkAdditionInFlight(manifest, trackId);
                         Save(context.OperationRoot, manifest);
                         List<ImportResult> results;
+                        Faults.Point(_logger, context.Root, "before-native-" + (nativeCount + 1));
                         using (ImportScope.Enter(context.Root, context.OperationRoot, trackId, "add"))
                             results = _importer.Import(new List<ImportDecision<LocalTrack>> { decision }, false, null, ImportMode.Move);
                         nativeCount++;
@@ -664,6 +669,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     case RecoveryAction.RelinkLyric:
                     {
                         var target = next.NewTrackFileId ?? Required(progress.NewTrackFileId, "relink track-file ID");
+                        Faults.Point(_logger, context.Root, "before-relink-" + trackId);
                         Disk.RequireConfined(context.Root, binding.Lyric.Path, "bound lyric");
                         Declared(JournalStep.RelinkLyric);
                         // Re-read immediately before the insert; any row that appeared meanwhile goes back to the reconciler.
@@ -951,6 +957,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             if (outcome == Completed)
             {
+                Faults.Point(_logger, context.Root, "before-finish");
                 var verified = VerifyAlbumLyrics(context);
                 if (verified != null)
                 {

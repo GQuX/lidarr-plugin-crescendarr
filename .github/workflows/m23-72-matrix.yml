@@ -1,0 +1,173 @@
+name: "#72 extended matrix: freeze boundaries x stop actions, concurrency, server-loss repetitions (disposable)"
+
+# Issue #72 investigation (design: docs/architecture/writer-w1-journal-root-and-72-plan.md, part B). Writer PROTOTYPE on a
+# disposable runner only: a loopback Samba server mounted by the real kernel CIFS client as the library of the official
+# SHA-256-pinned Lidarr 3.1.6.5079 with the experimental plugin. The writer pauses at its own fault point after the first
+# native import and before the lyric relink; every smbd is SIGSTOPped and the writer released into the frozen share. Every
+# Lidarr thread's state, wchan and kernel stack is sampled WHILE frozen. Matrix: soft/hard mount x resume/kill x 3 runs.
+# Write-enabled Crescendarr stays NO-GO; no NAS, real account or media is involved.
+on:
+  pull_request:
+    paths:
+      - 'tools/experiments/run_disposable_m23.py'
+      - 'tools/experiments/cifs_fixture.py'
+      - 'src/Crescendarr.Lidarr.Plugin/**'
+      - '.github/workflows/m23-72-matrix.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  matrix72:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        mount: [hard]
+        boundary: ['after-gate-1', 'before-native-1', 'before-relink-{tid}', 'before-finish']
+        after: [resume, kill, sigterm, journal]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Retrieve SHA-256-pinned upstream Lidarr stable runtime
+        id: runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/lidarr-3.1.6.5079-linux-core-x64.tar.gz"
+          curl --fail --location --retry 3 --retry-delay 2 --output "$archive" \
+            "https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
+          printf '%s  %s\n' 'fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc' "$archive" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/crescendarr-clean-host"
+          tar -xzf "$archive" -C "${RUNNER_TEMP}/crescendarr-clean-host"
+          bin="$(dirname "$(find "${RUNNER_TEMP}/crescendarr-clean-host" -type f -name Lidarr.Core.dll -print -quit)")"
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Install Samba and the kernel CIFS client
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq samba cifs-utils >/dev/null
+          sudo systemctl stop smbd nmbd samba-ad-dc 2>/dev/null || true
+          sudo systemctl disable smbd nmbd 2>/dev/null || true
+          if ! sudo modprobe cifs; then
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null || true
+            sudo modprobe cifs
+          fi
+          echo "kernel $(uname -r), cifs.ko $(modinfo -F version cifs)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build the experimental plugin (disposable host build) and the test seeder
+        shell: bash
+        run: |
+          set -euo pipefail
+          for project in src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj tools/experiments/m17-seeder/Crescendarr.M17FixtureSeeder.csproj; do
+            name="$(basename "$project" .csproj)"
+            dotnet build "$project" -c Release --nologo --output "${RUNNER_TEMP}/out-$name" \
+              -p:CrescendarrDisposableHostBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
+          done
+      - name: "#72 matrix (${{ matrix.boundary }}, ${{ matrix.after }})"
+        shell: bash
+        run: |
+          export CRESCENDARR_CIFS_HARD=$([ "${{ matrix.mount }}" = hard ] && echo 1 || echo 0)
+          python3 tools/experiments/run_disposable_m23.py "${{ steps.runtime.outputs.bin }}" \
+            "${RUNNER_TEMP}/out-Crescendarr.Lidarr.Plugin/Lidarr.Plugin.Crescendarr.dll" \
+            "${RUNNER_TEMP}/out-Crescendarr.M17FixtureSeeder/Lidarr.Plugin.CrescendarrFixtureSeeder.dll" "cifs-72m:${{ matrix.boundary }}:${{ matrix.after }}" | tee "${RUNNER_TEMP}/stall.txt"
+          grep -E '^(MATRIX_|STALL_)' "${RUNNER_TEMP}/stall.txt" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Always resume, unmount and stop any leftover Samba
+        if: always()
+        shell: bash
+        run: |
+          sudo pkill -CONT smbd || true
+          for m in $(findmnt -rn -t cifs -o TARGET); do sudo umount -l "$m" || true; done
+          sudo pkill -9 smbd || true
+          sudo chmod -R a+rX "${RUNNER_TEMP}"/crescendarr-m23-samba-* 2>/dev/null || true
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: m23-72m-${{ strategy.job-index }}-${{ matrix.after }}-evidence
+          path: |
+            ${{ runner.temp }}/m23-*-evidence.txt
+            ${{ runner.temp }}/crescendarr-m23-*/boot*.log
+            ${{ runner.temp }}/crescendarr-m23-*/crescendarr/**/*.json
+
+  serverloss:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        mount: [soft, hard]
+        repetition: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Retrieve SHA-256-pinned upstream Lidarr stable runtime
+        id: runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/lidarr-3.1.6.5079-linux-core-x64.tar.gz"
+          curl --fail --location --retry 3 --retry-delay 2 --output "$archive" \
+            "https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
+          printf '%s  %s\n' 'fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc' "$archive" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/crescendarr-clean-host"
+          tar -xzf "$archive" -C "${RUNNER_TEMP}/crescendarr-clean-host"
+          bin="$(dirname "$(find "${RUNNER_TEMP}/crescendarr-clean-host" -type f -name Lidarr.Core.dll -print -quit)")"
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Install Samba and the kernel CIFS client
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq samba cifs-utils >/dev/null
+          sudo systemctl stop smbd nmbd samba-ad-dc 2>/dev/null || true
+          sudo systemctl disable smbd nmbd 2>/dev/null || true
+          if ! sudo modprobe cifs; then
+            sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null || true
+            sudo modprobe cifs
+          fi
+          echo "kernel $(uname -r), cifs.ko $(modinfo -F version cifs)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build the experimental plugin (disposable host build) and the test seeder
+        shell: bash
+        run: |
+          set -euo pipefail
+          for project in src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj tools/experiments/m17-seeder/Crescendarr.M17FixtureSeeder.csproj; do
+            name="$(basename "$project" .csproj)"
+            dotnet build "$project" -c Release --nologo --output "${RUNNER_TEMP}/out-$name" \
+              -p:CrescendarrDisposableHostBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
+          done
+      - name: "original cifs-server-loss reproduction (${{ matrix.mount }}, run ${{ matrix.repetition }})"
+        shell: bash
+        run: |
+          export CRESCENDARR_CIFS_HARD=$([ "${{ matrix.mount }}" = hard ] && echo 1 || echo 0)
+          python3 tools/experiments/run_disposable_m23.py "${{ steps.runtime.outputs.bin }}" \
+            "${RUNNER_TEMP}/out-Crescendarr.Lidarr.Plugin/Lidarr.Plugin.Crescendarr.dll" \
+            "${RUNNER_TEMP}/out-Crescendarr.M17FixtureSeeder/Lidarr.Plugin.CrescendarrFixtureSeeder.dll" "cifs-server-loss" | tee "${RUNNER_TEMP}/stall.txt"
+          grep -E '^(OUTCOME_WHILE|RECOVERY|SMB_SERVER|M23_)' "${RUNNER_TEMP}/stall.txt" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Always resume, unmount and stop any leftover Samba
+        if: always()
+        shell: bash
+        run: |
+          sudo pkill -CONT smbd || true
+          for m in $(findmnt -rn -t cifs -o TARGET); do sudo umount -l "$m" || true; done
+          sudo pkill -9 smbd || true
+          sudo chmod -R a+rX "${RUNNER_TEMP}"/crescendarr-m23-samba-* 2>/dev/null || true
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: m23-serverloss-${{ matrix.mount }}-${{ matrix.repetition }}-evidence
+          path: |
+            ${{ runner.temp }}/m23-*-evidence.txt
+            ${{ runner.temp }}/crescendarr-m23-*/boot*.log
+            ${{ runner.temp }}/crescendarr-m23-*/crescendarr/**/*.json

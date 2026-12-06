@@ -332,6 +332,126 @@ def lane_72(lane: Lane, after: str) -> None:
         host.stop()
 
 
+
+# ------------------------------------------------------------------------------------------ issue #72: extended matrix
+# Boundaries (writer fault points): after-gate-1 (a probe just ANSWERED), before-native-1 (the freeze lands inside stock's
+# own file operations), before-relink-<tid> (lyric relink), before-finish (final verification / outcome write).
+# After actions: resume | kill (SIGKILL) | sigterm (docker-stop semantics: SIGTERM, 30 s grace, then SIGKILL) |
+# journal (the journal folder becomes inaccessible during the stall, then the share resumes).
+# While frozen, a second manual import and an automatic cycle are pushed (concurrent writer commands).
+
+def finish_recovery(lane: Lane, host, label: str) -> tuple[str, str]:
+    """Recovery to the furthest SAFE state: completes, or follows the typed register-placed approval, or reports review."""
+    state, text = recover_after_latch(host)
+    if "outcome=OperatorApprovalRequired" in text:
+        from run_disposable_m18 import approve, propose
+        op = lane.op_root().name
+        allowed, token, _ = propose(host, op, "register-placed")
+        if allowed and token:
+            result, text2 = approve(host, op, "register-placed", token)
+            note(f"MATRIX_APPROVAL {label} {result}")
+            text += text2
+            state = "completed" if "outcome=Completed" in host.text() else state
+    final = (re.findall(r"IMPORT_OUTCOME[^\n]*", host.text()) or ["(none)"])[-1]
+    note(f"MATRIX_RECOVERY {label} command={state} last={final[:240]}")
+    return state, final
+
+
+def lane_72m(lane: Lane, boundary: str, after: str) -> None:
+    import subprocess
+    mode = "hard" if os.environ.get("CRESCENDARR_CIFS_HARD") == "1" else "soft"
+    host = lane.boot()
+    try:
+        storage_layout(lane)
+        plan = ready_plan(lane, host)
+        point = boundary.replace("{tid}", str(lane.track_id(1)))
+        note(f"MATRIX_SETUP mount={mode} boundary={point} after={after}")
+        before_lyrics = {n: lane.track(n)["lyricSha"] for n in (1, 2)}
+        (lane.base / "faults" / f"pause-{point}").write_text("armed\n")
+        start = len(host.text())
+        first = host.push(import_body(plan))
+        host.wait_log(rf"FAULT_PAUSED {re.escape(point)}", deadline=240, start=start)
+        SHARE.signal_server(signal.SIGSTOP)
+        (lane.base / "faults" / f"release-{point}").write_text("go\n")
+        frozen_at = time.monotonic()
+        pid = host.process.pid
+        time.sleep(3)
+        second = host.push(import_body(plan))
+        cycle = host.push({"name": "CrescendarrCycle", "reason": "72-matrix"})
+        for at in (5, 25, 60):
+            while time.monotonic() - frozen_at < at:
+                time.sleep(0.5)
+            stall_sample(pid, f"t+{at}s")
+        text = host.text()[start:]
+        outcomes = re.findall(r"IMPORT_OUTCOME[^\n]*", text)
+        commands = {}
+        for name, cmd in (("first", first), ("second", second), ("cycle", cycle)):
+            try:
+                commands[name] = status(host.api("GET", f"command/{cmd['id']}"))
+            except Exception as error:  # noqa: BLE001 - the API itself may be stuck behind frozen storage
+                commands[name] = f"api-unavailable:{type(error).__name__}"
+        note(f"MATRIX_WHILE_FROZEN boundary={point} outcomes={[o[:160] for o in outcomes]} published={text.count('OPERATION_PUBLISHED')} "
+             f"natives={text.count('NATIVE_IMPORT ')} commands={commands} refusals={re.findall(r'(?:IMPORT_REFUSED|CYCLE_REFUSED|WRITER_REFUSED)[^\n]{0,160}', text)}")
+        check(not any("outcome=Completed" in o for o in outcomes), "while frozen, nothing reported Completed")
+        check(text.count("OPERATION_PUBLISHED") == 1, "while the first operation is unresolved, no second operation was published")
+
+        if after == "resume":
+            SHARE.signal_server(signal.SIGCONT)
+            note("SMB_SERVER_RESUMED")
+            host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=420)
+            time.sleep(5)
+        elif after in ("kill", "sigterm"):
+            sent = time.monotonic()
+            host.process.send_signal(signal.SIGKILL if after == "kill" else signal.SIGTERM)
+            grace = 20 if after == "kill" else 30
+            try:
+                host.process.wait(timeout=grace)
+                note(f"MATRIX_STOP {after} exited while frozen after {time.monotonic() - sent:.1f} s")
+            except subprocess.TimeoutExpired:
+                stall_sample(pid, f"after-{after}")
+                note(f"MATRIX_STOP {after} did NOT exit within {grace} s while frozen" + ("; escalating to SIGKILL (docker stop)" if after == "sigterm" else ""))
+                if after == "sigterm":
+                    host.process.kill()
+            SHARE.signal_server(signal.SIGCONT)
+            note("SMB_SERVER_RESUMED")
+            host.process.wait(timeout=240)
+            note(f"MATRIX_STOP {after} process gone {time.monotonic() - sent:.1f} s after the signal")
+            host = lane.boot()
+        elif after == "journal":
+            journal = lane.base / "crescendarr"
+            os.chmod(journal, 0)
+            note("MATRIX_JOURNAL journal folder made inaccessible (mode 000) during the stall")
+            SHARE.signal_server(signal.SIGCONT)
+            note("SMB_SERVER_RESUMED")
+            outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=420).group(0)
+            note("MATRIX_JOURNAL_OUTCOME " + outcome[:300])
+            check("outcome=Completed" not in outcome, "with the journal inaccessible, the operation did NOT report Completed")
+            time.sleep(5)
+            os.chmod(journal, 0o755)
+            note("MATRIX_JOURNAL journal folder accessible again")
+
+        state, final = finish_recovery(lane, host, f"{point}-{after}")
+        text = host.text()
+        check(text.count("OPERATION_PUBLISHED") <= 1 or after in ("kill", "sigterm"), "no second operation was ever published")
+        check(all(sha(lane.lyric(n)) == s for n, s in before_lyrics.items()), "every album lyric still has its original bytes")
+        op = lane.op_root()
+        journal_state = json.loads((op / "outcome.json").read_text()).get("outcome") if (op / "outcome.json").exists() else "(no terminal outcome)"
+        note(f"MATRIX_JOURNAL_STATE boundary={point} after={after} outcome={journal_state}")
+        if "outcome=Completed" in final:
+            verify_consistent(lane, f"after-72m-{point}-{after}", [1], 2, [3])
+            note(f"MATRIX_FINAL boundary={point} after={after} result=Completed consistent=True lyricsPreserved=True")
+        else:
+            check("outcome=Completed" not in final, "an unfinished operation never claims Completed")
+            note(f"MATRIX_FINAL boundary={point} after={after} result=NOT-COMPLETED ({final[:160]}) lyricsPreserved=True: honest review state")
+    finally:
+        try:
+            os.chmod(lane.base / "crescendarr", 0o755)
+        except OSError:
+            pass
+        SHARE.signal_server(signal.SIGCONT)
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path, export: Path, state: Path) -> None:
     global SHARE
     SHARE = CifsShare(export, base / "library", state)
@@ -343,7 +463,8 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path, export
     {"cifs-three": lambda: lane_baseline(lane, [1], 2, [3]), "cifs-twelve": lambda: lane_baseline(lane, list(range(1, 12)), 12, []),
      "cifs-sigkill-rescan": lambda: lane_sigkill_rescan(lane), "cifs-server-loss": lambda: lane_server_loss(lane),
      "cifs-unmounted": lambda: lane_unmounted(lane), "cifs-readonly": lambda: lane_readonly(lane),
-     "cifs-72-resume": lambda: lane_72(lane, "resume"), "cifs-72-kill": lambda: lane_72(lane, "kill")}[name]()
+     "cifs-72-resume": lambda: lane_72(lane, "resume"), "cifs-72-kill": lambda: lane_72(lane, "kill")}[name]() if not name.startswith("cifs-72m:") \
+        else lane_72m(lane, name.split(":")[1], name.split(":")[2])
     note(f"M23_LANE_COMPLETE {name}")
 
 
@@ -351,11 +472,11 @@ def main() -> int:
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("CI") != "true":
         raise RuntimeError("Disposable CI runner required.")
     runner = Path(os.environ["RUNNER_TEMP"]).resolve()
-    if len(sys.argv) != 5 or sys.argv[4] not in LANES:
+    if len(sys.argv) != 5 or (sys.argv[4] not in LANES and not re.fullmatch(r"cifs-72m:(after-gate-1|before-native-1|before-relink-\{tid\}|before-finish):(resume|kill|sigterm|journal)", sys.argv[4])):
         raise ValueError(__doc__)
     bin_dir, plugin, seeder = (Path(a).resolve(strict=True) for a in sys.argv[1:4])
     name = sys.argv[4]
-    base = Path(tempfile.mkdtemp(prefix=f"crescendarr-m23-{name}-", dir=runner)).resolve()
+    base = Path(tempfile.mkdtemp(prefix=f"crescendarr-m23-{re.sub(r'[^a-z0-9-]', '_', name)}-", dir=runner)).resolve()
     export = Path(tempfile.mkdtemp(prefix="crescendarr-m23-export-", dir=runner)).resolve()
     state = Path(tempfile.mkdtemp(prefix="crescendarr-m23-samba-", dir=runner)).resolve()
     try:
@@ -373,7 +494,7 @@ def main() -> int:
             for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.startswith("CRESCENDARR") or any(k in line for k in ("Exception", "[Error]", "[Fatal]", "RecycleBin", "DiskScanService", "ImportApprovedTracks", "MediaFileTableCleanup", "TrackFileMovingService")):
                     print(line[:2000])
-        (runner / f"m23-{name}-evidence.txt").write_text("\n".join(m17.EVIDENCE) + "\n", encoding="utf-8")
+        (runner / f"m23-{re.sub(r'[^a-z0-9-]', '_', name)}-evidence.txt").write_text("\n".join(m17.EVIDENCE) + "\n", encoding="utf-8")
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a", encoding="utf-8") as handle:
