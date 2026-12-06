@@ -89,6 +89,11 @@ def published_releases() -> bytes:
     check(v2 is not None and v2["prerelease"] and not v2["draft"], "beta 2 is published on the real GitHub API as a pre-release")
     check(sorted(a["name"] for a in v2["assets"]) == [f"Crescendarr-v{V2}.net8.0.zip", f"Crescendarr-v{V2}.net8.0.zip.sha256"], "beta 2 has exactly the native ZIP and its SHA-256 file")
     check("Minimum Lidarr Version: 3.1.6.5079" in (v2.get("body") or ""), "the release body states the minimum Lidarr version")
+    # Lidarr 3.1.6.5079 PluginService.GetRemotePlugin keeps only releases whose target_commitish is a default tree name
+    # (PluginVersion.DefaultTreeNames = master, main) when no tree is requested. A release whose target_commitish is a raw
+    # commit SHA is INVISIBLE to the installer and to update checks, although its tag and assets are correct.
+    check((v2.get("target_commitish") or "").lower() in ("main", "master"),
+          f"beta 2's release target_commitish is a default tree ({v2.get('target_commitish')!r}); otherwise Lidarr cannot discover it")
     check(github(f"repos/{REPO}/commits/v{V2}")["sha"] == V2_COMMIT, f"tag v{V2} points at the validated commit {V2_COMMIT}")
     v2_zip = download([a for a in v2["assets"] if a["name"].endswith(".zip")][0]["browser_download_url"])
     check(hashlib.sha256(v2_zip).hexdigest() == V2_ZIP_SHA256, "the public beta 2 ZIP has the validated SHA-256")
