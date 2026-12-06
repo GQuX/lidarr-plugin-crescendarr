@@ -14,7 +14,7 @@
     <DefineConstants Condition="'$(CrescendarrAddOnlyBuild)' == 'true'">$(DefineConstants);ADDONLY_BUILD</DefineConstants>
   </PropertyGroup>
   <Target Name="RejectUnconfiguredBuild" BeforeTargets="ResolveReferences">
-    <Error Condition="'$(CrescendarrDisposableHostBuild)' != 'true'" Text="EXPERIMENTAL: pass -p:CrescendarrDisposableHostBuild=true on a disposable CI host. Never build or install for a real Lidarr." />
+    <Error Condition="'$(CrescendarrDisposableHostBuild)' != 'true' and '$(CrescendarrAddOnlyBuild)' != 'true'" Text="EXPERIMENTAL: pass -p:CrescendarrDisposableHostBuild=true on a disposable CI host. Never build or install for a real Lidarr." />
     <Error Condition="'$(LidarrBinDir)' == ''" Text="Set -p:LidarrBinDir=/ABSOLUTE/PATH/TO/DISPOSABLE/LIDARR/BIN" />
   </Target>
   <ItemGroup>

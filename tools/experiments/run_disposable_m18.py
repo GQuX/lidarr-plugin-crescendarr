@@ -57,6 +57,17 @@ class Lane:
     home: Path
     incoming: dict = dc_field(default_factory=dict)
     boots: int = 0
+    release: bool = False   # the Add-only build's release guard: its root is the LIBRARY root, not the disposable base
+
+    @property
+    def root(self) -> Path:
+        return self.base / "library" if self.release else self.base
+
+    @property
+    def faults(self) -> Path:
+        folder = self.root / "faults"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
 
     @property
     def release_id(self) -> int:
@@ -96,7 +107,7 @@ class Lane:
         return host
 
     def op_root(self) -> Path:
-        ops = sorted((self.base / "crescendarr" / "ops").glob("*/"))
+        ops = sorted((self.root / "crescendarr" / "ops").glob("*/"))
         check(len(ops) == 1, f"exactly one operation directory exists ({[p.name for p in ops]})")
         return ops[0]
 
@@ -132,9 +143,20 @@ def ready_plan(lane: Lane, host: Host) -> str:
     if not (lane.watch / GOOD).exists():
         shutil.move(str(lane.base / "prepared" / GOOD), str(lane.watch / GOOD))
         lane.incoming = {p.name: sha(p) for p in (lane.watch / GOOD).iterdir()}
+    if "WRITER_BUILD_READY" in host.text():
+        release_configure(lane, host)
     plan = plan_until_completed(host, GOOD)
     check(field(plan, "disposition") == "Ready", "real observed download produced a Ready plan")
     return plan
+
+
+def release_configure(lane: Lane, host: Host) -> None:
+    """The Add-only build's release guard: the operator's explicit configuration (default is Disabled)."""
+    clients = [c["id"] for c in host.api("GET", "downloadclient") if c.get("name", "").startswith("Crescendarr Synthetic")]
+    writer_connect(host, 1, extra={"enableAddOnly": True, "libraryRoot": str(lane.base / "library"), "observedClients": clients,
+                                   "allowedDownloadFolders": str(lane.base / "downloads")})
+    lane.release = True
+    note(f"RELEASE_CONFIGURED clients={clients} libraryRoot={lane.base / 'library'}")
 
 
 def import_body(plan: str) -> dict:
@@ -184,7 +206,7 @@ def foreign_rows(lane: Lane, state: dict) -> list:
 def crash_at_post_move(lane: Lane, host: Host, plan: str, n: int) -> dict:
     """Pause INSIDE stock ImportApprovedTracks.Import after the file move, before AddMany, then SIGKILL the daemon."""
     tid = lane.track_id(n)
-    (lane.base / "faults" / f"pause-post-move-{tid}").write_text("armed\n")
+    (lane.faults / f"pause-post-move-{tid}").write_text("armed\n")
     start = len(host.text())
     host.push(import_body(plan))
     host.wait_log(rf"FAULT_PAUSED post-move-{tid}", deadline=180, start=start)
@@ -364,7 +386,7 @@ def lane_alias(lane: Lane) -> None:
     host = lane.boot()
     try:
         plan = ready_plan(lane, host)
-        (lane.base / "faults" / "pause-after-native-1").write_text("armed\n")
+        (lane.faults / "pause-after-native-1").write_text("armed\n")
         start = len(host.text())
         host.push(import_body(plan))
         host.wait_log(r"FAULT_PAUSED after-native-1", deadline=180, start=start)
@@ -372,7 +394,7 @@ def lane_alias(lane: Lane) -> None:
         fresh = [r[3] for r in paused["tracks"] if r[0] == lane.track_id(1)][0]
         check(fresh not in (0, lane.track(1)["trackFileId"]), "track 1 linked to a fresh TrackFile row by the native upgrade")
         lane.sql('UPDATE "Tracks" SET "TrackFileId" = ? WHERE "Id" = ?', (fresh, f3))
-        (lane.base / "faults" / "release-after-native-1").write_text("go\n")
+        (lane.faults / "release-after-native-1").write_text("go\n")
         outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start).group(0)
         note("OUTCOME " + outcome)
         text = host.text()[start:]
@@ -487,7 +509,7 @@ def lane_guards(lane: Lane) -> None:
     try:
         ready_plan(lane, host)
         base_view, base_files = lane.view("guards-before"), files_state(lane.artist_path)
-        ops = lane.base / "crescendarr" / "ops"
+        ops = lane.root / "crescendarr" / "ops"
 
         def case(name: str, setup, undo, hazard: Path | None) -> None:
             setup()
@@ -520,7 +542,7 @@ def lane_guards(lane: Lane) -> None:
         case("artist folder aliased to a copy outside the root",
              lambda: (shutil.move(str(artist), str(hold / "artist")), shutil.copytree(hold / "artist", outside / "artist-copy"), os.symlink(outside / "artist-copy", artist)),
              lambda: (artist.unlink(), shutil.rmtree(outside / "artist-copy"), shutil.move(str(hold / "artist"), str(artist))), None)
-        staging = lane.base / "crescendarr" / "staging"
+        staging = lane.root / "crescendarr" / "staging"
         staging.parent.mkdir(parents=True, exist_ok=True)
         (outside / "staging-target").mkdir()
         case("operation staging directory is a link to outside the root",
@@ -582,7 +604,7 @@ def lane_journal_lost(lane: Lane, mode: str) -> None:
     host = lane.boot()
     plan = ready_plan(lane, host)
     crash_at_post_move(lane, host, plan, 1)
-    ops = lane.base / "crescendarr" / "ops"
+    ops = lane.root / "crescendarr" / "ops"
     hold = lane.base / "held-ops"
     shutil.move(str(ops), str(hold))
     if mode == "replaced":
@@ -700,7 +722,7 @@ def lane_addonly(lane: Lane) -> None:
         body = dict(import_body(plan), addOnly=True)
         library = lane.base / "library"
         recycle = lane.base / "recycle"
-        staging = lane.base / "crescendarr" / "staging"
+        staging = lane.root / "crescendarr" / "staging"
 
         # 1. Stock defaults (RescanAfterRefresh=Always, WatchLibraryForChanges=on): refused BEFORE anything is staged.
         before, frozen = files_state(library), lane.view("addonly-before")
@@ -843,7 +865,7 @@ def lane_addonly_config_change(lane: Lane) -> None:
     try:
         plan = ready_plan(lane, host)
         addonly_settings(host)
-        (lane.base / "faults" / "pause-before-native-1").write_text("armed\n")
+        (lane.faults / "pause-before-native-1").write_text("armed\n")
         start = len(host.text())
         host.push(addonly_body(plan))
         host.wait_log(r"FAULT_PAUSED before-native-1", deadline=240, start=start)
@@ -851,7 +873,7 @@ def lane_addonly_config_change(lane: Lane) -> None:
         media.update({"rescanAfterRefresh": "always"})
         host.api("PUT", f"config/mediamanagement/{media['id']}", media)
         note("ADDONLY_CONFIG_CHANGED rescanAfterRefresh=always while the approved operation was paused before its native add")
-        (lane.base / "faults" / "release-before-native-1").write_text("go\n")
+        (lane.faults / "release-before-native-1").write_text("go\n")
         outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=240).group(0)
         text = host.text()[start:]
         note("ADDONLY_CONFIG " + " | ".join(re.findall(r"(?:ADD_ONLY_RESULT|IMPORT_OUTCOME|JOURNAL_REVIEW)[^\n]*", text))[:600])
@@ -869,7 +891,7 @@ def lane_addonly_rescan_queued(lane: Lane) -> None:
     try:
         plan = ready_plan(lane, host)
         addonly_settings(host)
-        (lane.base / "faults" / "pause-before-native-1").write_text("armed\n")
+        (lane.faults / "pause-before-native-1").write_text("armed\n")
         start = len(host.text())
         host.push(addonly_body(plan))
         host.wait_log(r"FAULT_PAUSED before-native-1", deadline=240, start=start)
@@ -878,7 +900,7 @@ def lane_addonly_rescan_queued(lane: Lane) -> None:
         queued = status(host.api("GET", f"command/{rescan['id']}"))
         note(f"ADDONLY_RESCAN_DURING status={queued}")
         check(queued == "queued", "a stock RescanFolders pushed during the Add-only operation stays QUEUED (no in-process race)")
-        (lane.base / "faults" / "release-before-native-1").write_text("go\n")
+        (lane.faults / "release-before-native-1").write_text("go\n")
         host.wait_log(r"IMPORT_OUTCOME[^\n]*outcome=Completed", start=start, deadline=240)
         deadline = time.monotonic() + 240
         while status(host.api("GET", f"command/{rescan['id']}")) != "completed" and time.monotonic() < deadline:
@@ -915,14 +937,14 @@ def lane_addonly_partial(lane: Lane) -> None:
     try:
         plan = second_plan(lane, host)
         addonly_settings(host)
-        (lane.base / "faults" / "pause-before-native-2").write_text("armed\n")
+        (lane.faults / "pause-before-native-2").write_text("armed\n")
         start = len(host.text())
         host.push(addonly_body(plan))
         host.wait_log(r"FAULT_PAUSED before-native-2", deadline=240, start=start)
         media = host.api("GET", "config/mediamanagement")
         media.update({"watchLibraryForChanges": True})
         host.api("PUT", f"config/mediamanagement/{media['id']}", media)
-        (lane.base / "faults" / "release-before-native-2").write_text("go\n")
+        (lane.faults / "release-before-native-2").write_text("go\n")
         host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=240)
         text = host.text()[start:]
         note("ADDONLY_PARTIAL " + " | ".join(re.findall(r"(?:ADD_ONLY_RESULT|IMPORT_OUTCOME)[^\n]*", text))[:600])
@@ -939,7 +961,7 @@ def lane_addonly_recovery(lane: Lane) -> None:
     try:
         plan = second_plan(lane, host)
         addonly_settings(host)
-        (lane.base / "faults" / "pause-after-native-1").write_text("armed\n")
+        (lane.faults / "pause-after-native-1").write_text("armed\n")
         start = len(host.text())
         host.push(addonly_body(plan))
         host.wait_log(r"FAULT_PAUSED after-native-1", deadline=240, start=start)
@@ -968,7 +990,7 @@ def lane_addonly_never_upgrade(lane: Lane) -> None:
     try:
         plan = ready_plan(lane, host)          # the plan holds an UPGRADE (track 1) and an ADD (track 3)
         addonly_settings(host)
-        (lane.base / "faults" / "pause-after-native-1").write_text("armed\n")
+        (lane.faults / "pause-after-native-1").write_text("armed\n")
         start = len(host.text())
         host.push(addonly_body(plan))
         host.wait_log(r"FAULT_PAUSED after-native-1", deadline=240, start=start)
@@ -987,7 +1009,7 @@ def lane_addonly_never_upgrade(lane: Lane) -> None:
         host.stop()
 
 
-def writer_connect(host: Host, mode: int, approve: str = "") -> dict:
+def writer_connect(host: Host, mode: int, approve: str = "", extra: dict | None = None) -> dict:
     existing = [n for n in host.api("GET", "notification") if n.get("implementation") == "CrescendarrConnect"]
     resource = existing[0] if existing else [s for s in host.api("GET", "notification/schema") if s.get("implementation") == "CrescendarrConnect"][0]
     for f in resource["fields"]:
@@ -995,6 +1017,8 @@ def writer_connect(host: Host, mode: int, approve: str = "") -> dict:
             f["value"] = mode
         if f["name"] == "approveCode":
             f["value"] = approve
+        if extra and f["name"] in extra:
+            f["value"] = extra[f["name"]]
     resource.update({"name": "Crescendarr", "onHealthIssue": False, "tags": resource.get("tags") or []})
     if existing:
         return host.api("PUT", f"notification/{resource['id']}", resource)
@@ -1075,35 +1099,38 @@ def swap_plugin(lane: Lane, dll: Path) -> None:
 
 
 def lane_addonly_foreign_journal(lane: Lane) -> None:
-    """Finding 1: an interrupted FULL-writer (upgrade) operation must not be recovered, registered or linked by the Add-only
-    build. The full writer DLL creates the operation; the Add-only build is then installed in its place."""
-    full = Path(os.environ["CRESCENDARR_FULL_WRITER_DLL"])
-    addonly = next((lane.data / "plugins").rglob("Lidarr.Plugin.Crescendarr.dll"))
-    addonly_copy = lane.base / "addonly-plugin.dll"
-    shutil.copyfile(addonly, addonly_copy)
-    swap_plugin(lane, full)
+    """Finding 1: the Add-only build recovers ONLY Add-only operations. An interrupted operation in the release root is
+    re-labelled as a FULL-writer operation ("mode": "full", as the full writer stores it); recovery, register-placed and
+    link-placed-row must all refuse it with zero change."""
     host = lane.boot()
     try:
         plan = ready_plan(lane, host)
-        crash_at_post_move(lane, host, plan, 1)   # an UPGRADE (track 1) interrupted after stock's move, before its row
+        addonly_settings(host)
+        (lane.faults / "pause-after-native-1").write_text("armed\n")
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        host.wait_log(r"FAULT_PAUSED after-native-1", deadline=240, start=start)
+        host.kill()
     except BaseException:
         host.stop()
         raise
-    swap_plugin(lane, addonly_copy)
+    operation = lane.op_root() / "operation.json"
+    record = json.loads(operation.read_text())
+    record["mode"] = "full"
+    operation.write_text(json.dumps(record))
+    note("FOREIGN_JOURNAL the interrupted operation now carries mode=full (a full-writer operation)")
     host = lane.boot()
     try:
-        check("WRITER_BUILD_READY" in host.text(), "the Add-only build now runs")
         library = lane.base / "library"
         before, frozen = files_state(library), lane.view("foreign-before")
         start = len(host.text())
-        state, _ = recover(host)
+        recover(host)
         op = lane.op_root().name
-        allowed, token, _ = propose(host, op, "register-placed")
-        host.command({"name": "CrescendarrApprove", "operationId": op, "action": "register-placed", "token": token or "0" * 32})
+        host.command({"name": "CrescendarrApprove", "operationId": op, "action": "register-placed", "token": "0" * 32})
         host.command({"name": "CrescendarrApprove", "operationId": op, "action": "link-placed-row", "token": "0" * 32})
         text = host.text()[start:]
         note("FOREIGN_JOURNAL " + " | ".join(re.findall(r"(?:JOURNAL_REVIEW|RECOVERY_[A-Z]+|REGISTER_PLACED[A-Z_]*|LINK_PLACED[A-Z_]*|APPROVAL_[A-Z]+|IMPORT_OUTCOME)[^\n]*", text))[:900])
-        check("only Add-only operations" in text or "not add-only" in text, "the Add-only build refuses a full-writer journal")
+        check("only Add-only operations" in text, "the Add-only build refuses to recover a full-writer operation")
         check("NATIVE_IMPORT" not in text and "REGISTER_PLACED op=" not in text and "APPROVAL_APPLIED" not in text, "no native import, registration or link ran")
         check(files_state(library) == before and lane.view("foreign-after") == frozen, "zero library and row change")
     finally:
@@ -1117,7 +1144,7 @@ def lane_addonly_tamper(lane: Lane) -> None:
     try:
         plan = ready_plan(lane, host)
         addonly_settings(host)
-        (lane.base / "faults" / "pause-before-finish").write_text("armed\n")
+        (lane.faults / "pause-before-finish").write_text("armed\n")
         start = len(host.text())
         host.push(addonly_body(plan))
         host.wait_log(r"FAULT_PAUSED before-finish", deadline=240, start=start)
@@ -1125,7 +1152,7 @@ def lane_addonly_tamper(lane: Lane) -> None:
         check(added.exists(), "track 3 was placed before the final verification")
         added.write_bytes(added.read_bytes()[:-512] + b"\0" * 512)
         note("TAMPER track 3 bytes replaced after its row was linked")
-        (lane.base / "faults" / "release-before-finish").write_text("go\n")
+        (lane.faults / "release-before-finish").write_text("go\n")
         host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=240)
         text = host.text()[start:]
         note("TAMPER_RESULT " + " | ".join(re.findall(r"(?:ADD_ONLY_RESULT|IMPORT_OUTCOME)[^\n]*", text))[:500])
@@ -1174,7 +1201,7 @@ def lane_addonly_ui(lane: Lane) -> None:
         code = re.search(r"approve with code ([0-9A-F]{6})", status_text)
         note("UI_STATUS " + (re.findall(r"Crescendarr Add-only:[^\n]*", status_text) or ["(none)"])[0][:400])
         check(code is not None and "can ADD" in status_text and "upgrades excluded" in status_text, "System > Status shows what would be added, untouched, excluded, and the code")
-        (lane.base / "faults" / "pause-after-native-1").write_text("armed\n")
+        (lane.faults / "pause-after-native-1").write_text("armed\n")
         ui_type_code(page, code.group(1))
         start = len(host.text())
         host.push({"name": "CrescendarrCycle", "reason": "ui-approve"})

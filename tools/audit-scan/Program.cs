@@ -117,6 +117,7 @@ internal static class Program
     {
         if (args.Length == 2 && args[1] == "--profile=addonly")
         {
+            Console.WriteLine("ADDONLY_SCANNED sha256=" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(args[0]))).ToLowerInvariant());
             using var addOnlyStream = File.OpenRead(args[0]);
             using var addOnlyPe = new PEReader(addOnlyStream);
             return ScanAddOnly(addOnlyPe.GetMetadataReader(), addOnlyPe);

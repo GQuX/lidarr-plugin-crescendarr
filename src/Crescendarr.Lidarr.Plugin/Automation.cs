@@ -78,7 +78,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public CrescendarrSettings()
         {
+#if ADDONLY_BUILD
+            Mode = (int)CrescendarrMode.Disabled;   // release default: nothing runs until the operator opts in
+            ObservedClients = Array.Empty<int>();
+            AllowedDownloadFolders = string.Empty;
+            LibraryRoot = string.Empty;
+#else
             Mode = (int)CrescendarrMode.AuditOnly;
+#endif
             CycleMinutes = 5;
             MaxImportsPerCycle = 1;
         }
@@ -105,20 +112,54 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             HelpText = "Type the 6-character code from the Crescendarr health message to approve exactly that proposal: only its missing tracks are added. Each code works once; a changed library or download invalidates it.")]
         public string ApproveCode { get; set; } = string.Empty;
 
+#if ADDONLY_BUILD
+        [FieldDefinition(6, Label = "Enable guarded Add-only", Type = FieldType.Checkbox,
+            HelpText = "Explicit opt-in. Crescendarr then proposes adding MISSING tracks only; nothing happens until you type an approval code. It never replaces, recycles or settles. Read the release notes first.")]
+        public bool EnableAddOnly { get; set; }
+
+        [FieldDefinition(7, Label = "Library root", Type = FieldType.Textbox, HelpText = "Exactly one of Lidarr's root folders (absolute path). Crescendarr's journal lives in <root>/crescendarr.")]
+        public string LibraryRoot { get; set; }
+
+        [FieldDefinition(8, Label = "Download clients", Type = FieldType.Select, SelectOptionsProviderAction = "downloadClients",
+            HelpText = "Only completed downloads of the clients selected here are considered. Nothing is ever removed from a client.")]
+        public IEnumerable<int> ObservedClients { get; set; }
+
+        [FieldDefinition(9, Label = "Allowed download folders", Type = FieldType.Textbox,
+            HelpText = "Absolute folder(s), separated by ';', where those clients' completed downloads appear to Lidarr. Anything else is refused.")]
+        public string AllowedDownloadFolders { get; set; }
+#endif
+
+        public static List<string> ParseFolders(string value) => (value ?? string.Empty)
+            .Split(new[] { ';', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+
         public NzbDroneValidationResult Validate() => new NzbDroneValidationResult(Validator.Validate(this));
     }
 
     /// <summary>The configuration surface: Settings > Connect > Crescendarr. It never writes music and sends nothing anywhere.</summary>
     public sealed class CrescendarrConnect : NotificationBase<CrescendarrSettings>
     {
+#if ADDONLY_BUILD
+        private readonly NzbDrone.Core.Download.IDownloadClientFactory _clients;
+
+        public CrescendarrConnect(NzbDrone.Core.Download.IDownloadClientFactory clients) => _clients = clients;
+
+        public override string Name => "Crescendarr (guarded manual Add-only)";
+#else
         public override string Name => "Crescendarr (EXPERIMENTAL, disposable hosts only)";
+#endif
 
         public override string Link => "https://github.com/GQuX/lidarr-plugin-crescendarr";
 
         public override ValidationResult Test()
         {
             var failures = new List<ValidationFailure>();
+#if ADDONLY_BUILD
+            // Validates the settings being SAVED (stock runs Test on save). Disabled is always valid (the safe default).
+            if (Settings.Mode != (int)CrescendarrMode.Disabled && !CrescendarrGuard.TryRelease(Settings, out _, out var why))
+                failures.Add(new ValidationFailure("Mode", "Crescendarr cannot run with these settings: " + why));
+#else
             if (!CrescendarrGuard.TryRoot(out _, out var why)) failures.Add(new ValidationFailure("Mode", "Crescendarr is inert on this host: " + why));
+#endif
             return new ValidationResult(failures);
         }
 
@@ -129,6 +170,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public override object RequestAction(string action, IDictionary<string, string> query)
         {
+#if ADDONLY_BUILD
+            if (action == "downloadClients")
+            {
+                var clientOptions = _clients.All().OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase)
+                    .Select(d => new { value = d.Id, name = $"{d.Name} ({d.Implementation})" }).ToList();
+                return new { options = clientOptions };
+            }
+#endif
             if (action == "operations" && CrescendarrGuard.TryRoot(out var root, out _))
             {
                 var ops = Path.Combine(root, "crescendarr", "ops");
@@ -235,9 +284,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
         private readonly IAppFolderInfo _appFolder;
 
-        public CrescendarrHealthCheck(ILocalizationService localizationService, IAppFolderInfo appFolder)
+        public CrescendarrHealthCheck(ILocalizationService localizationService, IAppFolderInfo appFolder, INotificationFactory notifications, NzbDrone.Core.RootFolders.IRootFolderService rootFolders)
             : base(localizationService)
         {
+#if ADDONLY_BUILD
+            CrescendarrGuard.Configure(notifications, appFolder, rootFolders);
+#endif
             _appFolder = appFolder;
         }
 
@@ -270,7 +322,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 .Select(o => $"{o.Id} ({o.State})").ToList();
             if (blocked.Count > 0)
                 return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Error, HealthCheckReason.ServerNotification,
-                    $"Crescendarr: {blocked.Count} operation(s) need an operator: {string.Join(", ", blocked)}. " + RecoveryHint() + "Use CrescendarrOperatorStatus, then CrescendarrPropose/CrescendarrApprove.");
+                    $"Crescendarr: {blocked.Count} operation(s) need an operator: {string.Join(", ", blocked)}. " + RecoveryHint() +
+#if ADDONLY_BUILD
+                    "DO NOT roll back to the audit-only build or uninstall while an operation is unresolved (unsupported: the album may stay inconsistent). " +
+#endif
+                    "Use CrescendarrOperatorStatus, then CrescendarrPropose/CrescendarrApprove.");
             var status = Path.Combine(root, "crescendarr", "status-cycle.json");
             if (File.Exists(status))
             {

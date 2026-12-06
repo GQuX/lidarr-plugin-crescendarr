@@ -29,8 +29,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly IConfigService _config;
         private readonly Logger _logger;
 
-        public CrescendarrPlanExecutor(HostAdapter adapter, IRootFolderService rootFolders, IConfigService config, Logger logger)
+        public CrescendarrPlanExecutor(HostAdapter adapter, IRootFolderService rootFolders, IConfigService config,
+            NzbDrone.Core.Notifications.INotificationFactory notifications, IAppFolderInfo appFolder, Logger logger)
         {
+#if ADDONLY_BUILD
+            CrescendarrGuard.Configure(notifications, appFolder, rootFolders);
+#endif
             _adapter = adapter;
             _rootFolders = rootFolders;
             _config = config;
@@ -117,6 +121,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             NzbDrone.Core.Notifications.INotificationFactory notifications, IAppFolderInfo appFolder, NzbDrone.Core.History.IHistoryService history,
             IManageCommandQueue commandQueue, Logger logger)
         {
+#if ADDONLY_BUILD
+            CrescendarrGuard.Configure(notifications, appFolder, rootFolders);
+#endif
             _commandQueue = commandQueue;
             _history = history;
             _appFolder = appFolder;

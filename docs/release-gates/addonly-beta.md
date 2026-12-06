@@ -17,6 +17,20 @@
 
 ## 2. Supported deployment (first Add-only beta)
 
+**Release guard (implemented, Add-only flavor only).** The full experimental writer keeps its disposable-only guard: it refuses to build without `CrescendarrDisposableHostBuild=true` and to run outside a marked CI runner. The Add-only flavor builds without that flag and runs only when **all** of the following hold, checked by every entry point (plan, import, recovery, propose, approve, re-initialization, cycle, health, the startup line):
+- the Crescendarr Connect entry is valid and **Mode** is not **Disabled** (Disabled is the default);
+- **Enable guarded Add-only** is ticked (an explicit opt-in);
+- the host is Linux running Lidarr **3.1.6.5079**;
+- AppData is on persistent **local** storage;
+- **Library root** is exactly one of Lidarr's root folders, reached without links;
+- at least one **approved download client** is selected, and only completed folders inside the **Allowed download folders** are considered.
+
+Unconfigured, the build logs `READY configured=false reason=…` and does nothing.
+
+**Test-only paths:**
+- writer fault points exist only on a marked disposable host;
+- the UI lane's login-free access (`Lidarr__Auth__Method=External`) is set only for that lane's disposable host (`CRESCENDARR_UI_LANE=1`).
+
 - **Lidarr:** 3.1.6.5079 stable only (official binary or LinuxServer.io `3.1.6.5079-ls49`), Linux, .NET 8.
 - **One Lidarr host manages the library.** Several Lidarr instances or hosts on the same library are unsupported; a second instance is refused by the instance-bound journal identity, which is not claimed as general cross-host locking.
 - **Lidarr AppData on persistent local storage** (refused on network or unknown filesystems). The library may be local or on kernel CIFS/SMB.
@@ -85,25 +99,32 @@ The baseline row (`three-addonly`) shows the format for each lane's evidence.
 - the audit build ignores `crescendarr-writer/` and `<root>/crescendarr/`;
 - upgrading again finds the journal intact (same instance identity).
 
-**Lanes to add before a candidate:**
-- install audit beta 2;
-- upgrade to the Add-only candidate;
-- approve one add;
-- roll back to audit beta 2;
-- re-upgrade;
-- uninstall.
+**Implemented lane** `addonly-lifecycle` (LinuxServer.io 3.1.6.5079-ls49):
+1. The **published** audit beta 2 asset is pinned by SHA-256, configured and run.
+2. Upgrade to the candidate: it loads **inert**, creates no writer state, and leaves the audit state and the library unchanged.
+3. Explicit configuration, then approval by code; the import is killed mid-add. While it is unresolved, the health message carries **"DO NOT roll back to the audit-only build or uninstall while an operation is unresolved"**. The recovery code completes it.
+4. Rollback to audit beta 2, after resolution: it runs, and every writer state file is byte-identical.
+5. Re-upgrade: the journal reopens Present.
+6. Stock `UninstallPlugin`: no Crescendarr code runs; the library is unchanged; state files remain.
 
-Each lane runs in the LinuxServer.io container (M27 style).
+The upgrade step places the candidate DLL in the stock installer's folder. Installer discovery of an Add-only release is verified only after publication, with the real-API post-publication check, as for beta 2.
+
+**Rollback while an operation is unresolved is unsupported.** The health message, the release notes and the operator guide must say so prominently.
 
 ## 6. Packaging requirements
 
-- **Asset:** `Crescendarr-v<version>-addonly.net8.0.zip`, containing exactly `Lidarr.Plugin.Crescendarr.dll`, with its `.sha256` file.
+- **Asset:** `Crescendarr-v<version>.net8.0.zip` with `<version>` = `X.Y.Z-addonly-beta.N` (implemented: `tools/package_addonly.py`), containing exactly `Lidarr.Plugin.Crescendarr.dll`, with its `.sha256` file.
 - **Packager:** must verify, before zipping, that the DLL:
   - passes `--profile=addonly`;
   - carries the `ADDONLY_BUILD` startup marker;
   - is **not** the full writer, and **not** the audit build.
 
   It must be deterministic (two runs, byte-identical), and the artifact must come from CI at the validated commit, never a local build.
+
+  **Implemented:**
+  - the packager requires the scan report of the same DLL (`ADDONLY_SCANNED sha256=…`, plus `ADDONLY_SCAN_OK` with no violations);
+  - it refuses the audit build and the full writer by marker;
+  - `addonly-scan` packages twice (byte-identical) and requires the packager to refuse the full writer.
 - **Release notes** must state:
   - Add-only only;
   - the CDH-off cost;
@@ -116,8 +137,8 @@ Each lane runs in the LinuxServer.io container (M27 style).
 
 ## 7. Blockers before any Add-only release candidate
 
-1. **Disposable-host guard.** The writer, flavor included, still refuses to build without `CrescendarrDisposableHostBuild=true` and refuses to run outside a CI runner with the synthetic opt-in. A **release-mode guard** must replace it, with a design and review of its own: explicit operator opt-in, the supported-deployment checks of §2, and Add-only flavor only.
+1. **Release guard:** implemented for the Add-only flavor (§2). It needs **review**. The full writer remains disposable-only.
 2. Review and merge of #92 → #93 → #97 → #98, with the final milestone validation green.
-3. The upgrade and rollback lanes (§5), and an Add-only packager (§6).
+3. A green `addonly-build.yml` (scan, packaging, lanes, lifecycle) at the candidate commit.
 4. #72 remains open until the matrix is green on the final head. The residual risk (a freeze inside stock I/O holds the import) must be stated in the release notes.
 5. Owner approval of the candidate (commit, run, artifact, checksums), then publication per the procedure.
