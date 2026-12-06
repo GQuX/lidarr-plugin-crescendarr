@@ -31,7 +31,7 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_disposable_m17 as m17  # noqa: E402
 from run_disposable_m17 import Failure, check, note, sha, status  # noqa: E402
-from run_disposable_m27 import NAME, PUBLISHED_V1_ZIP_SHA256, URL, DockerHost, add_client, build_ready, connect, connect_fields, cycle, plugins  # noqa: E402
+from run_disposable_m27 import NAME, PUBLISHED_V1_ZIP_SHA256, URL, DockerHost, add_client, connect, connect_fields, cycle, plugins  # noqa: E402
 
 REPO = "GQuX/lidarr-plugin-crescendarr"
 V1, V2 = "0.25.0-audit-beta.1", "0.25.0-audit-beta.2"
@@ -39,6 +39,12 @@ V2_COMMIT = "5a6f4e15e714cd2670d3ffe40497e4e54036192b"
 V2_ZIP_SHA256 = "2ce2b0e4ee057d617104bdc7212fcf1ebe66d1e7b6b617ccb2f6fba5699bc4df"
 V2_DLL_SHA256 = "c4f1434ea65599dee6b648179730a0437465170db8da1b09638a26f065edde16"
 PLUGIN_DIR = Path("plugins") / "GQuX" / "lidarr-plugin-crescendarr"
+
+
+def build_ready(host) -> str:
+    """The WHOLE last AUDIT_BUILD_READY line (M27's helper keeps only 80 characters, which cuts off libraryWrites=...)."""
+    lines = re.findall(r"CRESCENDARR AUDIT_BUILD_READY [^\n]*", host.text())
+    return lines[-1] if lines else ""
 
 
 def github(path: str):
