@@ -78,11 +78,13 @@ def update_path(image: str, base: Path, beta2: bytes) -> None:
         note(f"UPDATE_OFFER {listed[0]}")
         check(listed[0]["updateAvailable"] is True and "addonly-beta.1" in (listed[0].get("availableVersion") or ""),
               "against the REAL GitHub API, Lidarr offers v0.26.0-addonly-beta.1 as the update to audit beta 2")
-        audit_state = tree(data / "crescendarr-audit")
         check(status(host.command({"name": "InstallPlugin", "githubUrl": URL}, deadline=300)) == "completed", "the stock installer installed the update")
         check(sorted(p.name for p in folder.iterdir()) == ["Lidarr.Plugin.Crescendarr.dll"] and sha(folder / "Lidarr.Plugin.Crescendarr.dll") == DLL_SHA256,
               "the installer downloaded EXACTLY the approved DLL")
-        host.restart("CRESCENDARR READY")
+        # Baseline once Lidarr has STOPPED: audit beta 2 keeps running its own scheduled cycles until the restart.
+        host.stop()
+        audit_state = tree(data / "crescendarr-audit")
+        host.start("CRESCENDARR READY")
         ready = re.findall(r"CRESCENDARR (?:WRITER_BUILD_READY|READY)[^\n]*", host.text())
         note("UPDATED_READY " + " | ".join(r[:200] for r in ready[-2:]))
         check(any("WRITER_BUILD_READY flavor=\"guarded manual Add-only\"" in r for r in ready) and "READY configured=false" in ready[-1],
