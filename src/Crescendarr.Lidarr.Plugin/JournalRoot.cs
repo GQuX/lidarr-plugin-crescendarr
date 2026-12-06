@@ -65,6 +65,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public static string IdentityPath(string root) => Path.Combine(OpsFolder(root), IdentityName);
 
+        /// <summary>
+        /// This Lidarr instance's identity (local AppData). The journal identity records the instance that created it; only
+        /// that instance may complete an unfinished initialization or reopen the store. A second instance (another host, a
+        /// lost AppData) is refused, including when two instances initialize the same empty journal simultaneously.
+        /// </summary>
+        public static string InstancePath(string appData) => Path.Combine(appData, MarkerFolder, "instance.json");
+
         public static bool IsStoreId(string? value) => value is { Length: 32 } && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
         public static bool IsOperationId(string? value) =>
@@ -128,8 +135,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             switch (Disk.Probe(IdentityPath(root)))
             {
                 case Disk.PathState.File:
-                    if (!TryReadBounded(IdentityPath(root), MaxIdentityBytes, out rawIdentity, out var why) || !TryParseIdentity(rawIdentity!, out identityId, out why))
+                    if (!TryReadBounded(IdentityPath(root), MaxIdentityBytes, out rawIdentity, out var why) || !TryParseIdentity(rawIdentity!, out identityId, out var owner, out why))
                         return Fail(JournalRootStatus.Unreadable, "the journal store identity is unreadable or invalid: " + why, marker, rawM: rawMarker, rawI: rawIdentity, folders: folders);
+                    if (!TryReadInstance(appData, out var local, out why))
+                        return Fail(JournalRootStatus.Unreadable, "this instance's identity record is invalid: " + why, marker, identityId, rawMarker, rawIdentity, folders);
+                    if (!string.Equals(owner, local, StringComparison.Ordinal))
+                        return Fail(JournalRootStatus.Unreadable, $"the journal store belongs to another Lidarr instance ({owner}; this instance is {local ?? "not yet identified"}): one Lidarr host manages a library; a second instance, a simultaneous first initialization or a lost AppData is refused",
+                            marker, identityId, rawMarker, rawIdentity, folders);
                     break;
                 case Disk.PathState.Absent:
                     break;
@@ -197,7 +209,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     if (storeId == null)
                     {
                         storeId = Guid.NewGuid().ToString("N");
-                        Disk.WriteDurable(IdentityPath(root), Encoding.UTF8.GetBytes(IdentityJson(storeId)), replace: false);
+                        // Atomic create, never overwritten: of two instances initializing simultaneously only one succeeds,
+                        // and the other then reads an identity owned by another instance (Unreadable).
+                        Disk.WriteDurable(IdentityPath(root), Encoding.UTF8.GetBytes(IdentityJson(storeId, EnsureInstance(appData))), replace: false);
                     }
 
                     if (current.Marker == null)
@@ -334,7 +348,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     })), replace: false);
 
                     if (folder == Disk.PathState.Absent) Directory.CreateDirectory(ops);
-                    if (identityId == null) Disk.WriteDurable(IdentityPath(root), Encoding.UTF8.GetBytes(IdentityJson(storeId)), replace: false);
+                    var instance = EnsureInstance(appData);
+                    if (identityId == null) Disk.WriteDurable(IdentityPath(root), Encoding.UTF8.GetBytes(IdentityJson(storeId, instance)), replace: false);
+                    else Disk.WriteDurable(IdentityPath(root), Encoding.UTF8.GetBytes(IdentityJson(storeId, instance)), replace: true);   // explicit, attested adoption by this instance
                     var fresh = new Marker(Path.GetFullPath(root), storeId, DateTime.UtcNow, keep);
                     Disk.WriteDurable(markerPath, Encoding.UTF8.GetBytes(MarkerJson(fresh)), replace: markerState == Disk.PathState.File);
                     var after = Read(root, appData);
@@ -351,7 +367,48 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         // ------------------------------------------------------------------ strict records
 
-        private static string IdentityJson(string storeId) => JsonSerializer.Serialize(new { Schema, StoreId = storeId });
+        private static string IdentityJson(string storeId, string instanceId) => JsonSerializer.Serialize(new { Schema, StoreId = storeId, InstanceId = instanceId });
+
+        /// <summary>This instance's id, or null when none was recorded yet; false when the record is invalid.</summary>
+        private static bool TryReadInstance(string appData, out string? instanceId, out string why)
+        {
+            instanceId = null;
+            why = string.Empty;
+            switch (Disk.Probe(InstancePath(appData)))
+            {
+                case Disk.PathState.Absent:
+                    return true;
+                case Disk.PathState.File:
+                    if (!TryReadBounded(InstancePath(appData), MaxIdentityBytes, out var text, out why) || !TryParseObject(text!, new[] { "Schema", "InstanceId" }, out var root, out why)) return false;
+                    if (!SchemaOk(root, out why)) return false;
+                    var id = root.GetProperty("InstanceId");
+                    if (id.ValueKind != JsonValueKind.String || !IsStoreId(id.GetString())) { why = "InstanceId is missing or not 32 lowercase hex characters"; return false; }
+                    instanceId = id.GetString();
+                    return true;
+                default:
+                    why = "the instance record cannot be examined";
+                    return false;
+            }
+        }
+
+        /// <summary>This instance's id, created (atomically, never overwritten) on first use.</summary>
+        private static string EnsureInstance(string appData)
+        {
+            if (!TryReadInstance(appData, out var existing, out var why)) throw new IOException("invalid instance record: " + why);
+            if (existing != null) return existing;
+            Directory.CreateDirectory(Path.GetDirectoryName(InstancePath(appData))!);
+            try
+            {
+                Disk.WriteDurable(InstancePath(appData), Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { Schema, InstanceId = Guid.NewGuid().ToString("N") })), replace: false);
+            }
+            catch (IOException) when (Disk.Probe(InstancePath(appData)) == Disk.PathState.File)
+            {
+                // Created concurrently in this AppData: use the one that won.
+            }
+
+            if (!TryReadInstance(appData, out var created, out why) || created == null) throw new IOException("instance record not readable after creation: " + why);
+            return created;
+        }
 
         private static string MarkerJson(Marker m) =>
             JsonSerializer.Serialize(new { Schema, m.Root, m.StoreId, CreatedUtc = m.CreatedUtc.ToUniversalTime().ToString("O"), m.Operations });
@@ -375,14 +432,20 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
         }
 
-        private static bool TryParseIdentity(string text, out string? storeId, out string why)
+        private static bool TryParseIdentity(string text, out string? storeId, out string why) => TryParseIdentity(text, out storeId, out _, out why);
+
+        private static bool TryParseIdentity(string text, out string? storeId, out string? instanceId, out string why)
         {
             storeId = null;
-            if (!TryParseObject(text, new[] { "Schema", "StoreId" }, out var root, out why)) return false;
+            instanceId = null;
+            if (!TryParseObject(text, new[] { "Schema", "StoreId", "InstanceId" }, out var root, out why)) return false;
             if (!SchemaOk(root, out why)) return false;
             var id = root.GetProperty("StoreId");
             if (id.ValueKind != JsonValueKind.String || !IsStoreId(id.GetString())) { why = "StoreId is missing or not 32 lowercase hex characters"; return false; }
+            var owner = root.GetProperty("InstanceId");
+            if (owner.ValueKind != JsonValueKind.String || !IsStoreId(owner.GetString())) { why = "InstanceId is missing or not 32 lowercase hex characters"; return false; }
             storeId = id.GetString();
+            instanceId = owner.GetString();
             return true;
         }
 
