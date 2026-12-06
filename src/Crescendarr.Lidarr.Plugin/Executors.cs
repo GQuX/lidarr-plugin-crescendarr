@@ -133,7 +133,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public void Execute(CrescendarrImportCommand message)
         {
             // Ownership: the writer reservation is taken BEFORE any state is read for a mutation decision.
-            using var reservation = Reserve(CrescendarrGuard.RequireRoot(), "import", out var unreserved);
+            // Taken FIRST: it lives on local AppData and cannot block, unlike RequireRoot's storage checks (#72 matrix).
+            using var reservation = Reserve(null, "import", out var unreserved);
             if (reservation == null)
             {
                 CrescendarrGuard.Emit(_logger, $"IMPORT_REFUSED download=\"{message.DownloadId}\" reason=\"{unreserved}\" mutations=0");
@@ -351,7 +352,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public void Execute(CrescendarrRecoverCommand message)
         {
-            using var reservation = Reserve(CrescendarrGuard.RequireRoot(), "recover", out var unreserved);
+            using var reservation = Reserve(null, "recover", out var unreserved);
             if (reservation == null)
             {
                 CrescendarrGuard.Emit(_logger, "RECOVERY_REFUSED " + unreserved);
