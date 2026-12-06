@@ -44,6 +44,8 @@ ASSET_PORT = 18999
 V1, V2 = "0.25.0-audit-beta.1", "0.25.0-audit-beta.2"
 # Beta 2 RC: V1 is the ACTUAL published beta 1 asset (downloaded by the workflow), pinned by its published SHA-256.
 PUBLISHED_V1_ZIP_SHA256 = "70063a9e74b002e329e303838da88fa3c10c029f377a94349c2d752f459c83a6"
+# A release target that is a raw commit SHA (what `gh release create --target <sha>` records); see the regression below.
+SHA_TARGET = "5a6f4e15e714cd2670d3ffe40497e4e54036192b"
 WRONG = "Crescendarr Synthetic Album [wrong edition]"
 # History event types that are stock's own library writes (Lidarr EntityHistoryEventType).
 STOCK_WRITE_EVENTS = {2: "ArtistFolderImported", 3: "TrackFileImported", 5: "TrackFileDeleted", 6: "TrackFileRenamed", 7: "AlbumImportIncomplete", 8: "DownloadImported", 9: "TrackFileRetagged"}
@@ -372,9 +374,18 @@ def run(bin_dir: Path, seeder: Path, candidate: Path, sab_dir: Path, python: str
         check("AUDIT_CYCLE_SUMMARY" in v1_summary and (lane.data / "crescendarr-audit" / "report.json").exists(), "beta 1 ran an audit cycle and wrote its own state")
         v1_settings = connect_fields(host)
         note(f"BETA1_CONNECT {json.dumps(v1_settings)}")
-        write_releases(releases, [release(f"v{V2}", native2.name, ASSET_PORT, "2026-11-24T00:00:00Z", BODY), release(f"v{V1}", native1.name, ASSET_PORT, "2026-11-23T00:00:00Z", BODY)])
+        # Regression (beta 2 publication, 2026-12-06): stock PluginService keeps only releases whose target_commitish is a
+        # default tree (master/main) for a repository URL without a tree. A release created with target_commitish = a
+        # commit SHA is invisible to the installer and the update check, even with a correct tag and assets.
+        write_releases(releases, [release(f"v{V2}", native2.name, ASSET_PORT, "2026-11-24T00:00:00Z", BODY, target=SHA_TARGET),
+                                  release(f"v{V1}", native1.name, ASSET_PORT, "2026-11-23T00:00:00Z", BODY)])
         listed = [p for p in plugins(host) if p["name"] == "lidarr-plugin-crescendarr"][0]
-        check(listed["updateAvailable"] is True and listed["availableVersion"] == "0.25.0.0 (audit-beta.2)", "beta 2 is detected as an update to the published beta 1")
+        check(listed["updateAvailable"] is False and listed["availableVersion"] == "0.25.0.0 (audit-beta.1)",
+              "regression: a release whose target_commitish is a commit SHA is NOT discovered for the default repository URL")
+        write_releases(releases, [release(f"v{V2}", native2.name, ASSET_PORT, "2026-11-24T00:00:00Z", BODY, target="main"),
+                                  release(f"v{V1}", native1.name, ASSET_PORT, "2026-11-23T00:00:00Z", BODY)])
+        listed = [p for p in plugins(host) if p["name"] == "lidarr-plugin-crescendarr"][0]
+        check(listed["updateAvailable"] is True and listed["availableVersion"] == "0.25.0.0 (audit-beta.2)", "beta 2 (target_commitish=main) is detected as an update to the published beta 1")
         check(status(host.command({"name": "InstallPlugin", "githubUrl": URL}, deadline=240)) == "completed", "stock installer upgraded beta 1 to beta 2 in place")
         host.restart("CRESCENDARR AUDIT_BUILD_READY")
         check(f"version={V2}+" in build_ready(host), "after restart the beta 2 candidate runs")

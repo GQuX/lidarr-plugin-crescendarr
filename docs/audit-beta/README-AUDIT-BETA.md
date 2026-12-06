@@ -1,6 +1,6 @@
 # Crescendarr audit-only beta: read-only preview for Lidarr
 
-> **Current pre-release:** v0.25.0-audit-beta.2 (release candidate; **not yet published**). The published pre-release is [v0.25.0-audit-beta.1](https://github.com/GQuX/lidarr-plugin-crescendarr/releases/tag/v0.25.0-audit-beta.1) (November 24, 2026). Neither build can write to your music library.
+> **Current pre-release:** [v0.25.0-audit-beta.2](https://github.com/GQuX/lidarr-plugin-crescendarr/releases/tag/v0.25.0-audit-beta.2) (published December 6, 2026). The previous pre-release is [v0.25.0-audit-beta.1](https://github.com/GQuX/lidarr-plugin-crescendarr/releases/tag/v0.25.0-audit-beta.1) (November 24, 2026). Neither build can write to your music library.
 
 ## What it does
 

@@ -1,6 +1,6 @@
 # Crescendarr change log (operator-facing)
 
-## 0.25.0-audit-beta.2 (release candidate, not published)
+## 0.25.0-audit-beta.2 (published December 6, 2026)
 
 Still **audit-only**: it previews and reports, and cannot write to the library.
 

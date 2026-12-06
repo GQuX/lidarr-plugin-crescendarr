@@ -81,7 +81,12 @@ def main() -> int:
 
 
 def release(tag: str, asset_name: str, asset_port: int, published: str, body: str, draft: bool = False, target: str = "main") -> dict:
-    """A GitHub API release object with exactly the fields Lidarr 3.1.6.5079's Release resource reads."""
+    """A GitHub API release object with exactly the fields Lidarr 3.1.6.5079's Release resource reads.
+
+    `target` is GitHub's `target_commitish` exactly as the real API returns it: the branch NAME when a release is created
+    from an existing tag with `--target main` (or by default), but the raw commit SHA when it was created with
+    `--target <sha>`. Lidarr only discovers releases whose target_commitish is a default tree (master/main) for a
+    repository URL without a tree, so tests must set it explicitly when modelling a SHA-targeted release."""
     return {
         "url": f"https://api.github.com/repos/GQuX/lidarr-plugin-crescendarr/releases/{abs(hash(tag)) % 10**8}",
         "html_url": f"https://github.com/GQuX/lidarr-plugin-crescendarr/releases/tag/{tag}",
