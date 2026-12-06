@@ -30,7 +30,10 @@ class CifsShare:
         self.password = secrets.token_urlsafe(18)
         self.conf = state / "smb.conf"
         self.process: subprocess.Popen | None = None
-        self.options = ("vers=3.1.1,soft,echo_interval=2,retrans=1,actimeo=1,serverino,"
+        # #72 investigation: CRESCENDARR_CIFS_HARD=1 mounts "hard" (the D-state-prone production default of many NAS
+        # setups) instead of the M23 lanes' "soft".
+        mode = "hard" if os.environ.get("CRESCENDARR_CIFS_HARD") == "1" else "soft"
+        self.options = (f"vers=3.1.1,{mode},echo_interval=2,retrans=1,actimeo=1,serverino,"
                         f"uid={os.getuid()},gid={os.getgid()},file_mode=0664,dir_mode=0775")
 
     # ------------------------------------------------------------------ server

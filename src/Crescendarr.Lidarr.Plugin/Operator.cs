@@ -85,6 +85,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public void Execute(CrescendarrProposeCommand message)
         {
+            // #72 latch: no operator action while a storage probe is still blocked in the kernel.
+            if (StorageGate.Latched is { } latched)
+            {
+                CrescendarrGuard.Emit(_logger, "WRITER_REFUSED command=propose reason=\"" + latched + "\" mutations=0");
+                throw new CommandFailedException("Crescendarr propose refused: " + latched);
+            }
+
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
             Admit(root, "propose");
@@ -94,6 +101,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public void Execute(CrescendarrApproveCommand message)
         {
+            // #72 latch: no operator action while a storage probe is still blocked in the kernel.
+            if (StorageGate.Latched is { } latched)
+            {
+                CrescendarrGuard.Emit(_logger, "WRITER_REFUSED command=approve reason=\"" + latched + "\" mutations=0");
+                throw new CommandFailedException("Crescendarr approve refused: " + latched);
+            }
+
             var root = CrescendarrGuard.RequireRoot();
             CrescendarrGuard.RequireHostConfined(root, _rootFolders, _config);
             Admit(root, "approve");
