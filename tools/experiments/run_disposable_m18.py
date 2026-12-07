@@ -43,7 +43,7 @@ LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan"
          "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced", "three-journal-admission", "three-addonly", "three-addonly-history-ambiguous", "three-addonly-config-change",
          "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval",
          "three-addonly-foreign-journal", "three-addonly-tamper", "three-addonly-ui", "three-addonly-sibling-root",
-         "three-addonly-identity-boundary")
+         "three-addonly-identity-boundary", "three-addonly-identity-duration")
 GOOD = "Crescendarr Synthetic Album [good]"
 MP3_256, FLAC = 3, 6
 
@@ -964,6 +964,46 @@ def lane_addonly_partial(lane: Lane) -> None:
         host.stop()
 
 
+def lane_addonly_identity_duration(lane: Lane) -> None:
+    """Regression (beta 3 review): the duration corroboration must use the file's freshly DECODED length on every path,
+    including an operator action where no stock decision (no cached ParsedTrackInfo) exists. Stock moves the missing track
+    into the library and the daemon is killed before the row; after the restart the track's catalog LENGTH changes (title
+    and number unchanged); register-placed must be refused for DURATION_MISMATCH and must create no row."""
+    host = lane.boot()
+    tid = lane.track_id(3)
+    try:
+        plan = ready_plan(lane, host)
+        addonly_settings(host)
+        (lane.faults / f"pause-post-move-{tid}").write_text("armed\n")
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        host.wait_log(rf"FAULT_PAUSED post-move-{tid}", deadline=240, start=start)
+        check(lane.audio(3).exists(), "the file was placed in the library before the row (post-move crash point)")
+        host.kill()
+    except BaseException:
+        host.stop()
+        raise
+    lane.sql('UPDATE "Tracks" SET "Duration" = "Duration" + 60000 WHERE "Id" = ?', (tid,))
+    host = lane.boot()
+    try:
+        state, text = recover(host)
+        note("IDENTITY_DURATION_RECOVERY " + " | ".join(re.findall(r"IMPORT_OUTCOME[^\n]*", text))[:300])
+        check("outcome=OperatorApprovalRequired" in text or "outcome=RequiresReview" in text, "recovery stops for the operator (placed file without a row)")
+        op = lane.op_root().name
+        allowed, token, line = propose(host, op, "register-placed")
+        refused_text = line
+        if allowed and token:
+            result, approve_text = approve(host, op, "register-placed", token)
+            refused_text += " " + approve_text
+            note(f"IDENTITY_DURATION_APPROVE {result}")
+        note("IDENTITY_DURATION_OPERATOR " + " | ".join(re.findall(r"(?:REGISTER_PLACED_REFUSED|PROPOSAL op=)[^\n]{0,300}", refused_text + host.text()))[-700:])
+        check("DURATION_MISMATCH" in host.text(), "the operator action is refused for DURATION_MISMATCH (fresh decoded length, no cached parse)")
+        check(lane.view("duration-operator")[3]["trackFileId"] == 0, "no row was created for the placed file")
+        album_untouched(lane, "duration-operator")
+    finally:
+        host.stop()
+
+
 def lane_addonly_identity_boundary(lane: Lane) -> None:
     """Swapped-ID rule at the EXECUTION and RECOVERY boundary: after approval, immediately before the native add, the target
     track's catalog title changes so the staged file no longer corroborates it. The step check must refuse (nothing added),
@@ -1375,6 +1415,7 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "three-addonly-ui": lambda: lane_addonly_ui(lane),
         "three-addonly-sibling-root": lambda: lane_addonly_sibling_root(lane),
         "three-addonly-identity-boundary": lambda: lane_addonly_identity_boundary(lane),
+        "three-addonly-identity-duration": lambda: lane_addonly_identity_duration(lane),
     }[name]()
     note(f"M18_LANE_COMPLETE {name}")
 

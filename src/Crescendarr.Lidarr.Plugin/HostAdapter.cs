@@ -242,7 +242,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 // flagrantly. Re-checked at execution (plan identity) and before every native add (AddOnlyStepProblem).
                 if (identity)
                 {
-                    var problems = Corroboration(local.Path, info, track, local.Release.Id == o.MonitoredRelease.Id ? o.AlbumTracks : o.CandidateTracks);
+                    var problems = Corroboration(local.Path, track, local.Release.Id == o.MonitoredRelease.Id ? o.AlbumTracks : o.CandidateTracks);
                     o.Corroboration[key] = problems;
                     identity = problems.IsEmpty;
                 }
@@ -359,9 +359,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         /// <summary>
         /// Swapped-ID rule for one file against one catalog track, from the file's EMBEDDED tags (stock's own tag reader) and
-        /// decoded length. An unreadable file cannot corroborate anything.
+        /// decoded length (AudioTag.Duration, read fresh here: never a cached parse, so no caller can skip it). An unreadable file cannot
+        /// corroborate anything.
         /// </summary>
-        public static ImmutableArray<string> Corroboration(string path, ParsedTrackInfo info, Track track, List<Track> releaseTracks)
+        public static ImmutableArray<string> Corroboration(string path, Track track, List<Track> releaseTracks)
         {
             AudioTag tag;
             try
@@ -382,7 +383,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 ? releaseTracks.Where(t => t.MediumNumber == track.MediumNumber).OrderBy(t => t.AbsoluteTrackNumber).ThenBy(t => t.Id).ToList().FindIndex(t => t.Id == track.Id) + 1
                 : 0;
             return IdentityCorroboration.Problems(
-                new IdentityCorroboration.Embedded(tag.Title, (int)tag.Track, (int)tag.Disc, (int)Math.Round((info?.Duration ?? TimeSpan.Zero).TotalMilliseconds)),
+                new IdentityCorroboration.Embedded(tag.Title, (int)tag.Track, (int)tag.Disc, (int)Math.Round(tag.Duration.TotalMilliseconds)),
                 new IdentityCorroboration.Matched(track.Title ?? string.Empty, track.AbsoluteTrackNumber, total, track.MediumNumber, track.Duration, mediumPosition));
         }
 

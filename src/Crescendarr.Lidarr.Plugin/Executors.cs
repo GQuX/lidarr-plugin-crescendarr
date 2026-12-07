@@ -1328,8 +1328,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var add = context.Manifest.AdditionBindingFor(fresh.Id);
             var path = File.Exists(add.IncomingPath) ? add.IncomingPath : File.Exists(add.DestinationPath) ? add.DestinationPath : null;
             if (path == null) return null;   // nothing to read: the journal's own byte/identity checks decide
-            var info = context.StagedDecisionByTrack.TryGetValue(fresh.Id, out var staged) ? staged.Item.FileTrackInfo : null;
-            var problems = HostAdapter.Corroboration(path, info, fresh, _tracks.GetTracksByRelease(fresh.AlbumReleaseId));
+            var problems = HostAdapter.Corroboration(path, fresh, _tracks.GetTracksByRelease(fresh.AlbumReleaseId));
             return problems.IsEmpty ? null : $"track {fresh.Id}: the file does not corroborate the track ({string.Join(",", problems)}); nothing is added";
         }
 
