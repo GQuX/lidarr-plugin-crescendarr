@@ -2,7 +2,7 @@
 // IDs is absent, malformed, a merged (old) ID or a mismatch; stock's own per-track match distance and its components;
 // the track it was matched to and whether that track already has a file; how unique the match is on the MONITORED
 // release (best vs second-best stock track distance); each stock rejection classified as album-wide, per-track or
-// quality-only. For an edition mismatch, stock is re-run against the MONITORED release (stock's manual-import override,
+// quality-only. For an edition mismatch, stock is re-run against the MONITORED release (stock's release override,
 // read-only) so recordings can be compared across editions.
 //
 // Nothing here decides eligibility: MergePlanner, IdentityVerified, plan IDs and dispositions are untouched, and this
@@ -19,7 +19,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 {
     public static class IdentityFacts
     {
-        public const int Schema = 3;
+        public const int Schema = 4;
 
         // Stock album-level specifications copy their rejection onto EVERY track of the release (ImportDecisionMaker).
         private static readonly string[] AlbumLevel =
@@ -69,7 +69,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return failing.Count == 0 ? "ids-match" : string.Join("|", failing);
         }
 
-        public static string Json(Observation o, Func<bool, List<ImportDecision<LocalTrack>>> monitoredReidentification)
+        public static string Json(Observation o, Func<bool, List<ImportDecision<LocalTrack>>> monitoredReidentification, Observation selective = null)
         {
             var monitoredTracks = o.AlbumTracks ?? new List<Track>();
             var editionMatches = o.CandidateRelease != null && o.MonitoredRelease != null && o.CandidateRelease.Id == o.MonitoredRelease.Id;
@@ -81,8 +81,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             object crossEdition = !editionMatches && o.MonitoredRelease != null && o.Blocked == null
                 ? Forced(o, monitoredTracks, () => monitoredReidentification(true), "stock re-identification forced onto the monitored release, new-download (automatic) mode")
                 : null;
-            object manualImport = (!editionMatches || albumRejected) && o.MonitoredRelease != null && o.Blocked == null
-                ? Forced(o, monitoredTracks, () => monitoredReidentification(false), "stock re-identification forced onto the monitored release, Manual Import mode (NewDownload=false)")
+            object existingFileIdentification = (!editionMatches || albumRejected) && o.MonitoredRelease != null && o.Blocked == null
+                ? Forced(o, monitoredTracks, () => monitoredReidentification(false), "stock re-identification forced onto the monitored release in EXISTING-FILE identification (NewDownload=false; not stock Manual Import, which identifies with NewDownload=true)")
                 : null;
             var rejections = o.Decisions.SelectMany(d => d.Rejections.Select(r => r.Reason ?? string.Empty)).Distinct().OrderBy(r => r, StringComparer.Ordinal)
                 .Select(r => new { text = r, scope = Scope(r), files = o.Decisions.Count(d => d.Rejections.Any(x => x.Reason == r)) });
@@ -113,7 +113,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 stockRejections = rejections,
                 candidates,
                 crossEdition,
-                manualImport,
+                existingFileIdentification,
+                selective = Selective(selective),
             }, new JsonSerializerOptions { WriteIndented = true });
         }
 
@@ -185,6 +186,31 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 plausibleWithoutIds,
                 planner = plannedDecision == null ? null : new { action = plannedDecision.Action.ToString(), reason = plannedDecision.ReasonCode },
             };
+        }
+
+        /// <summary>
+        /// Schema 4: the selective proposal as the writer computes it (read-only): identity-qualified files and targets,
+        /// whether stock positively approves exactly that set (executable) or why not (completeness-blocked), the
+        /// individually excluded files with their reasons, and the contested target tracks.
+        /// </summary>
+        private static object Selective(Observation s)
+        {
+#if CRESCENDARR_AUDIT_BUILD
+            return null;
+#else
+            if (s == null) return null;
+            var files = s.Identity?.Files ?? System.Collections.Immutable.ImmutableArray<global::Crescendarr.Core.Identity.FileVerdict>.Empty;
+            return new
+            {
+                executable = s.Blocked == null && s.Plan != null,
+                completenessBlocked = s.Blocked?.StartsWith("COMPLETENESS_BLOCKED", StringComparison.Ordinal) == true,
+                blocked = s.Blocked,
+                planId = s.Blocked == null ? s.Plan?.PlanId : null,
+                albumDoubts = s.Identity?.AlbumDoubts,
+                contested = s.Identity?.Contested,
+                files = files.Select(f => new { key = f.Key, targetTrackId = f.TargetTrackId, outcome = f.Outcome.ToString(), strictIds = f.StrictIds, reasons = f.Reasons }),
+            };
+#endif
         }
 
         private static object Forced(Observation o, List<Track> monitoredTracks, Func<List<ImportDecision<LocalTrack>>> decide, string method)

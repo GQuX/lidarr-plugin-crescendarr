@@ -124,8 +124,64 @@ def run(bin_dir: Path, seeder: Path, base: Path) -> None:
         check(db(data, 'SELECT "Id", "RelativePath", "TrackFileId" FROM "LyricFiles" ORDER BY "Id"') == lyrics_before, "(5) every lyric row is unchanged")
         check(not any((base / "recycle").rglob("*")), "(5) nothing was recycled")
         note("EXECUTION_PROBE_COMPLETE staged new-download decisions on the monitored release, IncludeExisting: imported in place of the missing tracks only")
+        partial_sets(host, base, data, identity)
     finally:
         host.stop()
+
+
+def typed(host: Host, base: Path, folder: Path, album_id: int, execute: bool, label: str) -> dict:
+    report = base / f"typed-{label}.json"
+    check(status(host.command({"name": "CrescendarrTypedPartialProbe", "folder": str(folder), "albumId": album_id, "execute": execute, "report": str(report)}, deadline=300)) == "completed",
+          f"{label}: the typed probe ran")
+    data = json.loads(report.read_text())
+    note(f"TYPED {label} missingCatalog={data['missingCatalogTracks']} unmatched={data['unmatchedFiles']} albumDistance={data['albumDistance']} "
+         f"excludingMissing={data['albumDistanceExcludingMissing']} worstTrack={data['worstStagedTrack']} "
+         f"albumRejects={[s['spec'] for s in data['albumSpecs'] if not s['accepted']]} trackRejects={sorted({s['spec'] for t in data['trackSpecs'] for s in t['specs'] if not s['accepted']})} "
+         f"policyAccepted={data['policyAccepted']} problems={data['problems'][:3]}")
+    return data
+
+
+def partial_sets(host: Host, base: Path, data: Path, identity: dict) -> None:
+    """PARTIAL-SET research: 2 of 4 missing disc-2 tracks (2-3, 2-4 stay missing)."""
+    disc_album = identity["multidiscAlbumId"]
+    download = "Crescendarr Multidisc Album [multidisc per-disc]"
+    partial = stage(base, "disc2-partial", download, ("2-01", "2-02"))
+    selective = probe(host, base, partial, disc_album, True, False, "partial-selective")
+    check(len(selective["selected"]) == 0 and any("Has missing tracks" in r for d in selective["decisions"] for r in d["rejections"]),
+          "partial set: the completeness-preserving path refuses it (stock 'Has missing tracks')")
+    accepted = typed(host, base, partial, disc_album, False, "partial")
+    check(accepted["missingCatalogTracks"] == 2 and accepted["unmatchedFiles"] == 0 and accepted["policyAccepted"],
+          "typed evidence: only MISSING catalog tracks (no unmatched file); every track specification accepts; policy accepts")
+    extra = stage(base, "disc2-extra", download, ("2-01",))
+    shutil.copy2(base / "prepared" / f"{IDENTITY} [deluxe untagged]" / "11 - Hidden Frequency.flac", extra / "11 - Hidden Frequency.flac")
+    refused = typed(host, base, extra, disc_album, False, "partial-with-unmatched-file")
+    check(refused["unmatchedFiles"] >= 1 and not refused["policyAccepted"], "typed evidence: an UNMATCHED file in the set is refused (never treated as merely incomplete)")
+
+    rid = db(data, 'SELECT "Id" FROM "AlbumReleases" WHERE "AlbumId"=? AND "Monitored"=1', (disc_album,))[0][0]
+    tracks_before = {(m, n): (tid, fid) for tid, m, n, fid in db(data, 'SELECT "Id","MediumNumber","AbsoluteTrackNumber","TrackFileId" FROM "Tracks" WHERE "AlbumReleaseId"=?', (rid,))}
+    rows_before = {r[0]: r[1:] for r in db(data, 'SELECT "Id","Path","Size" FROM "TrackFiles"')}
+    lyrics_before = db(data, 'SELECT "Id","RelativePath","TrackFileId" FROM "LyricFiles" ORDER BY "Id"')
+    library_before = files_state(base / "library")
+    source_before = {p.name: sha(p) for p in (base / "prepared" / download).iterdir()}
+    monitored_before = db(data, 'SELECT "Id","ForeignReleaseId" FROM "AlbumReleases" WHERE "AlbumId"=? AND "Monitored"=1', (disc_album,))
+    executed = typed(host, base, partial, disc_album, True, "partial-execute")
+    check(executed["executed"] and all(r["result"] == "Imported" for r in executed["results"]) and len(executed["results"]) == 2, "the two staged disc-2 tracks were imported")
+    after = {(m, n): (tid, fid) for tid, m, n, fid in db(data, 'SELECT "Id","MediumNumber","AbsoluteTrackNumber","TrackFileId" FROM "Tracks" WHERE "AlbumReleaseId"=?', (rid,))}
+    rows_after = {r[0]: r[1:] for r in db(data, 'SELECT "Id","Path","Size" FROM "TrackFiles"')}
+    new_rows = set(rows_after) - set(rows_before)
+    check(after[(2, 1)][1] in new_rows and after[(2, 2)][1] in new_rows and len(new_rows) == 2, "(1)(2) exactly two new rows, linked to disc-2 tracks 1 and 2")
+    for key in ((2, 1), (2, 2)):
+        path = Path(rows_after[after[key][1]][0])
+        check(path.exists() and path.stat().st_size == rows_after[after[key][1]][1], f"(1)(2) {path.name}: the row's path and size are the placed file")
+    check(after[(2, 3)][1] == 0 and after[(2, 4)][1] == 0, "the other missing tracks stay missing (no completeness is faked)")
+    check(all(after[k] == v for k, v in tracks_before.items() if k[0] == 1), "(5) disc-1 tracks keep their rows")
+    check(all(rows_after.get(k) == v for k, v in rows_before.items()), "(5) every pre-existing row is unchanged")
+    check(db(data, 'SELECT "Id","RelativePath","TrackFileId" FROM "LyricFiles" ORDER BY "Id"') == lyrics_before, "(5) every lyric row is unchanged")
+    check(all(files_state(base / "library").get(k) == v for k, v in library_before.items()), "(5) every existing library file keeps its bytes")
+    check(db(data, 'SELECT "Id","ForeignReleaseId" FROM "AlbumReleases" WHERE "AlbumId"=? AND "Monitored"=1', (disc_album,)) == monitored_before, "(3) the monitored release is unchanged")
+    check({p.name: sha(p) for p in (base / "prepared" / download).iterdir()} == source_before, "(4) the source download is unchanged")
+    check(not any((base / "recycle").rglob("*")), "(5) nothing was recycled")
+    note("PARTIAL_SET_PROBE_COMPLETE typed specification evidence; manual-import-style execution of an approved partial set")
 
 
 def main() -> int:

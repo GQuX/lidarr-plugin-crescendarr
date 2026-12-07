@@ -45,6 +45,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         /// <summary>Diagnostics only: the tracks of the (other) edition stock matched, for exact sibling-ID relationships.</summary>
         public List<Track> CandidateTracks = new List<Track>();
+#if !CRESCENDARR_AUDIT_BUILD
+
+        /// <summary>Selective Add-only: identity verdict, and the keys the plan marks identity-verified (import wiring: disposable builds only).</summary>
+        public bool Selective;
+        public global::Crescendarr.Core.Identity.IdentityVerdict Identity;
+        public HashSet<string> SelectiveQualified;
+#endif
         public MergePlan Plan;
 
         /// <summary>M29: exactly the inputs the verified plan was computed from (read by the audit-only preview, never by a writer).</summary>
@@ -121,7 +128,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         /// <summary>
         /// Identity diagnostics only (read-only): stock's identification of the same files FORCED onto one release (stock's
-        /// manual-import override). Never used for a plan, an approval or an import.
+        /// release override). Never used for a plan, an approval or an import.
         /// </summary>
         public List<ImportDecision<LocalTrack>> DecideAgainst(string folder, DownloadClientItem item, Artist artist, Album album, AlbumRelease release, bool newDownload)
         {
@@ -131,7 +138,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 new ImportDecisionMakerConfig
                 {
                     Filter = FilterFilesType.None,
-                    NewDownload = newDownload,   // false = stock's Manual Import mode (no new-download completeness checks)
+                    NewDownload = newDownload,   // false = EXISTING-FILE identification (not stock Manual Import, which uses true)
                     SingleRelease = true,
                     IncludeExisting = false,
                     AddNewArtists = false
@@ -246,6 +253,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     o.Corroboration[key] = problems;
                     identity = problems.IsEmpty;
                 }
+#if !CRESCENDARR_AUDIT_BUILD
+                // Selective Add-only: exactly the identity-qualified, positively approved files (Core.Identity) count as verified.
+                if (o.SelectiveQualified != null) identity = o.SelectiveQualified.Contains(key) && track != null;
+#endif
                 // Explicit positive evidence (M29 review): at least one rejection and every one is the stock quality-only text.
                 // Stock defines Approved as Rejections.Empty(), so an unapproved decision always has a rejection (native-tested).
                 var onlyQualityRejections = decision.Rejections.Count > 0 &&

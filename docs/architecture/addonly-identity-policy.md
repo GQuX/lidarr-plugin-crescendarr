@@ -2,6 +2,10 @@
 
 **Status:** design direction approved by the owner (2026-12-07), with the corrections in §0. Only the swapped-ID safety rule is implemented: it is a tightening, shipped in #106 / beta 3. Everything else remains a design. Write eligibility is **not** expanded until production facts from a diagnostics-enabled build have calibrated it.
 
+> **Terminology correction (2026-12-07).** Earlier text below calls `NewDownload = false` "Manual Import mode". That is wrong. In the pinned Lidarr source, stock's **Manual Import identifies with `NewDownload = true`** (`ManualImportService`: `IncludeExisting = !replaceExisting`, and `UpdateItems` forces the chosen release with `SingleRelease = true`). Stock's Manual Import **executes** by building explicit decisions for the operator-selected tracks, re-running no import specification.
+>
+> `NewDownload = false` is principally **existing-file identification**. Read "Manual Import mode" below as "existing-file identification". The writer's selective design uses `NewDownload = true` with the release forced and `IncludeExisting = true`, which is the same identification mode as stock's Manual Import. See `addonly-identity-calibration.md` §3 and §5.
+
 ## 0. Owner decisions and required corrections (2026-12-07)
 
 | # | Decision | Status |

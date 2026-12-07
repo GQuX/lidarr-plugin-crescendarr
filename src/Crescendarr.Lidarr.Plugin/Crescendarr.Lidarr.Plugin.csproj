@@ -12,6 +12,8 @@
     <!-- Guarded manual Add-only flavor (docs/architecture/addonly-release-boundary.md): the shared implementation with the
          upgrade path, automatic import/recovery and lyric salvage COMPILED OUT. Add-only is the only behaviour. -->
     <DefineConstants Condition="'$(CrescendarrAddOnlyBuild)' == 'true'">$(DefineConstants);ADDONLY_BUILD</DefineConstants>
+    <!-- Disposable-host test builds only: the selective Add-only path is compiled in nowhere else (never a released DLL). -->
+    <DefineConstants Condition="'$(CrescendarrDisposableHostBuild)' == 'true'">$(DefineConstants);DISPOSABLE_HOST_BUILD</DefineConstants>
   </PropertyGroup>
   <!-- Add-only build only: the published version identity (as the audit build), read by stock System > Plugins. -->
   <PropertyGroup Condition="'$(CrescendarrAddOnlyBuild)' == 'true'">
