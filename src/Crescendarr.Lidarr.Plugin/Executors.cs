@@ -52,7 +52,18 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 var observation = _adapter.Observe(item, clientId, watch);
                 var line = _adapter.Describe(observation);
-                Disk.WriteDurable(Path.Combine(plans, Disk.Sha(System.Text.Encoding.UTF8.GetBytes(item.DownloadId))[..16] + ".txt"), line + "\n", replace: true);
+                var stem = Disk.Sha(System.Text.Encoding.UTF8.GetBytes(item.DownloadId))[..16];
+                Disk.WriteDurable(Path.Combine(plans, stem + ".txt"), line + "\n", replace: true);
+                // Identity diagnostics (facts only; no eligibility change). A failure here never affects planning.
+                try
+                {
+                    var facts = IdentityFacts.Json(observation, newDownload => _adapter.DecideAgainst(observation.Folder, item, observation.Artist, observation.Album, observation.MonitoredRelease, newDownload));
+                    Disk.WriteDurable(Path.Combine(plans, stem + ".facts.json"), facts + "\n", replace: true);
+                }
+                catch (Exception error)
+                {
+                    CrescendarrGuard.Emit(_logger, $"IDENTITY_FACTS_FAILED download=\"{item.DownloadId}\" {error.GetType().Name}: {error.Message}");
+                }
                 CrescendarrGuard.Emit(_logger, "PLAN " + line);
             }
         }

@@ -1,0 +1,72 @@
+name: "Identity evaluation (read-only): production-like downloads, facts reports, shadow policy"
+
+# Planning only: no import, approval or recovery runs. Official SHA-256-pinned Lidarr 3.1.6.5079 with the Add-only flavor
+# under its release configuration, synthetic production-like downloads (untagged, partially tagged, wrong/merged IDs,
+# deluxe sibling edition, incomplete, remix, duplicate, multi-disc). Write eligibility is unchanged.
+on:
+  pull_request:
+    paths:
+      - 'src/Crescendarr.Lidarr.Plugin/IdentityFacts.cs'
+      - 'src/Crescendarr.Lidarr.Plugin/HostAdapter.cs'
+      - 'tools/identity-eval/**'
+      - 'tools/experiments/m17-seeder/**'
+      - 'tools/experiments/run_identity_eval.py'
+      - '.github/workflows/identity-eval.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  identity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Retrieve SHA-256-pinned upstream Lidarr stable runtime
+        id: runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/lidarr-3.1.6.5079-linux-core-x64.tar.gz"
+          curl --fail --location --retry 3 --retry-delay 2 --output "$archive" \
+            "https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
+          printf '%s  %s\n' 'fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc' "$archive" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/crescendarr-clean-host"
+          tar -xzf "$archive" -C "${RUNNER_TEMP}/crescendarr-clean-host"
+          bin="$(dirname "$(find "${RUNNER_TEMP}/crescendarr-clean-host" -type f -name Lidarr.Core.dll -print -quit)")"
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Build the Add-only flavor (disposable test hooks), the seeder and the evaluator
+        shell: bash
+        run: |
+          set -euo pipefail
+          for project in src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj tools/experiments/m17-seeder/Crescendarr.M17FixtureSeeder.csproj; do
+            name="$(basename "$project" .csproj)"
+            dotnet build "$project" -c Release --nologo --output "${RUNNER_TEMP}/out-$name" \
+              -p:CrescendarrDisposableHostBuild=true -p:CrescendarrAddOnlyBuild=true -p:CrescendarrCommit="$(git rev-parse --short=12 HEAD)" -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
+          done
+          dotnet build tools/identity-eval/IdentityEval.csproj -c Release --nologo --output "${RUNNER_TEMP}/identity-eval"
+      - name: Read-only identity evaluation
+        shell: bash
+        run: |
+          python3 tools/experiments/run_identity_eval.py "${{ steps.runtime.outputs.bin }}" \
+            "${RUNNER_TEMP}/out-Crescendarr.Lidarr.Plugin/Lidarr.Plugin.Crescendarr.dll" \
+            "${RUNNER_TEMP}/out-Crescendarr.M17FixtureSeeder/Lidarr.Plugin.CrescendarrFixtureSeeder.dll" \
+            "${RUNNER_TEMP}/identity-eval/IdentityEval.dll"
+      - name: Upload evidence (facts reports, evaluator output, logs)
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: identity-eval-evidence
+          path: |
+            ${{ runner.temp }}/identity-eval-evidence.txt
+            ${{ runner.temp }}/crescendarr-identity-*/facts/**
+            ${{ runner.temp }}/crescendarr-identity-*/identity-eval.txt
+            ${{ runner.temp }}/crescendarr-identity-*/crescendarr/plans/**
+            ${{ runner.temp }}/crescendarr-identity-*/boot*.log
+          retention-days: 14

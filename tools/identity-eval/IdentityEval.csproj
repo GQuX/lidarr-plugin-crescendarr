@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Read-only evaluator: reads identity FACTS reports (plans/*.facts.json) and prints the strict rule's failures, the M29
+       provisional assessment and the PROPOSED Add-only identity policy as a shadow verdict. It never touches Lidarr. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Crescendarr.Core/Crescendarr.Core.csproj" />
+  </ItemGroup>
+</Project>

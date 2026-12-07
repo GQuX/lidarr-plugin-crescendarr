@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""READ-ONLY identity evaluation on the real daemon (disposable CI only).
+
+Seeds the production-like "identity" fixtures (m17-seeder/IdentitySeeder.cs), puts all 13 downloads into the stock
+blackhole watch folder, and runs ONLY CrescendarrPlan (no import, no approval, no recovery) under the Add-only release
+configuration. Then:
+  - nothing in the library changed and no operation exists (planning is read-only);
+  - each download's identity FACTS report exists; the facts show exactly why the strict rule fails;
+  - the current planner never makes an untagged/partially tagged/cross-edition download Ready (unchanged behaviour);
+  - tools/identity-eval's SHADOW verdicts for the proposed policy match the expected per-case outcome, with the safety
+    cases (wrong IDs, remix, duplicate, bonus tracks, absolute multi-disc numbering) never eligible.
+Usage: run_identity_eval.py <lidarr-bin> <addonly-dll> <seeder-dll> <identity-eval-dll>
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import run_disposable_m17 as m17  # noqa: E402
+from run_disposable_m17 import Failure, check, files_state, note  # noqa: E402
+from run_disposable_m18 import prepare, release_configure  # noqa: E402
+
+# Expected SHADOW outcome per download: targets ("medium-position") the proposed policy may add, and targets it must not.
+EXPECT = {
+    "untagged flac":      {"add": {"1-6", "1-7", "1-8", "1-9", "1-10"}},
+    "recording ids only": {"add": {"1-6", "1-7", "1-8", "1-9", "1-10"}},
+    "full tags":          {"add": {"1-6", "1-7", "1-8", "1-9", "1-10"}, "verified": True},
+    "wrong ids":          {"add": {"1-8", "1-9", "1-10"}, "never": {"1-6", "1-7"}},
+    "merged id":          {"add": {"1-6", "1-7", "1-8", "1-9", "1-10"}},
+    "deluxe tagged":      {"add": {"1-6", "1-7", "1-8", "1-9", "1-10"}, "bonus": True},
+    "deluxe untagged":    {"add": {"1-6", "1-7", "1-8", "1-9", "1-10"}, "bonus": True},
+    "incomplete":         {"add": {"1-6", "1-7", "1-8"}},
+    "remix":              {"add": set(), "never": {"1-6", "1-7", "1-8", "1-9", "1-10"}},
+    "duplicate":          {"add": {"1-6", "1-8", "1-9", "1-10"}, "never": {"1-7"}},
+    "multidisc per-disc": {"add": {"2-1", "2-2", "2-3", "2-4"}},
+    "multidisc absolute": {"add": set(), "never": {"2-1", "2-2", "2-3", "2-4"}},
+}
+
+
+def case_of(folder: str) -> str:
+    match = re.search(r"\[(.+)\]$", folder)
+    return match.group(1) if match else folder
+
+
+def run(bin_dir: Path, plugin: Path, seeder: Path, evaluator: Path, base: Path) -> None:
+    lane = prepare(bin_dir, plugin, seeder, base, "identity")
+    identity = lane.seed["identity"]
+    host = lane.boot()
+    try:
+        release_configure(lane, host)
+        library_before = files_state(lane.library)
+        for download in identity["downloads"]:
+            shutil.move(str(base / "prepared" / download["folder"]), str(lane.watch / download["folder"]))
+        plans = lane.root / "crescendarr" / "plans"
+        wanted = {d["folder"] for d in identity["downloads"]}
+        limit = time.monotonic() + 300
+        seen: set[str] = set()
+        while time.monotonic() < limit and seen != wanted:
+            host.command({"name": "CrescendarrPlan"})
+            seen = {json.loads(p.read_text())["folder"] for p in plans.glob("*.facts.json")} & wanted if plans.exists() else set()
+            if seen != wanted:
+                time.sleep(10)
+        check(seen == wanted, f"an identity FACTS report exists for every download ({len(seen)}/{len(wanted)})")
+        check("IDENTITY_FACTS_FAILED" not in host.text(), "no facts report failed")
+
+        # Read-only: planning changed nothing and started nothing.
+        check(files_state(lane.library) == library_before, "planning changed no library file")
+        check(not (lane.root / "crescendarr" / "ops").exists() or not any((lane.root / "crescendarr" / "ops").iterdir()), "no operation was started")
+
+        facts_dir = base / "facts"
+        facts_dir.mkdir()
+        by_case = {}
+        for p in plans.glob("*.facts.json"):
+            data = json.loads(p.read_text())
+            name = case_of(data["folder"])
+            by_case[name] = data
+            shutil.copyfile(p, facts_dir / f"{name.replace(' ', '_')}.facts.json")
+
+        # Facts: why the strict rule fails, and that the current planner never made these downloads Ready.
+        for name, data in sorted(by_case.items()):
+            checks = sorted({f"{k}:{v}" for c in data["candidates"] for k, v in c["idChecks"].items()})
+            planner = sorted({(c.get("planner") or {}).get("reason", "-") for c in data["candidates"]})
+            note(f"FACTS case=\"{name}\" disposition={data['disposition']} edition={'monitored' if data['editionMatches'] else 'other'} "
+                 f"stockApproved={sum(1 for c in data['candidates'] if c['stockApproved'])}/{len(data['candidates'])} idChecks={checks} planner={planner} "
+                 f"albumRejections={[r['text'][:90] for r in data['stockRejections'] if r['scope'] == 'album']}")
+            if name == "wrong ids":
+                # FINDING (current rule): the four embedded IDs are compared with the track stock chose USING those IDs, so a
+                # self-consistently mistagged file "matches" its wrong track. Recorded here; the proposed policy must exclude it.
+                swapped = [c for c in data["candidates"] if c["matchedTrack"] and c["tags"]["trackNumber"] != c["matchedTrack"]["position"]]
+                note(f"FINDING_CIRCULAR_VERIFIED disposition={data['disposition']} swapped={[(c['key'], c['tags']['trackNumber'], c['matchedTrack']['position'], (c.get('planner') or {}).get('reason')) for c in swapped]}")
+            elif name != "full tags":
+                check(data["disposition"] != "Ready", f"{name}: the CURRENT planner does not make this download Ready (unchanged behaviour)")
+        check(all(v == "absent" for c in by_case["untagged flac"]["candidates"] for v in c["idChecks"].values()),
+              "untagged FLAC: the facts show all four embedded IDs ABSENT (the Toxicity failure)")
+        check(by_case["merged id"]["candidates"][8]["idChecks"]["recording"] == "old-id", "merged ID: the facts show the recording tag is a merged (old) MusicBrainz ID")
+        check(not by_case["deluxe tagged"]["editionMatches"] and by_case["deluxe tagged"].get("crossEdition") and "candidates" in by_case["deluxe tagged"]["crossEdition"],
+              "deluxe: an edition mismatch carries stock's re-identification forced onto the monitored release")
+
+        # Shadow policy verdicts.
+        out = subprocess.run(["dotnet", str(evaluator), str(facts_dir), "--lines"], capture_output=True, text=True, timeout=300)
+        (base / "identity-eval.txt").write_text(out.stdout + out.stderr)
+        check(out.returncode == 0, f"identity-eval ran ({out.stderr[-400:]})")
+        for line in out.stdout.splitlines():
+            if line.startswith(("DOWNLOAD", "IDENTITY_EVAL_SUMMARY")):
+                note("EVAL " + line[:400])
+        rows = [dict(re.findall(r'(\w+)=("[^"]*"|\[[^\]]*\]|\S+)', l)) for l in out.stdout.splitlines() if l.startswith("CANDIDATE")]
+        failures = []
+        for name, expect in EXPECT.items():
+            mine = [r for r in rows if case_of(r["folder"].strip('"')) == name]
+            adds = {r["target"] for r in mine if r["verdict"].startswith("ADD_")}
+            note(f"POLICY case=\"{name}\" adds={sorted(adds)} " + " ".join(f"{r['key'].strip(chr(34))[:28]}->{r['verdict']}{r['reasons'] if r['verdict'] != 'NOT_MISSING' and not r['verdict'].startswith('ADD_') else ''}" for r in mine)[:1500])
+            unsafe = adds & expect.get("never", set())
+            if unsafe:
+                failures.append(f"{name}: UNSAFE adds {sorted(unsafe)}")
+            if adds != expect["add"]:
+                failures.append(f"{name}: adds {sorted(adds)} != expected {sorted(expect['add'])}")
+            if expect.get("verified") and not all(r["verdict"] in ("ADD_VERIFIED", "NOT_MISSING") for r in mine):
+                failures.append(f"{name}: expected strict Verified files")
+            if expect.get("bonus") and any(r["verdict"].startswith("ADD_") for r in mine if any(b in r["key"] for b in ("Hidden Frequency", "Afterglow"))):
+                failures.append(f"{name}: a bonus track would be added")
+        note("POLICY_EXPECTATION_FAILURES " + json.dumps(failures))
+        check(not any("UNSAFE" in f for f in failures), "the proposed policy never adds a track in the unsafe cases (wrong IDs, remix, duplicate, bonus, absolute multi-disc)")
+        check(not failures, "the proposed policy's shadow verdicts match every expected case")
+        note("IDENTITY_EVAL_COMPLETE")
+    finally:
+        host.stop()
+
+
+def main() -> int:
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("CI") != "true":
+        raise RuntimeError("Disposable CI runner required.")
+    bin_dir, plugin, seeder, evaluator = (Path(a).resolve(strict=True) for a in sys.argv[1:5])
+    runner = Path(os.environ["RUNNER_TEMP"]).resolve()
+    base = Path(tempfile.mkdtemp(prefix="crescendarr-identity-", dir=runner)).resolve()
+    try:
+        run(bin_dir, plugin, seeder, evaluator, base)
+        return 0
+    except Failure as failure:
+        note(f"IDENTITY_EVAL_FAILED: {failure}")
+        print(f"IDENTITY_EVAL_FAILED: {failure}", file=sys.stderr)
+        return 1
+    finally:
+        (runner / "identity-eval-evidence.txt").write_text("\n".join(m17.EVIDENCE) + "\n", encoding="utf-8")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as handle:
+                handle.write("### Identity evaluation (read-only)\n\n```\n" + "\n".join(m17.EVIDENCE[-80:]) + "\n```\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

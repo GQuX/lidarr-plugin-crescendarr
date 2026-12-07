@@ -98,7 +98,7 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
             var root = RequireRoot();
             var (total, superior, missing) = message.Scenario switch
             {
-                "three" or "three-recordings" or "three-second-album" => (3, new[] { 2 }, new[] { 3 }),
+                "three" or "three-recordings" or "three-second-album" or "identity" => (3, new[] { 2 }, new[] { 3 }),
                 "twelve" => (12, new[] { 12 }, Array.Empty<int>()),
                 "realistic" or "realistic-repeated" => (0, Array.Empty<int>(), Array.Empty<int>()),
                 _ => throw new CommandFailedException("Unknown scenario.")
@@ -282,12 +282,13 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
             object recordings = null;
             if (message.Scenario == "three-recordings") recordings = SeedRecordings(artist, metadata, profile);
             object second = message.Scenario == "three-second-album" ? SeedSecondAlbum(metadata, prepared) : null;
+            object identity = message.Scenario == "identity" ? SeedIdentity(artist, metadata, profile, prepared) : null;
             var foreign = SeedForeign(rootFolder, profile, metadataProfile);
             SettleModified();
             var seed = new
             {
                 scenario = message.Scenario, artistId = artist.Id, artistPath = artist.Path, albumId = album.Id,
-                releaseId = release.Id, alternateReleaseId = alternate.Id, qualityProfileId = profile.Id, tracks = evidence, foreign, recordings, second
+                releaseId = release.Id, alternateReleaseId = alternate.Id, qualityProfileId = profile.Id, tracks = evidence, foreign, recordings, second, identity
             };
             File.WriteAllText(Path.Combine(root, "seed.json"), JsonSerializer.Serialize(seed, new JsonSerializerOptions { WriteIndented = true }));
             var line = $"CRESCENDARR_SEEDED scenario={message.Scenario} artist={artist.Id} album={album.Id} release={release.Id} alternate={alternate.Id} owned={evidence.Count}";
