@@ -1,0 +1,31 @@
+name: Workflow lint (actionlint)
+
+# Static validation of every workflow and the local composite actions: expression types, contexts, reusable-workflow
+# inputs, job dependencies and shell scripts (shellcheck). Pinned to the 1.7.7 release image.
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - '.github/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workflow-lint-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: actionlint 1.7.7 (errors fail the job; shellcheck style notes are reported only)
+        run: |
+          set -o pipefail
+          docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color -shellcheck= | tee "$RUNNER_TEMP/actionlint.txt"
+      - name: shellcheck findings (informational)
+        if: always()
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color || true

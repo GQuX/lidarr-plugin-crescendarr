@@ -14,6 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  workflow-lint: { uses: ./.github/workflows/workflow-lint.yml }
   core: { uses: ./.github/workflows/core.yml }
   journal: { uses: ./.github/workflows/journal.yml }
   inventory: { uses: ./.github/workflows/inventory.yml }

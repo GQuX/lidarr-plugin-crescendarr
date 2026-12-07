@@ -84,7 +84,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           name: m23-72-${{ matrix.mount }}-${{ matrix.after }}-${{ matrix.repetition }}-evidence
           path: |
             ${{ runner.temp }}/m23-*-evidence.txt

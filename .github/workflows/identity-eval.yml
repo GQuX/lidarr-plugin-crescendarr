@@ -68,7 +68,7 @@ jobs:
             ${{ runner.temp }}/crescendarr-identity-*/identity-eval.txt
             ${{ runner.temp }}/crescendarr-identity-*/crescendarr/plans/**
             ${{ runner.temp }}/crescendarr-identity-*/boot*.log
-          retention-days: 14
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
 
   selective:
     runs-on: ubuntu-24.04
@@ -110,7 +110,7 @@ jobs:
             ${{ runner.temp }}/selective-*-evidence.txt
             ${{ runner.temp }}/crescendarr-selective-*/boot*.log
             ${{ runner.temp }}/crescendarr-selective-*/crescendarr/ops/**/*.json
-          retention-days: 14
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
 
   execution-probe:
     runs-on: ubuntu-24.04
@@ -143,4 +143,4 @@ jobs:
             ${{ runner.temp }}/execution-probe-evidence.txt
             ${{ runner.temp }}/crescendarr-execprobe-*/probe-*.json
             ${{ runner.temp }}/crescendarr-execprobe-*/boot*.log
-          retention-days: 14
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}

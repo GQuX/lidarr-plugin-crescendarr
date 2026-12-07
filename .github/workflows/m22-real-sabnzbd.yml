@@ -93,4 +93,4 @@ jobs:
             ${{ runner.temp }}/crescendarr-m22-*/sabnzbd.log
             ${{ runner.temp }}/crescendarr-m22-*/crescendarr/**/*.json
             ${{ runner.temp }}/crescendarr-m22-*/seed.json
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}

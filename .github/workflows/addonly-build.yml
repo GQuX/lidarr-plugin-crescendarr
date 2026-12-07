@@ -112,7 +112,7 @@ jobs:
           path: |
             ${{ runner.temp }}/candidate/*
             ${{ runner.temp }}/addonly-scan.txt
-          retention-days: 30
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
 
   addonly-lanes:
     runs-on: ubuntu-24.04
@@ -173,7 +173,7 @@ jobs:
             ${{ runner.temp }}/crescendarr-m18-*/crescendarr/plans/**
             ${{ runner.temp }}/crescendarr-m18-*/seed.json
             ${{ runner.temp }}/crescendarr-m18-*/config/logs/**
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
 
   addonly-lifecycle:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.scenario == '' }}
@@ -223,7 +223,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           name: addonly-lifecycle-evidence
           path: |
             ${{ runner.temp }}/addonly-lifecycle-evidence.txt

@@ -70,4 +70,4 @@ jobs:
             ${{ runner.temp }}/crescendarr-m17-*/crescendarr/plans/**
             ${{ runner.temp }}/crescendarr-m17-*/seed.json
             ${{ runner.temp }}/crescendarr-m17-*/config/logs/**
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}

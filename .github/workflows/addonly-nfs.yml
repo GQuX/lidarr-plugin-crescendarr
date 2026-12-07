@@ -87,4 +87,4 @@ jobs:
             ${{ runner.temp }}/crescendarr-nfs-*/boot*.log
             ${{ runner.temp }}/crescendarr-nfs-exports-*/nas-hdd/media/crescendarr/ops/**/*.json
             ${{ runner.temp }}/crescendarr-nfs-*/ssd/crescendarr/ops/**/*.json
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}

@@ -85,7 +85,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           name: m23-72m-${{ strategy.job-index }}-${{ matrix.after }}-evidence
           path: |
             ${{ runner.temp }}/m23-*-evidence.txt
@@ -152,7 +152,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           name: m23-serverloss-${{ matrix.mount }}-${{ matrix.repetition }}-evidence
           path: |
             ${{ runner.temp }}/m23-*-evidence.txt
@@ -219,7 +219,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           name: m23-otheralbum-${{ matrix.mount }}-${{ matrix.repetition }}-evidence
           path: |
             ${{ runner.temp }}/m23-*-evidence.txt
@@ -292,7 +292,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           name: m23-72-lsio-${{ matrix.mount }}-evidence
           path: |
             ${{ runner.temp }}/lsio-72-evidence.txt

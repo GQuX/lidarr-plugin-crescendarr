@@ -62,4 +62,4 @@ jobs:
             ${{ runner.temp }}/fingerprint-research.json
             ${{ runner.temp }}/fingerprint-calibration.md
             ${{ runner.temp }}/fingerprint-calibration.json
-          retention-days: 14
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}

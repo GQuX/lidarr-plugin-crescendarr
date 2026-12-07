@@ -145,4 +145,4 @@ jobs:
             ${{ runner.temp }}/crescendarr-m27-*/mock-github/releases.json
             ${{ runner.temp }}/crescendarr-m27-*/config/crescendarr-audit/**
             ${{ runner.temp }}/candidate/*.sha256
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
