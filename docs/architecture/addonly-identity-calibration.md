@@ -139,16 +139,18 @@ The thresholds do not establish identity correctness. They only show that the 25
   - every album specification accepts, except `NoMissingOrUnmatchedTracksSpecification` when **only catalog tracks are missing** (`LocalExtra = 0`), and `CloseAlbumMatchSpecification` when the distance excluding missing tracks is within 0.20 and the worst staged track within 0.40.
 - No rejection text is read. Nothing in the catalog is changed. Completeness is not faked: the other tracks stay missing.
 
-**Evidence (two-disc album, disc 1 owned, disc 2 missing, two of the four disc-2 tracks staged):**
+**Evidence (two-disc album, disc 1 owned, disc 2 missing, two of the four disc-2 tracks staged; head `30ac324`):**
 
-| Case | Typed evidence | Result |
+| Case | Typed evidence (stock specifications in the **new-download** context, as `ImportDecisionMaker` evaluates them) | Result |
 |---|---|---|
 | The completeness-preserving path (§5) | stock rejects with "Has missing tracks" | not executable |
-| Typed partial set | missing catalog tracks 2, unmatched 0; album distance 0.066, **0.020 excluding missing tracks**; worst track 0.000; every album and track specification accepts | **accepted** |
-| Same set plus an unrelated file | stock's one-to-one assignment mapped the file onto a missing slot (unmatched 0), and its own `CloseTrackMatchSpecification` rejects it (distance 0.567) | **refused** |
+| Typed partial set | missing catalog tracks 2, unmatched 0; album distance 0.066 (0.020 excluding missing tracks); worst track 0.000. **Album specification rejecting: only `NoMissingOrUnmatchedTracksSpecification`.** Track specifications rejecting: none | **accepted** by the typed policy |
+| Same set plus an unrelated file | stock's one-to-one assignment mapped the file onto a missing slot (unmatched 0). Album specifications rejecting: `CloseAlbumMatchSpecification` and `NoMissingOrUnmatchedTracksSpecification`. Track specification rejecting: `CloseTrackMatchSpecification` (distance 0.567) | **refused** |
 | Typed partial set, executed manual-import style | 2 new rows linked to disc-2 tracks 1–2, at the placed files' paths and sizes; disc-2 tracks 3–4 stay missing; the monitored release, source download, existing rows, files and lyrics are unchanged; nothing is recycled | **imported** |
 
-**Assessment.** A narrowly scoped partial-add policy can preserve every applicable stock specification at the specification level:
+**Correction recorded.** An earlier version of the probe evaluated the album specifications without stock's new-download flag (`LocalAlbumRelease.NewDownload`), so both new-download-only album specifications passed vacuously. The probe now sets the flag exactly as `ImportDecisionMaker` does. The figures above come from the corrected run.
+
+**Assessment.** The partial set needs **exactly one** typed exception: `NoMissingOrUnmatchedTracksSpecification` when only catalog tracks are missing (`MBExtra > 0`, `LocalExtra = 0`). Stock's own `CloseAlbumMatchSpecification` already accepts it in the new-download context. A narrowly scoped partial-add policy can therefore preserve every other applicable stock specification at the specification level:
 - **Track specifications:** all must accept.
 - **Album completeness:** accepted only as "missing catalog tracks", never as "unmatched files".
 - **Album distance:** stock's own distance with only the missing-track penalty removed, against stock's own thresholds.
