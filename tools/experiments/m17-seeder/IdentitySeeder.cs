@@ -42,6 +42,15 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
         private static readonly string[] IdentityTitles =
             { "Amber Signal", "Copper Hollow", "Northern Static", "Glass Meridian", "Paper Lanterns", "Quiet Engine", "Silver Thread", "Harbor Lights", "Velvet Circuit", "Last Orbit" };
         private static readonly string[] BonusTitles = { "Hidden Frequency", "Afterglow (Demo)" };
+        // Production condition (sanitized): a monitored release whose recording appears TWICE (a reprise with the same
+        // recording and title), two near-identical interludes, and a live version of a studio track.
+        public const string DupTitle = "Crescendarr Duplicate Recording Album";
+        public const string DupGroupMbid = "a1f0c3d2-3333-4a5b-9c8d-000000000001";
+        public const string DupReleaseMbid = "a1f0c3d2-3333-4a5b-9c8d-000000000002";
+        private static readonly string[] DupTitles = { "Opening Bell", "Signal Fire", "Interlude (Part 1)", "Interlude (Part 2)", "Signal Fire (Live)", "Signal Fire" };
+        private static readonly double[] DupSeconds = { 27, 33, 30, 30, 45, 33 };
+        private static readonly int[] DupRecording = { 1, 2, 3, 4, 5, 2 };   // track 6 is the SAME recording as track 2
+
         private static readonly string[] DiscTitles = { "Opening Tide", "Lantern Road", "Iron Garden", "Slow Comet", "Second Dawn", "Mirror Lake", "Dust Choir", "Final Bell" };
 
         private static double IdentitySeconds(int i) => 24 + 3 * i;
@@ -91,6 +100,21 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
                     track.ForeignRecordingId, track.ForeignTrackId, MultidiscReleaseMbid, ArtistMbid, MultidiscTitle)));
             }
 
+            // ---------------------------------------------------------------- catalog: duplicated recording on the monitored release
+            var dup = InsertAlbum(metadata, DupGroupMbid, DupTitle);
+            var dupDurations = Enumerable.Range(1, 6).ToDictionary(i => i, i => { SyntheticFlac(DupSeconds[i - 1], out var ms); return ms; });
+            var dupRelease = InsertRelease(dup, DupReleaseMbid, DupTitle, true, 1, 6, dupDurations.Values.Sum());
+            _tracks.InsertMany(Enumerable.Range(1, 6).Select(i => T(dupRelease, i, Uuid(51, i), Uuid(50, DupRecording[i - 1]), DupTitles[i - 1], 1, i, dupDurations[i])).ToList());
+            var dupTracks = _tracks.GetTracksByRelease(dupRelease.Id).OrderBy(t => t.AbsoluteTrackNumber).ToList();
+            dup.Artist = artist;
+            dupRelease.Album = dup;
+            foreach (var track in dupTracks.Where(t => t.AbsoluteTrackNumber <= 2))
+            {
+                var n = track.AbsoluteTrackNumber;
+                owned.Add(Own(artist, dup, dupRelease, track, new Spec(null, track.Title, n, 1, 1, DupSeconds[n - 1], false,
+                    track.ForeignRecordingId, track.ForeignTrackId, DupReleaseMbid, ArtistMbid, DupTitle)));
+            }
+
             // ---------------------------------------------------------------- downloads (as they really arrive)
             var cases = new Dictionary<string, List<Spec>>(StringComparer.Ordinal);
             List<Spec> Album10(Func<int, Spec> make) => Enumerable.Range(1, 10).Select(make).ToList();
@@ -118,16 +142,20 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
                 i <= 4 ? i : i - 4, i <= 4 ? 1 : 2, 2, IdentitySeconds(i) + 1, true, Album: MultidiscTitle)).ToList();
             cases["multidisc absolute"] = Enumerable.Range(1, 8).Select(i => new Spec($"{i:D2} - {DiscTitles[i - 1]}.flac", DiscTitles[i - 1], i, 0, 0, IdentitySeconds(i) + 1, true, Album: MultidiscTitle)).ToList();
 
+            // Untagged; file 4 carries no track number (excluded, and plausibly track 3 OR 4: both are contested).
+            cases["duplicate recording"] = Enumerable.Range(1, 6).Select(i => new Spec($"{i:D2} - {DupTitles[i - 1]}.flac", DupTitles[i - 1],
+                i == 4 ? 0 : i, 1, 1, DupSeconds[i - 1], true, Album: DupTitle)).ToList();
+
             var downloads = new List<object>();
             foreach (var (name, specs) in cases)
             {
-                var folder = Path.Combine(prepared, $"{(name.StartsWith("multidisc", StringComparison.Ordinal) ? MultidiscTitle : IdentityAlbumTitle)} [{name}]");
+                var folder = Path.Combine(prepared, $"{(name.StartsWith("multidisc", StringComparison.Ordinal) ? MultidiscTitle : name == "duplicate recording" ? DupTitle : IdentityAlbumTitle)} [{name}]");
                 Directory.CreateDirectory(folder);
                 foreach (var spec in specs) WriteAudio(Path.Combine(folder, spec.File), spec);
                 downloads.Add(new { name, folder = Path.GetFileName(folder), files = specs.Count });
             }
 
-            return new { albumId = album.Id, releaseId = main.Id, deluxeId = deluxe.Id, multidiscAlbumId = disc.Id, multidiscReleaseId = discRelease.Id, owned, downloads };
+            return new { albumId = album.Id, releaseId = main.Id, deluxeId = deluxe.Id, multidiscAlbumId = disc.Id, multidiscReleaseId = discRelease.Id, dupAlbumId = dup.Id, owned, downloads };
         }
 
         private Album InsertAlbum(ArtistMetadata metadata, string groupMbid, string title) => _albums.Insert(new Album
