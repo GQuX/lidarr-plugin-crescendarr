@@ -1,5 +1,8 @@
 # Guarded manual Add-only writer milestone: design and test plan (2026-12-06)
 
+> **Status: historical design (2026-12-05).** This document is the original guarded manual Add-only design. The plugin and the m18 lanes cite it. It was implemented and then extended. The current rules are in `addonly-release-boundary.md`, `addonly-operator-surface.md`, `addonly-identity-policy.md` and `addonly-identity-calibration.md` (selective per-track additions, v0.27.0-addonly-beta.1). Where they differ, the newer documents govern.
+
+
 **Status:** design only. Nothing is enabled. **Write-enabled Crescendarr stays NO-GO.** This milestone may start implementation only after **W1** (#92) and **#72** (#93) have coherent, reviewed solutions (approved sequence D5: manual Add-only → manual Upgrade → automatic).
 
 **Product objective served:** import the *missing* tracks of a completed album download, leaving every existing track, its audio bytes and its lyrics exactly as they are, with explicit operator approval.
