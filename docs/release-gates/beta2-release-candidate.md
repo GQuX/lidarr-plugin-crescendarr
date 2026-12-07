@@ -1,5 +1,7 @@
 # v0.25.0-audit-beta.2: release-candidate gate (PR #90)
 
+> **Retired workflows (2026-12-07).** `beta2-lidarr32-smoke.yml`, `beta2-scale-daemon.yml` and `postpublish-beta2.yml` were removed once v0.25.0-audit-beta.2 was published and verified. Their final versions are in Git history (`git show c3c6610:.github/workflows/<name>`). Their scripts remain in `tools/experiments/`.
+
 **Nothing is published or tagged.** This records the evidence for the release-preparation PR. Per your instruction, the **final merged release commit** gets its own release-candidate validation (the same gates, re-run on `main`) before you approve publication. Write-enabled stays **NO-GO**, and fingerprinting stays blocked (option C).
 
 ## 0. Final code head and the review corrections (2026-12-06)
