@@ -153,3 +153,18 @@ The upgrade step places the candidate DLL in the stock installer's folder. Insta
 - **What still works:** installing, updating to beta 1 from audit beta 2, uninstalling by repository URL, and every guard. They are verified by the lifecycle lane and the post-publication check.
 - **Consequence:** Lidarr cannot offer a later release as an update to beta 1 from System > Plugins. Users reinstall from the repository URL (System > Plugins > Install, `https://github.com/GQuX/lidarr-plugin-crescendarr`) once a fixed build is published. **Reinstall only with no unresolved operation**: System > Status must show no Crescendarr operation that needs an operator, and no journal-store error. Run recovery or resolve the operation first; replacing the build while an operation is unresolved is unsupported, as for rollback.
 - **Fix (next patch, not published):** the Add-only build declares the audit build's identity exactly (`lidarr-plugin-crescendarr`, `GQuX`, `https://github.com/GQuX/lidarr-plugin-crescendarr`) and stamps `0.26.0-addonly-beta.2`. The lifecycle lane asserts the System > Plugins entry and its version. Beta 1's tag and assets are unchanged.
+
+## 9. Selective per-track additions (0.27.0-addonly-beta.1)
+
+- **Identity (per file).** Rules: `Crescendarr.Core.Identity.AddOnlyIdentity`. Stock's track-match specification must accept, plus embedded title, number and disc, length, uniqueness with and without IDs, and exact sibling relationships. Excluded files contest every track they plausibly are.
+- **Executability.** One rule for planning, staging and recovery: `HostAdapter.ExecutableDecisions`.
+  - **Completeness-preserving:** stock positively approves exactly the qualified set, decided with the existing files on the monitored release.
+  - **Typed partial-set exception:** only `NoMissingOrUnmatchedTracksSpecification`, only for missing catalog tracks (no unmatched file, count equal to the still-missing tracks). Every other stock album and track specification must accept; `CloseAlbumMatchSpecification` is never overridden.
+- **Existing-file integrity.** A precondition, re-checked before every native add together with the monitored release.
+- **Gates:**
+  - `addonly-build.yml`: the scan with exactly two `replaceExisting=false` import sites; the daemon lanes, including selective proposals in the approval, UI and lifecycle lanes.
+  - `identity-eval.yml`:
+    - the identity lane;
+    - selective lanes: add, partial, partial-interrupt, cross-edition, interrupt, integrity, race, config, stale-download;
+    - the native execution and typed partial-set probe.
+
