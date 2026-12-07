@@ -1,6 +1,45 @@
-# Add-only identity and cross-edition policy (PROPOSAL for review)
+# Add-only identity and cross-edition policy
 
-**Status:** proposal. Nothing here is implemented in the write path. Write eligibility, plan IDs, approvals and imports are unchanged.
+**Status:** design direction approved by the owner (2026-12-07), with the corrections in §0. Only the swapped-ID safety rule is implemented: it is a tightening, shipped in #106 / beta 3. Everything else remains a design. Write eligibility is **not** expanded until production facts from a diagnostics-enabled build have calibrated it.
+
+## 0. Owner decisions and required corrections (2026-12-07)
+
+| # | Decision | Status |
+|---|---|---|
+| 1 | Swapped-ID safety fix | **Approved, implemented (#106).** `IdentityCorroboration`: the embedded title and track number must agree with the matched track, a present disc tag must not contradict it, and the length must not differ flagrantly. Enforced in the plan and re-checked before every native add, in recovery and for operator actions. |
+| 2 | Corroborated identity | Approved for **read-only evaluation first** (`tools/identity-eval`). |
+| 3 | Manual Import identification | Approved **conditionally**; see C1. |
+| 4 | Cross-edition additions | Approved in principle. The monitored release is **never** changed. |
+| 5 | Individual exclusions and contested-track protection | Approved in principle. |
+| 6 | Calibration | The 0.10 uniqueness margin is retained as provisional. Absolute numbering without disc tags on multi-disc releases stays excluded. |
+
+**Required corrections:**
+
+- **C1. Identification is not execution.**
+  - `NewDownload = false` (Manual Import mode) makes stock treat files as *existing* files, and stock can import such a file **in place** (observed in M18). Manual Import mode may therefore only *identify*.
+  - Any execution design must prove all of the following on the real daemon before it is enabled:
+    - the final physical destination;
+    - the database path;
+    - an unchanged monitored release;
+    - the preserved source (the completed download);
+    - unchanged existing audio and lyrics.
+  - Today's executor accepts only a stock **new-download** decision on an operation-owned staged copy (`SafeDecision` rejects `ExistingFile`), and that stays.
+- **C2. Uniqueness without embedded IDs.** The facts now report `uniquenessWithoutIds` (stock's distance with the embedded recording ID removed) next to stock's normal distance. Both must single out the target by the margin.
+- **C3. Embedded vs file-name-derived values.** The facts now report `embedded` (stock's tag reader) separately from stock's parsed values, which fill missing tags from the file name. Corroboration uses embedded values only. The fixture `filename only` (title only in the file name) is never eligible.
+- **C4. Sibling IDs only by exact catalog relationship.** A sibling-edition release ID or release-track ID is not a conflict only when:
+  - the release belongs to **this album**;
+  - the release-track ID is a track **of that release**;
+  - that track's recording is the **target's** recording.
+
+  Any other sibling ID remains a conflict. The fixture `deluxe wrong track ids` excludes 6 and 7.
+- **C5. No generic stock-rejection bypass.**
+  - Every selected write keeps **positive stock acceptance** of the decision actually executed.
+  - No rule may accept a rejection by classifying its text.
+  - The album- / track- / quality-scope classification in the facts is diagnostic only.
+- **C6. Residual risk stays explicit.** Corroborated metadata is **not** acoustic verification. A remaster, re-recording or otherwise indistinguishable recording with the same title, position and length passes. See §6.
+- **C7. Approval report.** The report shows, per source file, its embedded title, target track, identity tier and outcome or exclusion reason. Implemented in #106: `proposals.md` table and `proposals.json` `Files`.
+
+**Next step after beta 3 is deployed:** collect facts reports for the 41 production downloads, run `tools/identity-eval` on them, and calibrate before any eligibility change is proposed for implementation.
 
 **Evidence:** PR #104 adds three things:
 - identity facts reports;
@@ -137,9 +176,10 @@ Planning was read-only throughout: no library file changed and no operation was 
    - Uniqueness margin 0.10.
    - Absolute numbering on multi-disc stays excluded unless you want an "absolute position equals stock's total track number" allowance.
 
-**Write-path consequences, if approved:**
-- Stock imports only *approved* decisions. So the executor would import the per-file decisions from the judged mode (Manual Import, monitored release) for the eligible files only.
-- The eligible files would be staged as a set. Stock's decision would be re-derived on the staged copies, as today.
+**Write-path consequences (superseded by C1 and C5; still to be designed):**
+- **Manual Import is identification only.** Stock's Manual Import mode treats files as existing files and can import them in place. It identifies; it never executes.
+- **Execution stays positively approved by stock.** Any future execution must keep a **positively stock-approved new-download decision** on an operation-owned staged copy, as today. One candidate route: stage only the eligible files. The approach must be proven on the real daemon first (C1).
+- If stock still rejects that executed decision, **nothing is written**. No rejection is accepted by its text.
 - Every existing re-validation, journal and recovery step stays.
 
 ## 6. Limits
