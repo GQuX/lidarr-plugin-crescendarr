@@ -49,25 +49,22 @@ public sealed record DownloadVerdicts(string Source, string DownloadVerdict, str
 
 /// <summary>
 /// The PROPOSED Add-only identity policy, evaluated on facts only (shadow). Layers on the unchanged M29 assessment:
-///   P1 identification source: the monitored release only; an edition mismatch uses stock's re-identification forced onto
-///      the monitored release (stock's own decision for another edition would switch the monitored release on import);
-///   P2 album-wide stock rejections: only completeness reasons (missing/unmatched tracks) are tolerated; anything else
-///      blocks the download; per-track stock rejections (other than quality) exclude that file;
+///   P1 identification source: the monitored release only. A download that matches it without album-wide rejection is
+///      judged on stock's own decisions; otherwise on stock's Manual Import re-identification FORCED onto the monitored
+///      release (stock's decision for another edition would switch the monitored release on import);
+///   P2 any album-wide rejection stock still raises in the judged mode blocks the download; per-track stock rejections
+///      (other than quality) exclude that file;
 ///   P3 per-file identity: Verified, or M29 Provisional with the release / release-track ID tags of a SIBLING edition of the
 ///      same album (only when the recording ID agrees) not counted as conflicts;
 ///   P4 uniqueness: stock's best track for the file is the mapped track, by a margin of at least MinimumMargin;
 ///   P5 Add-only: the mapped monitored track has no file;
-///   P6 exclusion: failing files are excluded; any track an excluded file maps to is CONTESTED and gets nothing.
+///   P6 exclusion: failing files are excluded; any track an excluded file maps to, or is within stock's per-track
+///      acceptance distance of, is CONTESTED and gets nothing.
 /// </summary>
 public static class Policy
 {
     public const double MinimumMargin = 0.10;
-    private static readonly string[] CompletenessReasons = { "missing tracks", "unmatched tracks", "tracks" };
-
-    // Forced cross-edition only: stock's album distance compares the files' (sibling) edition with the monitored one, so
-    // release METADATA differences are expected. Artist differences are never tolerated.
-    private static readonly string[] EditionReasons = { "album", "album id", "media count", "media format", "year", "country", "label", "catalog number", "album disambiguation" };
-
+    public const double StockTrackThreshold = 0.40;
     public static DownloadVerdicts Evaluate(JsonElement root)
     {
         var editionMatches = root.GetProperty("editionMatches").GetBoolean();
@@ -79,26 +76,28 @@ public static class Policy
         // P1: the decisions that will be judged.
         List<JsonElement> chosen;
         string source;
-        if (editionMatches)
+        var albumRejected = originals.Any(c => c.GetProperty("rejections").EnumerateArray().Any(r => r.GetProperty("scope").GetString() == "album"));
+        if (editionMatches && !albumRejected)
         {
             chosen = originals;
             source = "monitored";
         }
-        else if (root.TryGetProperty("crossEdition", out var x) && x.ValueKind == JsonValueKind.Object && x.TryGetProperty("candidates", out var forced))
+        else if (root.TryGetProperty("manualImport", out var x) && x.ValueKind == JsonValueKind.Object && x.TryGetProperty("candidates", out var forced))
         {
+            // Stock's Manual Import mode on the monitored release: no new-download completeness checks; per-track checks apply.
             chosen = forced.EnumerateArray().ToList();
-            source = "forced-monitored";
+            source = "manual-monitored";
         }
         else
         {
-            return Blocked("none", "edition mismatch without a forced re-identification", originals);
+            return Blocked("none", "no stock Manual Import re-identification on the monitored release", originals);
         }
 
         // P2: album-wide stock rejections.
         var albumRejections = chosen.SelectMany(c => c.GetProperty("rejections").EnumerateArray())
             .Where(r => r.GetProperty("scope").GetString() == "album").Select(r => r.GetProperty("text").GetString() ?? string.Empty).Distinct().ToList();
-        var fatal = albumRejections.Where(r => !Tolerated(r, source == "forced-monitored")).ToList();
-        if (fatal.Count > 0) return Blocked(source, "album-wide stock rejection: " + string.Join(" | ", fatal), originals);
+        // P2: any album-wide rejection that stock still raises in the judged mode blocks the whole download.
+        if (albumRejections.Count > 0) return Blocked(source, "album-wide stock rejection: " + string.Join(" | ", albumRejections), originals);
 
         var monitored = mt.EnumerateArray().Select(t => new CatalogTrack(
             t.GetProperty("recordingId").GetString()!, Ids(t, "oldRecordingIds"), t.GetProperty("releaseTrackId").GetString()!, Ids(t, "oldReleaseTrackIds"),
@@ -115,6 +114,7 @@ public static class Policy
         var originalByKey = originals.ToDictionary(o => o.GetProperty("key").GetString()!, StringComparer.Ordinal);
         var evidence = new List<CandidateEvidence>();
         var siblingNotes = new Dictionary<string, string>(StringComparer.Ordinal);
+        var strictIds = new Dictionary<string, bool>(StringComparer.Ordinal);
         foreach (var c in chosen)
         {
             var key = c.GetProperty("key").GetString()!;
@@ -131,7 +131,7 @@ public static class Policy
                 Opt(tags, "album"), Opt(tags, "artist"));
 
             // P3a: forced cross-edition: an album tag naming the sibling (candidate) edition is consistent with the album.
-            if (source == "forced-monitored" && candidateRelease is { } edition &&
+            if (!editionMatches && source == "manual-monitored" && candidateRelease is { } edition &&
                 ProvisionalIdentity.NormalizeTitle(embedded.AlbumTitle) == ProvisionalIdentity.NormalizeTitle(edition.GetProperty("title").GetString()))
             {
                 embedded = embedded with { AlbumTitle = release.AlbumTitle };
@@ -140,7 +140,7 @@ public static class Policy
 
             // P3: sibling-edition tags. Only for a forced cross-edition match whose embedded RECORDING agrees with the monitored
             // track: the release / release-track IDs and album title of the candidate edition are then not conflicts.
-            if (source == "forced-monitored" && candidateRelease is { } sibling && mappedTrack is { } target &&
+            if (!editionMatches && source == "manual-monitored" && candidateRelease is { } sibling && mappedTrack is { } target &&
                 SameId(embedded.RecordingId, target.GetProperty("recordingId").GetString()) &&
                 SameId(embedded.ReleaseId, sibling.GetProperty("mbid").GetString()))
             {
@@ -155,8 +155,11 @@ public static class Policy
                 siblingNotes[key] = "SIBLING_EDITION_IDS";
             }
 
-            var strictlyVerified = source == "monitored" && original.GetProperty("idChecks").EnumerateObject().All(p => p.Value.GetString() == "match");
-            evidence.Add(new CandidateEvidence(key, strictlyVerified, new HostMatch(accepted, trackRejections, distance), mapped, embedded));
+            // P3b: embedded IDs that agree with stock's match are NOT independent proof (stock chose the track using those same
+            // IDs: a self-consistently mistagged file "matches" its wrong track). Every file, tagged or not, must also pass the
+            // title / position / duration corroboration, so the assessment never takes the strict shortcut.
+            strictIds[key] = source == "monitored" && original.GetProperty("idChecks").EnumerateObject().All(p => p.Value.GetString() == "match");
+            evidence.Add(new CandidateEvidence(key, false, new HostMatch(accepted, trackRejections, distance), mapped, embedded));
         }
 
         // M29 is album-wide for "any host rejection": judge the files that PASS stock's per-track checks together, and
@@ -176,7 +179,11 @@ public static class Policy
             if (siblingNotes.TryGetValue(e.CandidateKey, out var note)) reasons.Add(note);
             string tier;
             ImmutableArray<string> codes;
-            if (assessed.TryGetValue(e.CandidateKey, out var a)) { tier = a.Tier.ToString(); codes = a.Uncertainty; }
+            if (assessed.TryGetValue(e.CandidateKey, out var a))
+            {
+                tier = a.Tier == IdentityTier.Provisional && strictIds.GetValueOrDefault(e.CandidateKey) ? "Verified" : a.Tier.ToString();
+                codes = a.Uncertainty;
+            }
             else { tier = "NotJudged"; codes = ImmutableArray<string>.Empty; }
 
             // P4: uniqueness on the monitored release (stock's own track distance, best vs second best).
@@ -204,31 +211,22 @@ public static class Policy
         foreach (var r in results.Where(r => r.Verdict == "EXCLUDED"))
         {
             var o = originalByKey[r.Key];
-            if (o.TryGetProperty("uniqueness", out var u) && u.ValueKind == JsonValueKind.Object) contested.Add(u.GetProperty("bestPosition").GetString()!);
+            // Only a track the excluded file plausibly IS: within stock's own per-track acceptance threshold (0.4).
+            if (o.TryGetProperty("uniqueness", out var u) && u.ValueKind == JsonValueKind.Object && u.GetProperty("best").GetDouble() <= StockTrackThreshold)
+                contested.Add(u.GetProperty("bestPosition").GetString()!);
         }
         var final = results.Select(r => r.Verdict.StartsWith("ADD_", StringComparison.Ordinal) && r.Target != null && contested.Contains(r.Target)
             ? r with { Verdict = "EXCLUDED", Reasons = r.Reasons.Add("CONTESTED_TRACK") } : r).ToImmutableArray();
         var adds = final.Count(r => r.Verdict.StartsWith("ADD_", StringComparison.Ordinal));
+        var newDownloadRejections = originals.SelectMany(c => c.GetProperty("rejections").EnumerateArray()).Where(r => r.GetProperty("scope").GetString() == "album")
+            .Select(r => r.GetProperty("text").GetString()).Distinct().ToList();
         return new DownloadVerdicts(source, adds > 0 ? "ADDS_POSSIBLE" : "NOTHING_TO_ADD",
-            albumRejections.Count > 0 ? "tolerated completeness rejection: " + string.Join(" | ", albumRejections) : string.Empty, final);
+            newDownloadRejections.Count > 0 ? "new-download album rejection not raised in Manual Import mode: " + string.Join(" | ", newDownloadRejections) : string.Empty, final);
     }
 
     private static DownloadVerdicts Blocked(string source, string reason, List<JsonElement> originals) =>
         new(source, "BLOCKED", reason, originals.Select(o => new CandidateVerdict(o.GetProperty("key").GetString()!, null, Strict(o),
             o.GetProperty("stockApproved").GetBoolean(), "NotJudged", ImmutableArray<string>.Empty, null, "BLOCKED", ImmutableArray.Create("DOWNLOAD_BLOCKED"))).ToImmutableArray());
-
-    private static bool Tolerated(string rejection, bool forced)
-    {
-        if (rejection.StartsWith("Has missing tracks", StringComparison.Ordinal) || rejection.StartsWith("Has unmatched tracks", StringComparison.Ordinal)) return true;
-        // Never tolerated: "Worst track match" (an identification doubt), release not requested, already imported, several
-        // versions, no similar album, destination outside a root folder.
-        if (!rejection.StartsWith("Album match is not close enough", StringComparison.Ordinal)) return false;
-        var open = rejection.LastIndexOf('[');
-        var close = rejection.LastIndexOf(']');
-        if (open < 0 || close < open) return false;
-        var keys = rejection[(open + 1)..close].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return keys.Length > 0 && keys.All(k => CompletenessReasons.Contains(k, StringComparer.Ordinal) || (forced && EditionReasons.Contains(k, StringComparer.Ordinal)));
-    }
 
     private static string Strict(JsonElement original)
     {

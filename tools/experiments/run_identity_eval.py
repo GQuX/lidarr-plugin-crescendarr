@@ -91,7 +91,12 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, evaluator: Path, base: Path) 
             note(f"FACTS case=\"{name}\" disposition={data['disposition']} edition={'monitored' if data['editionMatches'] else 'other'} "
                  f"stockApproved={sum(1 for c in data['candidates'] if c['stockApproved'])}/{len(data['candidates'])} idChecks={checks} planner={planner} "
                  f"albumRejections={[r['text'][:90] for r in data['stockRejections'] if r['scope'] == 'album']}")
-            if name != "full tags":
+            if name == "wrong ids":
+                # FINDING (current rule): the four embedded IDs are compared with the track stock chose USING those IDs, so a
+                # self-consistently mistagged file "matches" its wrong track. Recorded here; the proposed policy must exclude it.
+                swapped = [c for c in data["candidates"] if c["matchedTrack"] and c["tags"]["trackNumber"] != c["matchedTrack"]["position"]]
+                note(f"FINDING_CIRCULAR_VERIFIED disposition={data['disposition']} swapped={[(c['key'], c['tags']['trackNumber'], c['matchedTrack']['position'], (c.get('planner') or {}).get('reason')) for c in swapped]}")
+            elif name != "full tags":
                 check(data["disposition"] != "Ready", f"{name}: the CURRENT planner does not make this download Ready (unchanged behaviour)")
         check(all(v == "absent" for c in by_case["untagged flac"]["candidates"] for v in c["idChecks"].values()),
               "untagged FLAC: the facts show all four embedded IDs ABSENT (the Toxicity failure)")

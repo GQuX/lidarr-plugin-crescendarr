@@ -57,7 +57,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 // Identity diagnostics (facts only; no eligibility change). A failure here never affects planning.
                 try
                 {
-                    var facts = IdentityFacts.Json(observation, () => _adapter.DecideAgainst(observation.Folder, item, observation.Artist, observation.Album, observation.MonitoredRelease));
+                    var facts = IdentityFacts.Json(observation, newDownload => _adapter.DecideAgainst(observation.Folder, item, observation.Artist, observation.Album, observation.MonitoredRelease, newDownload));
                     Disk.WriteDurable(Path.Combine(plans, stem + ".facts.json"), facts + "\n", replace: true);
                 }
                 catch (Exception error)

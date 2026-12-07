@@ -117,7 +117,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// Identity diagnostics only (read-only): stock's identification of the same files FORCED onto one release (stock's
         /// manual-import override). Never used for a plan, an approval or an import.
         /// </summary>
-        public List<ImportDecision<LocalTrack>> DecideAgainst(string folder, DownloadClientItem item, Artist artist, Album album, AlbumRelease release)
+        public List<ImportDecision<LocalTrack>> DecideAgainst(string folder, DownloadClientItem item, Artist artist, Album album, AlbumRelease release, bool newDownload)
         {
             var files = _diskScan.GetAudioFiles(folder).ToList();
             return _decisions.GetImportDecisions(files, new IdentificationOverrides { Artist = artist, Album = album, AlbumRelease = release },
@@ -125,7 +125,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 new ImportDecisionMakerConfig
                 {
                     Filter = FilterFilesType.None,
-                    NewDownload = true,
+                    NewDownload = newDownload,   // false = stock's Manual Import mode (no new-download completeness checks)
                     SingleRelease = true,
                     IncludeExisting = false,
                     AddNewArtists = false

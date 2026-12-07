@@ -68,7 +68,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return failing.Count == 0 ? "ids-match" : string.Join("|", failing);
         }
 
-        public static string Json(Observation o, Func<List<ImportDecision<LocalTrack>>> monitoredReidentification)
+        public static string Json(Observation o, Func<bool, List<ImportDecision<LocalTrack>>> monitoredReidentification)
         {
             var monitoredTracks = o.AlbumTracks ?? new List<Track>();
             var editionMatches = o.CandidateRelease != null && o.MonitoredRelease != null && o.CandidateRelease.Id == o.MonitoredRelease.Id;
@@ -76,41 +76,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var candidates = o.Decisions.OrderBy(d => Path.GetFileName(d.Item.Path), StringComparer.Ordinal)
                 .Select(d => Candidate(o, d, monitoredTracks, plannedByKey)).ToList();
 
-            object crossEdition = null;
-            if (!editionMatches && o.MonitoredRelease != null && o.Blocked == null)
-            {
-                try
-                {
-                    var forced = monitoredReidentification();
-                    var originalByKey = o.Decisions.GroupBy(d => Path.GetFileName(d.Item.Path)).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
-                    crossEdition = new
-                    {
-                        method = "stock re-identification with IdentificationOverrides.AlbumRelease = monitored release (read-only)",
-                        candidates = forced.OrderBy(d => Path.GetFileName(d.Item.Path), StringComparer.Ordinal).Select(d =>
-                        {
-                            var key = Path.GetFileName(d.Item.Path);
-                            var monitored = d.Item.Tracks?.Count == 1 ? d.Item.Tracks[0] : null;
-                            var original = originalByKey.TryGetValue(key, out var od) && od.Item.Tracks?.Count == 1 ? od.Item.Tracks[0] : null;
-                            return new
-                            {
-                                key,
-                                stockApproved = d.Approved,
-                                rejections = d.Rejections.Select(r => new { text = r.Reason, scope = Scope(r.Reason) }),
-                                monitoredTrack = Track(monitored),
-                                distance = Distance(d.Item.Distance),
-                                candidateReleaseRecording = original?.ForeignRecordingId,
-                                recordingAgrees = monitored != null && original != null && SameId(monitored.ForeignRecordingId, original.ForeignRecordingId),
-                                monitoredRecordingOccurrences = monitored == null ? 0 : monitoredTracks.Count(t => SameId(t.ForeignRecordingId, monitored.ForeignRecordingId)),
-                            };
-                        }),
-                    };
-                }
-                catch (Exception error)
-                {
-                    crossEdition = new { error = error.GetType().Name + ": " + error.Message };
-                }
-            }
-
+            var albumRejected = o.Decisions.Any(d => d.Rejections.Any(r => Scope(r.Reason) == "album"));
+            object crossEdition = !editionMatches && o.MonitoredRelease != null && o.Blocked == null
+                ? Forced(o, monitoredTracks, () => monitoredReidentification(true), "stock re-identification forced onto the monitored release, new-download (automatic) mode")
+                : null;
+            object manualImport = (!editionMatches || albumRejected) && o.MonitoredRelease != null && o.Blocked == null
+                ? Forced(o, monitoredTracks, () => monitoredReidentification(false), "stock re-identification forced onto the monitored release, Manual Import mode (NewDownload=false)")
+                : null;
             var rejections = o.Decisions.SelectMany(d => d.Rejections.Select(r => r.Reason ?? string.Empty)).Distinct().OrderBy(r => r, StringComparer.Ordinal)
                 .Select(r => new { text = r, scope = Scope(r), files = o.Decisions.Count(d => d.Rejections.Any(x => x.Reason == r)) });
             return JsonSerializer.Serialize(new
@@ -137,6 +109,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 stockRejections = rejections,
                 candidates,
                 crossEdition,
+                manualImport,
             }, new JsonSerializerOptions { WriteIndented = true });
         }
 
@@ -187,6 +160,40 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 uniqueness,
                 planner = plannedDecision == null ? null : new { action = plannedDecision.Action.ToString(), reason = plannedDecision.ReasonCode },
             };
+        }
+
+        private static object Forced(Observation o, List<Track> monitoredTracks, Func<List<ImportDecision<LocalTrack>>> decide, string method)
+        {
+            try
+            {
+                var forced = decide();
+                var originalByKey = o.Decisions.GroupBy(d => Path.GetFileName(d.Item.Path)).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+                return new
+                {
+                    method,
+                    candidates = forced.OrderBy(d => Path.GetFileName(d.Item.Path), StringComparer.Ordinal).Select(d =>
+                    {
+                        var key = Path.GetFileName(d.Item.Path);
+                        var monitored = d.Item.Tracks?.Count == 1 ? d.Item.Tracks[0] : null;
+                        var original = originalByKey.TryGetValue(key, out var od) && od.Item.Tracks?.Count == 1 ? od.Item.Tracks[0] : null;
+                        return new
+                        {
+                            key,
+                            stockApproved = d.Approved,
+                            rejections = d.Rejections.Select(r => new { text = r.Reason, scope = Scope(r.Reason) }),
+                            monitoredTrack = Track(monitored),
+                            distance = Distance(d.Item.Distance),
+                            candidateReleaseRecording = original?.ForeignRecordingId,
+                            recordingAgrees = monitored != null && original != null && SameId(monitored.ForeignRecordingId, original.ForeignRecordingId),
+                            monitoredRecordingOccurrences = monitored == null ? 0 : monitoredTracks.Count(t => SameId(t.ForeignRecordingId, monitored.ForeignRecordingId)),
+                        };
+                    }).ToList(),
+                };
+            }
+            catch (Exception error)
+            {
+                return new { method, error = error.GetType().Name + ": " + error.Message };
+            }
         }
 
         private static object Track(Track t) => t == null ? null : new
