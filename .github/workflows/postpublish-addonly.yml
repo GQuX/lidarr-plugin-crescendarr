@@ -1,4 +1,4 @@
-name: Post-publication verification of v0.26.0-addonly-beta.1 (real GitHub release API)
+name: Post-publication verification of v0.26.0-addonly-beta.2 (real GitHub release API)
 
 # Disposable runner only. The digest-pinned LinuxServer.io Lidarr 3.1.6.5079 container with a throwaway /config talks to
 # the REAL api.github.com (no mock): beta 1 -> beta 2 update offer and upgrade, exact validated DLL, restart, preserved
