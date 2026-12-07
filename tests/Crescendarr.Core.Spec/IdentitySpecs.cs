@@ -6,7 +6,7 @@ internal static class IdentitySpecs
     public static (string Name, Action Test)[] All => new (string, Action)[]
     {
         ("AQ01 untagged file corroborated by embedded title/number/length and unique: qualified", Untagged),
-        ("AQ02 no positive stock approval: excluded (no rejection text is interpreted)", Unapproved),
+        ("AQ02 a stock per-track specification rejects: excluded (typed, no rejection text is interpreted)", Unapproved),
         ("AQ03 swapped IDs: title and number contradict the target: excluded and contested", Swapped),
         ("AQ04 duplicated recording on the release: never resolved, excluded", DuplicateRecording),
         ("AQ05 two files for one track: both excluded", DuplicateFile),
@@ -51,7 +51,7 @@ internal static class IdentitySpecs
     private static void Unapproved()
     {
         var v = E(R(T(1), T(2)), F(1), F(2, approved: false));
-        Expect(V(v, 2).Outcome == IdentityOutcome.Excluded && V(v, 2).Reasons.Contains("NO_POSITIVE_STOCK_APPROVAL"), "positive approval required");
+        Expect(V(v, 2).Outcome == IdentityOutcome.Excluded && V(v, 2).Reasons.Contains("STOCK_TRACK_SPECIFICATION_REJECTED"), "positive approval required");
     }
 
     private static void Swapped()

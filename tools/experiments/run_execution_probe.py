@@ -155,7 +155,10 @@ def partial_sets(host: Host, base: Path, data: Path, identity: dict) -> None:
     extra = stage(base, "disc2-extra", download, ("2-01",))
     shutil.copy2(base / "prepared" / f"{IDENTITY} [deluxe untagged]" / "11 - Hidden Frequency.flac", extra / "11 - Hidden Frequency.flac")
     refused = typed(host, base, extra, disc_album, False, "partial-with-unmatched-file")
-    check(refused["unmatchedFiles"] >= 1 and not refused["policyAccepted"], "typed evidence: an UNMATCHED file in the set is refused (never treated as merely incomplete)")
+    # Stock's one-to-one assignment may map an unrelated file onto a missing slot (unmatched = 0); its own per-track
+    # specification must then reject it. Either typed signal refuses the set: never "merely incomplete".
+    check(not refused["policyAccepted"] and (refused["unmatchedFiles"] >= 1 or any(not s["accepted"] for t in refused["trackSpecs"] for s in t["specs"])),
+          "typed evidence: an UNRELATED file in the set is refused (unmatched, or rejected by a stock per-track specification)")
 
     rid = db(data, 'SELECT "Id" FROM "AlbumReleases" WHERE "AlbumId"=? AND "Monitored"=1', (disc_album,))[0][0]
     tracks_before = {(m, n): (tid, fid) for tid, m, n, fid in db(data, 'SELECT "Id","MediumNumber","AbsoluteTrackNumber","TrackFileId" FROM "Tracks" WHERE "AlbumReleaseId"=?', (rid,))}

@@ -89,11 +89,23 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly IMediaFileService _mediaFiles;
         private readonly IExtraFileService<LyricFile> _lyrics;
         private readonly Logger _logger;
+#if !CRESCENDARR_AUDIT_BUILD
+
+        /// <summary>Stock's per-TRACK import specifications, evaluated one by one (typed evidence, never rejection text).</summary>
+        private readonly IEnumerable<IImportDecisionEngineSpecification<LocalTrack>> _trackSpecifications;
+#endif
 
         public HostAdapter(IDownloadClientFactory clients, IDiskScanService diskScan, IMakeImportDecision decisions, IAlbumService albums,
             IArtistService artists, IReleaseService releases, ITrackService tracks, ITrackRepository trackRepository,
-            IMediaFileService mediaFiles, IExtraFileService<LyricFile> lyrics, Logger logger)
+            IMediaFileService mediaFiles, IExtraFileService<LyricFile> lyrics, Logger logger
+#if !CRESCENDARR_AUDIT_BUILD
+            , IEnumerable<IImportDecisionEngineSpecification<LocalTrack>> trackSpecifications
+#endif
+            )
         {
+#if !CRESCENDARR_AUDIT_BUILD
+            _trackSpecifications = trackSpecifications;
+#endif
             _clients = clients;
             _diskScan = diskScan;
             _decisions = decisions;

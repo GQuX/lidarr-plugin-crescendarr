@@ -20,14 +20,22 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 {
     public sealed partial class HostAdapter
     {
-        /// <summary>Stock new-download decisions for exactly these files, forced onto <paramref name="release"/>, existing files included.</summary>
-        public List<ImportDecision<LocalTrack>> DecideSubset(string folder, ICollection<string> keys, DownloadClientItem item, Artist artist, Album album, AlbumRelease release)
+        /// <summary>Stock new-download decisions for exactly these files, forced onto <paramref name="release"/> (existing files included by default).</summary>
+        public List<ImportDecision<LocalTrack>> DecideSubset(string folder, ICollection<string> keys, DownloadClientItem item, Artist artist, Album album, AlbumRelease release,
+            bool includeExisting = true)
         {
             var files = _diskScan.GetAudioFiles(folder).Where(f => keys.Contains(Path.GetFileName(f.FullName))).ToList();
             return _decisions.GetImportDecisions(files, new IdentificationOverrides { Artist = artist, Album = album, AlbumRelease = release },
                 new ImportDecisionMakerInfo { DownloadClientItem = item },
-                new ImportDecisionMakerConfig { Filter = FilterFilesType.None, NewDownload = true, SingleRelease = true, IncludeExisting = true, AddNewArtists = false });
+                new ImportDecisionMakerConfig { Filter = FilterFilesType.None, NewDownload = true, SingleRelease = true, IncludeExisting = includeExisting, AddNewArtists = false });
         }
+
+        /// <summary>
+        /// Typed per-track evidence for identity qualification: EVERY stock per-track import specification, evaluated one by one on
+        /// the file's stock identification, accepts. Album-level specifications (completeness, album distance) are deliberately
+        /// not part of IDENTITY: they decide EXECUTABILITY, where stock's positive overall approval is required.
+        /// </summary>
+        private bool TrackSpecificationsAccept(LocalTrack local) => _trackSpecifications.All(s => s.IsSatisfiedBy(local, null).Accepted);
 
         /// <summary>
         /// The selective observation. With <paramref name="qualify"/> (the completed download): identity qualification over all
@@ -53,8 +61,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             HashSet<string> qualified;
             if (qualify)
             {
-                var judged = DecideSubset(folder, allKeys, item, o.Artist, o.Album, o.MonitoredRelease);
-                if (ExistingDecisionProblem(o, judged) is { } ambiguous) { o.Blocked = "EXISTING_FILES_UNVERIFIED: " + ambiguous; return o; }
+                // Identity is judged on the DOWNLOAD's own files forced onto the monitored release (existing files are not part
+                // of identity: a download's copy of an owned track would otherwise compete with the library file).
+                var judged = DecideSubset(folder, allKeys, item, o.Artist, o.Album, o.MonitoredRelease, includeExisting: false);
                 o.Identity = Qualify(o, judged);
                 qualified = o.Identity.Qualified.Select(f => f.Key).ToHashSet(StringComparer.Ordinal);
                 if (qualified.Count == 0) { o.Blocked = "NO_QUALIFIED_MISSING_TRACK"; return o; }
@@ -159,7 +168,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 AudioTag tag = null;
                 try { tag = new AudioTag(local.Path); } catch (Exception) { }
                 var readable = tag?.IsValid == true;
-                return new FileFact(Path.GetFileName(local.Path), d.Approved, local.Tracks?.Count == 1 ? local.Tracks[0].Id : null,
+                return new FileFact(Path.GetFileName(local.Path), local.Tracks?.Count == 1 && TrackSpecificationsAccept(local), local.Tracks?.Count == 1 ? local.Tracks[0].Id : null,
                     readable ? tag.Title : null, readable ? (int)tag.Track : 0, readable ? (int)tag.Disc : 0, readable ? (int)Math.Round(tag.Duration.TotalMilliseconds) : 0,
                     readable ? tag.Album : null, readable ? (tag.AlbumArtists?.FirstOrDefault() ?? tag.Performers?.FirstOrDefault()) : null,
                     info.RecordingMBId, info.TrackMBId, info.ReleaseMBId, info.ArtistMBId,

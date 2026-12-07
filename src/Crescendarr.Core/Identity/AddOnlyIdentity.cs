@@ -21,8 +21,9 @@ public sealed record ReleaseFact(string ReleaseId, string AlbumTitle, string Rel
 public sealed record UniquenessFact(int BestTrackId, double Best, double? SecondBest, ImmutableArray<int>? Plausible);
 
 /// <summary>
-/// One downloaded file: stock's POSITIVE approval and target in the judged mode, the file's EMBEDDED values (never file-name
-/// fallbacks), its embedded IDs, and uniqueness with and without embedded IDs.
+/// One downloaded file: whether EVERY stock per-track import specification accepts it (typed, evaluated one by one; album-level
+/// completeness is NOT identity, it decides executability, where stock's positive overall approval is required), its target
+/// in the judged mode, its EMBEDDED values (never file-name fallbacks), its embedded IDs, and uniqueness with and without IDs.
 /// </summary>
 public sealed record FileFact(string Key, bool StockApproved, int? TargetTrackId, string? Title, int TrackNumber, int DiscNumber, int DurationMs,
     string? AlbumTag, string? ArtistTag, string? RecordingId, string? ReleaseTrackId, string? ReleaseId, string? ArtistId,
@@ -76,7 +77,7 @@ public static class AddOnlyIdentity
             if (target == null) reasons.Add("NOT_ON_MONITORED_RELEASE");
             else
             {
-                if (!f.StockApproved) reasons.Add("NO_POSITIVE_STOCK_APPROVAL");
+                if (!f.StockApproved) reasons.Add("STOCK_TRACK_SPECIFICATION_REJECTED");
                 reasons.AddRange(albumDoubts.Select(d => "ALBUM_LEVEL:" + d));
                 if (recordingCount.GetValueOrDefault(Norm(target.RecordingId)) > 1) reasons.Add("AMBIGUOUS_RECORDING");
                 if (filesPerTarget.GetValueOrDefault(target.TrackId) > 1) reasons.Add("DUPLICATE_FILE_FOR_TRACK");
