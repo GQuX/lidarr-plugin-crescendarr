@@ -14,6 +14,8 @@ Lidarr 3.1.6.5079's plugin installer and update check (`PluginService.GetRemoteP
 
 - **Pull requests:** only the tiers their changes affect. Plugin source changes run the release-flavor gate (`addonly-build.yml`), `identity-eval.yml` (identity and selective lanes, execution probe), M18 and M19 (shared journal and recovery), and M25 (audit build, shared adapter files). The heavy full-writer and historical suites (M17, M20–M24, M23 CIFS, M27, NFS, command queue, observer) run on their own changes. Superseded pull-request runs are cancelled automatically.
 - **Before publication (mandatory):** dispatch `release-validation.yml` on `main` at the exact commit to be published. Every suite must be green, alongside the `addonly-build.yml` run that produced the candidate artifact. A release is never published on pull-request checks alone.
+- **Artifact retention:** pull-request artifacts 7 days; dispatched safety runs, `release-validation` (called workflows inherit its event) and the release candidate 90 days. Evidence cited by a release is attached to or summarized in the release, not left only in Actions artifacts.
+- **Workflow changes:** `workflow-lint.yml` (actionlint) runs on any `.github/` change and first in `release-validation`.
 
 ## Steps
 

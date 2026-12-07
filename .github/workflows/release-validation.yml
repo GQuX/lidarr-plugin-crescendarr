@@ -6,6 +6,7 @@ name: "Release validation (full safety, failure-injection and compatibility gate
 on:
   workflow_dispatch:
 
+# Artifacts from this gate are retained 90 days (retention follows the triggering event).
 permissions:
   contents: read
 
