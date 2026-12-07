@@ -21,8 +21,9 @@ public sealed record ReleaseFact(string ReleaseId, string AlbumTitle, string Rel
 public sealed record UniquenessFact(int BestTrackId, double Best, double? SecondBest, ImmutableArray<int>? Plausible);
 
 /// <summary>
-/// One downloaded file: whether EVERY stock per-track import specification accepts it (typed, evaluated one by one; album-level
-/// completeness is NOT identity, it decides executability, where stock's positive overall approval is required), its target
+/// One downloaded file: whether stock's per-track IDENTITY specification (the track-match distance check) accepts it (typed;
+/// operational and album-level specifications are NOT identity, they decide executability, where stock's positive approval or
+/// the typed check of every specification is required), its target
 /// in the judged mode, its EMBEDDED values (never file-name fallbacks), its embedded IDs, and uniqueness with and without IDs.
 /// </summary>
 public sealed record FileFact(string Key, bool StockApproved, int? TargetTrackId, string? Title, int TrackNumber, int DiscNumber, int DurationMs,

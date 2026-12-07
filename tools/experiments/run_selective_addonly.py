@@ -27,7 +27,7 @@ from run_disposable_m17 import Failure, check, files_state, note, sha, status  #
 from run_disposable_m18 import Lane, addonly_settings, prepare, recover, release_configure  # noqa: E402
 
 ALBUM = "Crescendarr Identity Album"
-LANES = ("add", "cross-edition", "interrupt", "integrity", "race", "config", "stale-download")
+LANES = ("add", "partial", "partial-interrupt", "cross-edition", "interrupt", "integrity", "race", "config", "stale-download")
 
 
 def db(lane: Lane, query: str, params: tuple = ()) -> list:
@@ -99,18 +99,10 @@ def boot(lane: Lane):
 def lane_add(lane: Lane) -> None:
     host = boot(lane)
     try:
-        incomplete = selective_plan(lane, host, f"{ALBUM} [incomplete]")
-        check(incomplete["executable"] == "False" and incomplete["blocked"].startswith("COMPLETENESS_BLOCKED") and incomplete["qualified"].count(".flac") == 3,
-              "an identity-qualified PARTIAL set (6-8 while 9-10 stay missing) is not executable: COMPLETENESS_BLOCKED (stock completeness kept)")
-        before = snapshot(lane)
-        start = len(host.text())
-        host.command(body(incomplete) | {"planId": "none"})
-        check("OPERATION_PUBLISHED" not in host.text()[start:], "a completeness-blocked proposal cannot be imported")
-        shutil.move(str(lane.watch / f"{ALBUM} [incomplete]"), str(lane.base / "prepared" / f"{ALBUM} [incomplete]"))
-
         plan = selective_plan(lane, host, f"{ALBUM} [untagged flac]")
-        check(plan["executable"] == "True" and plan["qualified"].count(".flac") == 5 and plan["notMissing"] == "5",
-              "untagged download: 5 identity-qualified missing tracks, 5 owned not missing, executable")
+        check(plan["executable"] == "True" and plan["partial"] == "False" and plan["qualified"].count(".flac") == 5 and plan["notMissing"] == "5",
+              "untagged download: 5 identity-qualified missing tracks, 5 owned not missing, executable with stock's positive approval")
+        before = snapshot(lane)
         source = {p.name: sha(p) for p in (lane.watch / f"{ALBUM} [untagged flac]").iterdir()}
         start = len(host.text())
         result = host.command(body(plan), deadline=300)
@@ -123,6 +115,53 @@ def lane_add(lane: Lane) -> None:
         check({p.name: sha(p) for p in (lane.watch / f"{ALBUM} [untagged flac]").iterdir()} == source, "the source download is unchanged")
         op = json.loads(next((lane.root / "crescendarr" / "ops").glob("*/operation.json")).read_text())
         check(op["mode"] == "add-only-selective" and len(op["candidates"]) == 5, "the operation records the selective mode and exactly the 5 staged files")
+    finally:
+        host.stop()
+
+
+def lane_partial(lane: Lane) -> None:
+    host = boot(lane)
+    try:
+        plan = selective_plan(lane, host, f"{ALBUM} [incomplete]")
+        check(plan["executable"] == "True" and plan["partial"] == "True" and plan["qualified"].count(".flac") == 3,
+              "incomplete download (6-8 while 9-10 stay missing): executable under the typed partial-set exception only")
+        before = snapshot(lane)
+        source = {p.name: sha(p) for p in (lane.watch / f"{ALBUM} [incomplete]").iterdir()}
+        start = len(host.text())
+        result = host.command(body(plan), deadline=300)
+        text = host.text()[start:]
+        note("SELECTIVE_PARTIAL " + " | ".join(re.findall(r"(?:ADD_ONLY|IMPORT_OUTCOME|NATIVE_IMPORT)[^\n]*", text))[:900])
+        check(status(result) == "completed" and "outcome=Completed" in text, "the partial-set import completed")
+        tracks = identity_tracks(lane)
+        check(all(tracks[n][1] > 0 for n in (6, 7, 8)) and tracks[9][1] == 0 and tracks[10][1] == 0, "6-8 added; 9-10 stay missing (completeness is never faked)")
+        verify_preserved(lane, before, "partial set", {6, 7, 8})
+        check({p.name: sha(p) for p in (lane.watch / f"{ALBUM} [incomplete]").iterdir()} == source, "the source download is unchanged")
+    finally:
+        host.stop()
+
+
+def lane_partial_interrupt(lane: Lane) -> None:
+    host = boot(lane)
+    try:
+        plan = selective_plan(lane, host, f"{ALBUM} [incomplete]")
+        check(plan["partial"] == "True", "partial-set proposal")
+        before = snapshot(lane)
+        (lane.faults / "pause-after-native-1").write_text("armed\n")
+        start = len(host.text())
+        host.push(body(plan))
+        host.wait_log(r"FAULT_PAUSED after-native-1", deadline=300, start=start)
+        host.kill()
+    except BaseException:
+        host.stop()
+        raise
+    host = lane.boot()
+    try:
+        state, text = recover(host)
+        note("SELECTIVE_PARTIAL_RECOVERY " + " | ".join(re.findall(r"(?:RECOVERY_DECISIONS|RECOVERY_REVIEW|IMPORT_OUTCOME|ADD_ONLY_RESULT)[^\n]*", text))[:700])
+        check("outcome=Completed" in text, "recovery (same executability rule: the typed partial-set exception) completed the remaining additions")
+        tracks = identity_tracks(lane)
+        check(all(tracks[n][1] > 0 for n in (6, 7, 8)) and tracks[9][1] == 0 and tracks[10][1] == 0, "6-8 added after recovery; 9-10 stay missing")
+        verify_preserved(lane, before, "partial interrupted + recovered", {6, 7, 8})
     finally:
         host.stop()
 
@@ -284,7 +323,7 @@ def main() -> int:
     base = Path(tempfile.mkdtemp(prefix=f"crescendarr-selective-{name}-", dir=runner)).resolve()
     try:
         lane = prepare(bin_dir, plugin, seeder, base, "identity")
-        {"add": lane_add, "cross-edition": lane_cross_edition, "interrupt": lane_interrupt, "integrity": lane_integrity,
+        {"add": lane_add, "partial": lane_partial, "partial-interrupt": lane_partial_interrupt, "cross-edition": lane_cross_edition, "interrupt": lane_interrupt, "integrity": lane_integrity,
          "race": lane_race, "config": lane_config, "stale-download": lane_stale_download}[name](lane)
         note(f"SELECTIVE_LANE_COMPLETE {name}")
         return 0
