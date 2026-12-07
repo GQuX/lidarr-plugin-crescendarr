@@ -40,6 +40,11 @@ internal static class CorroborationSpecs
         Expect(Problems(new Embedded("Second Dawn", 1, 2, 240_000), disc2Track1).IsEmpty, "per-disc numbering");
         Expect(Problems(new Embedded("Second Dawn", 5, 0, 240_000), disc2Track1).IsEmpty, "absolute numbering with no disc tag (IDs present)");
         Expect(Problems(new Embedded("Second Dawn", 1, 1, 240_000), disc2Track1).Contains(DiscNumberMismatch), "contradicting disc tag");
+        // A catalog that stores positions counted across all media (disc 2's first track is 12): per-disc tags still corroborate
+        // through the rank within the medium, and a swap within the disc still fails.
+        var absoluteCatalog = new Matched("Second Dawn", 12, 23, 2, 240_000, MediumPosition: 1);
+        Expect(Problems(new Embedded("Second Dawn", 1, 2, 240_000), absoluteCatalog).IsEmpty, "per-disc tag against an absolute catalog position");
+        Expect(Problems(new Embedded("Second Dawn", 2, 2, 240_000), absoluteCatalog).Contains(TrackNumberMismatch), "a different per-disc number still fails");
     }
 
     private static void Duration()

@@ -374,12 +374,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             if (!tag.IsValid) return ImmutableArray.Create("EMBEDDED_TAGS_UNREADABLE");
-            var total = releaseTracks != null && releaseTracks.Any(t => t.Id == track.Id)
+            var onRelease = releaseTracks != null && releaseTracks.Any(t => t.Id == track.Id);
+            var total = onRelease
                 ? NzbDrone.Core.MediaFiles.TrackImport.Identification.DistanceCalculator.GetTotalTrackNumber(track, releaseTracks)
                 : track.AbsoluteTrackNumber;
+            var mediumPosition = onRelease
+                ? releaseTracks.Where(t => t.MediumNumber == track.MediumNumber).OrderBy(t => t.AbsoluteTrackNumber).ThenBy(t => t.Id).ToList().FindIndex(t => t.Id == track.Id) + 1
+                : 0;
             return IdentityCorroboration.Problems(
                 new IdentityCorroboration.Embedded(tag.Title, (int)tag.Track, (int)tag.Disc, (int)Math.Round((info?.Duration ?? TimeSpan.Zero).TotalMilliseconds)),
-                new IdentityCorroboration.Matched(track.Title ?? string.Empty, track.AbsoluteTrackNumber, total, track.MediumNumber, track.Duration));
+                new IdentityCorroboration.Matched(track.Title ?? string.Empty, track.AbsoluteTrackNumber, total, track.MediumNumber, track.Duration, mediumPosition));
         }
 
         private static bool Same(string a, string b) => Guid.TryParse(a, out var x) && Guid.TryParse(b, out var y) && x == y && x != Guid.Empty;

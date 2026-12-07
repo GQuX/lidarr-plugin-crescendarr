@@ -25,8 +25,13 @@ public static class IdentityCorroboration
     /// <summary>What the file itself carries: embedded tags and the decoded length (never file-name fallbacks).</summary>
     public sealed record Embedded(string? Title, int TrackNumber, int DiscNumber, int DurationMs);
 
-    /// <summary>The matched catalog track. <paramref name="TotalPosition"/> is the position counted across all media.</summary>
-    public sealed record Matched(string Title, int Position, int TotalPosition, int Medium, int DurationMs);
+    /// <summary>
+    /// The matched catalog track. <paramref name="Position"/> is the catalog's track position, <paramref name="TotalPosition"/>
+    /// the position counted across all media and <paramref name="MediumPosition"/> the rank within its medium (derived from the
+    /// catalog order): a file's track number may be any of them, so per-disc and absolute numbering both corroborate whichever
+    /// convention the catalog stores.
+    /// </summary>
+    public sealed record Matched(string Title, int Position, int TotalPosition, int Medium, int DurationMs, int MediumPosition = 0);
 
     public static ImmutableArray<string> Problems(Embedded file, Matched track)
     {
@@ -37,7 +42,8 @@ public static class IdentityCorroboration
         if (title.Length == 0) problems.Add(TitleMissing);
         else if (title != NormalizeTitle(track.Title)) problems.Add(TitleMismatch);
         if (file.TrackNumber <= 0) problems.Add(TrackNumberMissing);
-        else if (file.TrackNumber != track.Position && file.TrackNumber != track.TotalPosition) problems.Add(TrackNumberMismatch);
+        else if (file.TrackNumber != track.Position && file.TrackNumber != track.TotalPosition && (track.MediumPosition <= 0 || file.TrackNumber != track.MediumPosition))
+            problems.Add(TrackNumberMismatch);
         if (file.DiscNumber > 0 && file.DiscNumber != track.Medium) problems.Add(DiscNumberMismatch);
         if (file.DurationMs > 0 && track.DurationMs > 0 &&
             Math.Abs(file.DurationMs - track.DurationMs) > Math.Max(FreeDurationDifferenceMs, track.DurationMs / 10)) problems.Add(DurationMismatch);
