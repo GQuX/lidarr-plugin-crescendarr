@@ -19,6 +19,7 @@ from pathlib import Path
 
 OPTIONS = "vers=3,proto=tcp,hard,timeo=600,retrans=2"   # the production deployment's NFS options
 EXPORTS = Path("/etc/exports.d/crescendarr-ci.exports")
+CONF = Path("/etc/nfs.conf.d/crescendarr-ci.conf")
 RULES = (["INPUT", "-i", "lo", "-p", "tcp", "--dport", "2049", "-j", "DROP"],
          ["INPUT", "-i", "lo", "-p", "tcp", "--sport", "2049", "-j", "DROP"])
 
@@ -35,6 +36,7 @@ class NfsServer:
     def __init__(self, exports: dict[str, Path]):
         self.exports = exports
         self.mounts: dict[str, Path] = {}
+        self.lock_ready_seconds: dict[str, float] = {}
         self.frozen = False
 
     def start(self) -> None:
@@ -45,6 +47,13 @@ class NfsServer:
             lines.append(f"{path} 127.0.0.1(rw,sync,no_subtree_check,no_root_squash,fsid={101 + index})")
         sudo("mkdir", "-p", str(EXPORTS.parent))
         subprocess.run(["sudo", "-n", "tee", str(EXPORTS)], input="\n".join(lines) + "\n", text=True, check=True, capture_output=True)
+        # NFSv3 locks (NLM) are refused for the lock manager's grace period after every server start (default 90 s);
+        # .NET locks every file it opens, so a fresh server would stall Lidarr for that long. Disposable server only:
+        # 10 s grace. The lock-probe below proves locking works before a lane starts.
+        sudo("modprobe", "lockd", check=False)
+        sudo("sysctl", "-w", "fs.nfs.nlm_grace_period=10", check=False)
+        sudo("mkdir", "-p", str(CONF.parent))
+        subprocess.run(["sudo", "-n", "tee", str(CONF)], input="[nfsd]\ngrace-time=10\nlease-time=10\n", text=True, check=True, capture_output=True)
         sudo("systemctl", "restart", "nfs-kernel-server")
         sudo("exportfs", "-ra")
         limit = time.monotonic() + 60
@@ -61,6 +70,20 @@ class NfsServer:
         if fstype(mountpoint) != "nfs":
             raise RuntimeError(f"{mountpoint} is not an nfs mount after mount(8)")
         self.mounts[name] = mountpoint
+        self.lock_ready_seconds[name] = self.wait_for_locks(mountpoint)
+
+    def wait_for_locks(self, mountpoint: Path, deadline: float = 240) -> float:
+        """Seconds until an exclusive NLM lock on the share succeeds (the lock manager's grace period has ended)."""
+        probe = mountpoint / ".crescendarr-lock-probe"
+        code = ("import fcntl,sys; f=open(sys.argv[1],'a'); fcntl.lockf(f, fcntl.LOCK_EX); fcntl.lockf(f, fcntl.LOCK_UN); print('locked')")
+        started = time.monotonic()
+        while time.monotonic() - started < deadline:
+            result = subprocess.run(["timeout", "15", "python3", "-c", code, str(probe)], capture_output=True, text=True)
+            if result.returncode == 0 and "locked" in result.stdout:
+                probe.unlink(missing_ok=True)
+                return round(time.monotonic() - started, 1)
+            time.sleep(2)
+        raise RuntimeError(f"no NFS lock could be taken on {mountpoint} within {deadline} s (lockd/statd not serving)")
 
     def freeze(self) -> None:
         for rule in RULES:
@@ -86,6 +109,8 @@ class NfsServer:
             "nfs_common": subprocess.run(["dpkg-query", "-W", "-f", "${Version}", "nfs-common"], capture_output=True, text=True).stdout,
             "proc_mounts": mounts,
             "fstypes": {name: fstype(m) for name, m in self.mounts.items()},
+            "lock_ready_seconds": self.lock_ready_seconds,
+            "nlm_grace_period": sudo("sysctl", "-n", "fs.nfs.nlm_grace_period", check=False).stdout.strip(),
         }
 
     def mount_options(self, name: str) -> set[str]:
@@ -100,5 +125,5 @@ class NfsServer:
         self.thaw()
         for mountpoint in sorted(self.mounts.values(), key=lambda p: -len(str(p))):
             sudo("umount", "-l", str(mountpoint), check=False)
-        sudo("rm", "-f", str(EXPORTS), check=False)
+        sudo("rm", "-f", str(EXPORTS), str(CONF), check=False)
         sudo("exportfs", "-ra", check=False)

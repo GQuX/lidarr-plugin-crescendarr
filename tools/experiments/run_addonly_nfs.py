@@ -232,6 +232,7 @@ def lane_server_restart(lane: Lane) -> None:
         (lane.faults / "release-before-native-1").write_text("go\n")
         took = SERVER.restart()
         note(f"NFS_SERVER_RESTARTED during stock's native import ({took:.1f} s)")
+        note(f"NFS_LOCKS_AFTER_RESTART ready after {SERVER.wait_for_locks(SERVER.mounts['hdd'])} s (lock manager grace period)")
         state = wait_command(host, first, 900)
         note(f"NFS_AFTER_RESTART command={state} outcomes={[o[:200] for o in outcomes(host.text()[start:])]}")
         final = settle(lane, host, "server-restart")
