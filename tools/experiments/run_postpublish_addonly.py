@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Post-publication verification of the PUBLISHED v0.26.0-addonly-beta.1 against the REAL GitHub release API.
+"""Post-publication verification of the PUBLISHED v0.26.0-addonly-beta.3 against the REAL GitHub release API.
 
 Disposable CI runner only: the digest-pinned LinuxServer.io Lidarr 3.1.6.5079 container with a throwaway /config.
-  A. update discovery: the PUBLISHED audit beta 2 is installed and configured; Lidarr must offer v0.26.0-addonly-beta.1;
-     the stock installer must download exactly the validated DLL; after restart the Add-only build is INERT (disabled by
-     default) and creates no writer state; the audit state is untouched.
+  A. update discovery: the PUBLISHED Add-only beta 2 is installed (inert, listed in System > Plugins); Lidarr must offer
+     v0.26.0-addonly-beta.3; the stock installer must download exactly the validated DLL; after restart the build is
+     INERT, creates no writer state and is listed as 0.26.0.0 (addonly-beta.3).
   B. fresh install: the installer gets exactly the validated DLL; it loads inert; the Connect defaults are Disabled with
      no opt-in.
 Usage: run_postpublish_addonly.py <image>
@@ -24,15 +24,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_disposable_m17 as m17  # noqa: E402
 from run_disposable_m17 import Failure, check, note, sha, status  # noqa: E402
-from run_disposable_m27 import URL, add_client, connect, cycle, plugins  # noqa: E402
-from run_postpublish_beta2 import build_ready, container, download, github, rate_limited, remove_container  # noqa: E402
+from run_disposable_m27 import URL, plugins  # noqa: E402
+from run_postpublish_beta2 import container, download, github, rate_limited, remove_container  # noqa: E402
 
 REPO = "GQuX/lidarr-plugin-crescendarr"
-TAG = "v0.26.0-addonly-beta.1"
-COMMIT = "ca26f63df2bf0447c54d36b9f10c40c5d5cd6cc8"
-ZIP_SHA256 = "e1a3c470732ea9326b8bef329aa8cf4ce4742f2699f56eccb9cef173058bf3cd"
-DLL_SHA256 = "a0d3b1aec10fb269ebe1dbf294c9aaa12a179dc665db330761d72560dc550fc9"
-BETA2_ZIP_SHA256 = "2ce2b0e4ee057d617104bdc7212fcf1ebe66d1e7b6b617ccb2f6fba5699bc4df"
+TAG = "v0.26.0-addonly-beta.3"
+COMMIT = "b4c742faa469338b91008f5641d398f741c2f0a4"
+ZIP_SHA256 = "b4ef07ffe81c17be2a9305092f2b9011a6810480dc82ded8dcc33ab8843e5e23"
+DLL_SHA256 = "5a3b085b00029347bd0c9ee530b7633a3f2b6a91d8d5eb5fadc4c9d476897229"
+PREVIOUS_TAG = "v0.26.0-addonly-beta.2"
+PREVIOUS_ZIP_SHA256 = "ded9773d75a6462ea439de875e96ae964beec6c848ad5d556938913cade210ab"
+PREVIOUS_DLL_SHA256 = "5338d5f68ceac6450198a516659cb100efdcdfa9fc2c29719507ca0398797fc5"
 PLUGIN_DIR = Path("plugins") / "GQuX" / "lidarr-plugin-crescendarr"
 
 
@@ -48,50 +50,52 @@ def published() -> bytes:
     check(hashlib.sha256(data).hexdigest() == ZIP_SHA256, "the public ZIP has the approved SHA-256")
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         check(z.namelist() == ["Lidarr.Plugin.Crescendarr.dll"] and hashlib.sha256(z.read("Lidarr.Plugin.Crescendarr.dll")).hexdigest() == DLL_SHA256, "the ZIP holds exactly the approved DLL")
-    beta2 = releases["v0.25.0-audit-beta.2"]
-    data = download([a for a in beta2["assets"] if a["name"].endswith(".zip")][0]["browser_download_url"])
-    check(hashlib.sha256(data).hexdigest() == BETA2_ZIP_SHA256, "the public audit beta 2 ZIP has its published SHA-256")
-    return zipfile.ZipFile(io.BytesIO(data)).read("Lidarr.Plugin.Crescendarr.dll")
+    previous = releases[PREVIOUS_TAG]
+    data = download([a for a in previous["assets"] if a["name"].endswith(".zip")][0]["browser_download_url"])
+    check(hashlib.sha256(data).hexdigest() == PREVIOUS_ZIP_SHA256, "the public Add-only beta 2 ZIP has its published SHA-256")
+    dll = zipfile.ZipFile(io.BytesIO(data)).read("Lidarr.Plugin.Crescendarr.dll")
+    check(hashlib.sha256(dll).hexdigest() == PREVIOUS_DLL_SHA256, "Add-only beta 2 DLL identity")
+    return dll
 
 
 def tree(path: Path) -> dict[str, str]:
     return {str(p.relative_to(path)): sha(p) for p in sorted(path.rglob("*")) if p.is_file()} if path.exists() else {}
 
 
-def update_path(image: str, base: Path, beta2: bytes) -> None:
+def listing(host) -> dict:
+    entries = [p for p in plugins(host) if p["name"] == "lidarr-plugin-crescendarr"]
+    check(len(entries) == 1, f"System > Plugins lists the plugin exactly once ({entries})")
+    return entries[0]
+
+
+def update_path(image: str, base: Path, previous: bytes) -> None:
     data = base / "config-update"
     folder = data / PLUGIN_DIR
     folder.mkdir(parents=True)
-    (folder / "Lidarr.Plugin.Crescendarr.dll").write_bytes(beta2)
-    watch, nzb = base / "downloads" / "watch", base / "downloads" / "nzb"
-    watch.mkdir(parents=True)
-    nzb.mkdir(parents=True)
+    (folder / "Lidarr.Plugin.Crescendarr.dll").write_bytes(previous)
     host = container(image, data, base, "update")
     try:
-        host.start("CRESCENDARR AUDIT_BUILD_READY")
-        check("version=0.25.0-audit-beta.2+" in build_ready(host), "the existing installation runs the published audit beta 2")
-        bh = add_client(host, "UsenetBlackhole", "Blackhole", {"nzbFolder": str(nzb), "watchFolder": str(watch)})
-        connect(host, 1, [bh["id"]], str(watch))
-        check("AUDIT_CYCLE_SUMMARY" in cycle(host), "audit beta 2 is in ordinary use")
-        listed = [p for p in plugins(host) if p["name"] == "lidarr-plugin-crescendarr"]
-        rate_limited(host, listed[0])
-        note(f"UPDATE_OFFER {listed[0]}")
-        check(listed[0]["updateAvailable"] is True and "addonly-beta.1" in (listed[0].get("availableVersion") or ""),
-              "against the REAL GitHub API, Lidarr offers v0.26.0-addonly-beta.1 as the update to audit beta 2")
+        host.start("CRESCENDARR READY")
+        check("READY configured=false" in host.text().rsplit("WRITER_BUILD_READY", 1)[-1], "the existing installation runs Add-only beta 2, inert")
+        before = listing(host)
+        rate_limited(host, before)
+        note(f"UPDATE_OFFER {before}")
+        check(before.get("installedVersion") == "0.26.0.0 (addonly-beta.2)", "the installed version is the published Add-only beta 2")
+        check(before["updateAvailable"] is True and "addonly-beta.3" in (before.get("availableVersion") or ""),
+              "against the REAL GitHub API, Lidarr offers v0.26.0-addonly-beta.3 as the update to Add-only beta 2")
         check(status(host.command({"name": "InstallPlugin", "githubUrl": URL}, deadline=300)) == "completed", "the stock installer installed the update")
         check(sorted(p.name for p in folder.iterdir()) == ["Lidarr.Plugin.Crescendarr.dll"] and sha(folder / "Lidarr.Plugin.Crescendarr.dll") == DLL_SHA256,
               "the installer downloaded EXACTLY the approved DLL")
-        # Baseline once Lidarr has STOPPED: audit beta 2 keeps running its own scheduled cycles until the restart.
-        host.stop()
-        audit_state = tree(data / "crescendarr-audit")
-        host.start("CRESCENDARR READY")
+        host.restart("CRESCENDARR READY")
         ready = re.findall(r"CRESCENDARR (?:WRITER_BUILD_READY|READY)[^\n]*", host.text())
         note("UPDATED_READY " + " | ".join(r[:200] for r in ready[-2:]))
         check(any("WRITER_BUILD_READY flavor=\"guarded manual Add-only\"" in r for r in ready) and "READY configured=false" in ready[-1],
               "after the update the Add-only build is INERT (disabled by default)")
         check(not (data / "crescendarr-writer" / "journal-store.json").exists() and not (base / "crescendarr").exists(), "the update created no writer state")
-        check(tree(data / "crescendarr-audit") == audit_state, "the audit state is untouched")
-        note(f"UPDATE_INSTALLED_LISTING {[p for p in plugins(host) if p['name'] == 'lidarr-plugin-crescendarr']}")
+        after = listing(host)
+        note(f"UPDATE_INSTALLED_LISTING {after}")
+        check(after.get("installedVersion") == "0.26.0.0 (addonly-beta.3)" and after.get("owner") == "GQuX",
+              "System > Plugins lists the updated build as GQuX/lidarr-plugin-crescendarr 0.26.0.0 (addonly-beta.3)")
     finally:
         host.stop()
         remove_container()
@@ -123,8 +127,8 @@ def main() -> int:
     image = sys.argv[1]
     base = Path(tempfile.mkdtemp(prefix="crescendarr-postpublish-addonly-", dir=os.environ["RUNNER_TEMP"])).resolve()
     try:
-        beta2 = published()
-        update_path(image, base, beta2)
+        previous = published()
+        update_path(image, base, previous)
         fresh_install(image, base)
         note("POSTPUBLISH_ADDONLY_OK published Add-only beta verified through the real GitHub release API")
         return 0
