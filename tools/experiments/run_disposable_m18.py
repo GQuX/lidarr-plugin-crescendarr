@@ -42,7 +42,8 @@ from run_disposable_m17 import (Failure, Host, check, configure_and_seed, db_sta
 LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan", "three-alias", "three-lyric-negatives",
          "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced", "three-journal-admission", "three-addonly", "three-addonly-history-ambiguous", "three-addonly-config-change",
          "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval",
-         "three-addonly-foreign-journal", "three-addonly-tamper", "three-addonly-ui", "three-addonly-sibling-root")
+         "three-addonly-foreign-journal", "three-addonly-tamper", "three-addonly-ui", "three-addonly-sibling-root",
+         "three-addonly-identity-boundary")
 GOOD = "Crescendarr Synthetic Album [good]"
 MP3_256, FLAC = 3, 6
 
@@ -963,6 +964,43 @@ def lane_addonly_partial(lane: Lane) -> None:
         host.stop()
 
 
+def lane_addonly_identity_boundary(lane: Lane) -> None:
+    """Swapped-ID rule at the EXECUTION and RECOVERY boundary: after approval, immediately before the native add, the target
+    track's catalog title changes so the staged file no longer corroborates it. The step check must refuse (nothing added),
+    and recovery after a restart must refuse as well."""
+    host = lane.boot()
+    tid = lane.track_id(3)
+    try:
+        plan = ready_plan(lane, host)
+        addonly_settings(host)
+        before = files_state(lane.library)
+        (lane.faults / "pause-before-native-1").write_text("armed\n")
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        host.wait_log(r"FAULT_PAUSED before-native-1", deadline=240, start=start)
+        lane.sql('UPDATE "Tracks" SET "Title" = ? WHERE "Id" = ?', ("A Different Recording", tid))
+        (lane.faults / "release-before-native-1").write_text("go\n")
+        outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=240).group(0)
+        text = host.text()[start:]
+        note("IDENTITY_BOUNDARY_EXECUTION " + outcome[:300] + " | " + (re.findall(r"does not corroborate[^\n]{0,160}", text) or ["(no refusal text)"])[0])
+        check("does not corroborate" in text and "outcome=Completed" not in outcome and "NATIVE_IMPORT" not in text,
+              "execution boundary: the step check refused the add because the file no longer corroborates the track; no native import ran")
+        check(lane.view("boundary")[3]["trackFileId"] == 0 and files_state(lane.library) == before, "nothing was added and the library is unchanged")
+        host.kill()
+    except BaseException:
+        host.stop()
+        raise
+    host = lane.boot()
+    try:
+        state, text = recover(host)
+        note("IDENTITY_BOUNDARY_RECOVERY " + " | ".join(re.findall(r"(?:IMPORT_OUTCOME|RECOVERY_REFUSED)[^\n]*", text))[:400])
+        check("NATIVE_IMPORT" not in text and "outcome=Completed" not in text, "recovery boundary: recovery adds nothing for a file that does not corroborate its track")
+        check(lane.view("boundary-recovered")[3]["trackFileId"] == 0 and files_state(lane.library) == before, "after recovery nothing was added")
+        album_untouched(lane, "boundary")
+    finally:
+        host.stop()
+
+
 def lane_addonly_recovery(lane: Lane) -> None:
     host = lane.boot()
     try:
@@ -1058,6 +1096,15 @@ def lane_addonly_approval(lane: Lane) -> None:
         proposals = json.loads((lane.data / "crescendarr-writer" / "proposals.json").read_text())
         note(f"ADDONLY_PROPOSALS {json.dumps(proposals)[:600]}")
         check(len(proposals) == 1 and any(a.startswith("3 ") for a in proposals[0]["Add"]), "one proposal: add missing track 3")
+        if "Files" in proposals[0]:   # beta 3 approval report: per source file, its own embedded title, target, identity, outcome
+            rows = {f["File"]: f for f in proposals[0]["Files"]}
+            three = [f for f in rows.values() if f["Outcome"].startswith("WILL ADD")]
+            check(len(three) == 1 and three[0]["Target"].startswith("3 ") and three[0]["EmbeddedTitle"] == "Synthetic Track 3" and three[0]["Tier"].startswith("verified")
+                  and any(a.endswith(f'"{three[0]["File"]}"') for a in proposals[0]["Add"]),
+                  "the approval report names the source file, its embedded title, the target track and the identity tier")
+            check(all(f["Outcome"].startswith("excluded") for f in rows.values() if f is not three[0]), "every other file is listed with its exclusion reason")
+            md = (lane.data / "crescendarr-writer" / "proposals.md").read_text()
+            check("| Source file | Embedded title | Target track | Identity | Outcome |" in md, "proposals.md carries the per-file table")
         check(any(u.startswith("1 ") for u in proposals[0]["Untouched"]) and any(u.startswith("1 ") for u in proposals[0]["UpgradesExcluded"]),
               "track 1 is listed as untouched, and its upgrade as excluded")
         code = proposals[0]["Code"]
@@ -1327,6 +1374,7 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "three-addonly-tamper": lambda: lane_addonly_tamper(lane),
         "three-addonly-ui": lambda: lane_addonly_ui(lane),
         "three-addonly-sibling-root": lambda: lane_addonly_sibling_root(lane),
+        "three-addonly-identity-boundary": lambda: lane_addonly_identity_boundary(lane),
     }[name]()
     note(f"M18_LANE_COMPLETE {name}")
 

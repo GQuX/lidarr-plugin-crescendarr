@@ -106,6 +106,11 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
             cases["deluxe tagged"] = Enumerable.Range(1, 12).Select(i => new Spec($"{i:D2} - {(i <= 10 ? IdentityTitles[i - 1] : BonusTitles[i - 11])}.flac",
                 i <= 10 ? IdentityTitles[i - 1] : BonusTitles[i - 11], i, 1, 1, IdentitySeconds(i), true, Rec(i), Uuid(32, i), IdentityDeluxeMbid, ArtistMbid, IdentityDeluxeTitle)).ToList();
             cases["deluxe untagged"] = cases["deluxe tagged"].Select(s => s with { Recording = null, ReleaseTrack = null, Release = null, Artist = null }).ToList();
+            // The title exists ONLY in the file name (no title tag): stock fills it from the name; it is not embedded evidence.
+            cases["filename only"] = Album10(i => Plain(i) with { Title = null });
+            // Sibling edition with release-track IDs that do not belong to the recording they claim (6 and 7 swapped).
+            cases["deluxe wrong track ids"] = cases["deluxe tagged"].Select(s => s.Track == 6 ? s with { ReleaseTrack = Uuid(32, 7) }
+                                                                         : s.Track == 7 ? s with { ReleaseTrack = Uuid(32, 6) } : s).ToList();
             cases["incomplete"] = Enumerable.Range(6, 3).Select(i => Plain(i)).ToList();
             cases["remix"] = Album10(i => Plain(i) with { File = $"{i:D2} - {IdentityTitles[i - 1]} (Club Remix).flac", Title = IdentityTitles[i - 1] + " (Club Remix)", Seconds = IdentitySeconds(i) + 40 });
             cases["duplicate"] = Album10(i => Plain(i)).Append(Plain(7) with { File = "07 - Silver Thread (alternate take).flac" }).ToList();
@@ -175,7 +180,7 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
                 MusicBrainzReleaseGroupId = spec.Release == null ? null : (spec.Album == MultidiscTitle ? MultidiscGroupMbid : IdentityGroupMbid)
             }.Write(path);
             var check = new AudioTag(path);
-            if (!check.IsValid || check.Title != spec.Title)
+            if (!check.IsValid || (check.Title ?? string.Empty) != (spec.Title ?? string.Empty))
                 throw new CommandFailedException($"Identity fixture {path} unreadable by stock AudioTag.");
         }
     }

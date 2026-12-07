@@ -38,6 +38,8 @@ EXPECT = {
     "deluxe tagged":      {"add": {"1-6", "1-7", "1-8", "1-9", "1-10"}, "bonus": True},
     "deluxe untagged":    {"add": {"1-6", "1-7", "1-8", "1-9", "1-10"}, "bonus": True},
     "incomplete":         {"add": {"1-6", "1-7", "1-8"}},
+    "filename only":      {"add": set(), "never": {"1-6", "1-7", "1-8", "1-9", "1-10"}},
+    "deluxe wrong track ids": {"add": {"1-8", "1-9", "1-10"}, "never": {"1-6", "1-7"}, "bonus": True},
     "remix":              {"add": set(), "never": {"1-6", "1-7", "1-8", "1-9", "1-10"}},
     "duplicate":          {"add": {"1-6", "1-8", "1-9", "1-10"}, "never": {"1-7"}},
     "multidisc per-disc": {"add": {"2-1", "2-2", "2-3", "2-4"}},
@@ -92,15 +94,25 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, evaluator: Path, base: Path) 
                  f"stockApproved={sum(1 for c in data['candidates'] if c['stockApproved'])}/{len(data['candidates'])} idChecks={checks} planner={planner} "
                  f"albumRejections={[r['text'][:90] for r in data['stockRejections'] if r['scope'] == 'album']}")
             if name == "wrong ids":
-                # FINDING (current rule): the four embedded IDs are compared with the track stock chose USING those IDs, so a
-                # self-consistently mistagged file "matches" its wrong track. Recorded here; the proposed policy must exclude it.
-                swapped = [c for c in data["candidates"] if c["matchedTrack"] and c["tags"]["trackNumber"] != c["matchedTrack"]["position"]]
-                note(f"FINDING_CIRCULAR_VERIFIED disposition={data['disposition']} swapped={[(c['key'], c['tags']['trackNumber'], c['matchedTrack']['position'], (c.get('planner') or {}).get('reason')) for c in swapped]}")
-            elif name != "full tags":
+                # Swapped-ID safety fix: IDs that agree with stock's match no longer verify a file whose EMBEDDED title and number
+                # contradict that track; the download is no longer Ready, and the facts name the corroboration failure.
+                swapped = [c for c in data["candidates"] if c["matchedTrack"] and c["embedded"]["trackNumber"] != c["matchedTrack"]["position"]]
+                note(f"SWAPPED_IDS disposition={data['disposition']} swapped={[(c['key'], c['embedded']['trackNumber'], c['matchedTrack']['position'], c.get('corroboration'), (c.get('planner') or {}).get('reason')) for c in swapped]}")
+                check(len(swapped) == 2 and all("TITLE_MISMATCH" in (c.get("corroboration") or []) and (c.get("planner") or {}).get("reason") == "UNVERIFIED_IDENTITY" for c in swapped),
+                      "swapped IDs: both files fail the embedded title/number corroboration and are UNVERIFIED (no longer verified by their own IDs)")
+                check(data["disposition"] != "Ready", "swapped IDs: the download is no longer Ready")
+            elif name == "full tags":
+                check(data["disposition"] == "Ready" and all(not c.get("corroboration") for c in data["candidates"]),
+                      "correctly tagged files stay verified and Ready (the fix does not over-tighten)")
+            else:
                 check(data["disposition"] != "Ready", f"{name}: the CURRENT planner does not make this download Ready (unchanged behaviour)")
         check(all(v == "absent" for c in by_case["untagged flac"]["candidates"] for v in c["idChecks"].values()),
               "untagged FLAC: the facts show all four embedded IDs ABSENT (the Toxicity failure)")
         check(by_case["merged id"]["candidates"][8]["idChecks"]["recording"] == "old-id", "merged ID: the facts show the recording tag is a merged (old) MusicBrainz ID")
+        fname = by_case["filename only"]["candidates"]
+        check(all(not c["embedded"]["title"] for c in fname) and all(c["tags"]["title"] for c in fname),
+              "filename-only titles: the facts separate the EMBEDDED title (absent) from stock's file-name fallback (present)")
+        check(all(c.get("uniquenessWithoutIds") for c in by_case["full tags"]["candidates"]), "uniqueness is also reported without embedded IDs")
         check(not by_case["deluxe tagged"]["editionMatches"] and by_case["deluxe tagged"].get("crossEdition") and "candidates" in by_case["deluxe tagged"]["crossEdition"],
               "deluxe: an edition mismatch carries stock's re-identification forced onto the monitored release")
 

@@ -95,8 +95,8 @@ def run(bin_dir: Path, addonly: Path, seeder: Path, image: str, base: Path) -> N
         installed = [p for p in host.api("GET", "system/plugins") if p.get("name") == "lidarr-plugin-crescendarr"]
         note(f"LIFECYCLE_PLUGIN_LISTING {installed}")
         check(len(installed) == 1 and installed[0].get("owner") == "GQuX" and installed[0].get("githubUrl") == "https://github.com/GQuX/lidarr-plugin-crescendarr"
-              and installed[0].get("installedVersion") == "0.26.0.0 (addonly-beta.2)",
-              "System > Plugins lists the installed Add-only build as GQuX/lidarr-plugin-crescendarr 0.26.0.0 (addonly-beta.2)")
+              and installed[0].get("installedVersion") == "0.26.0.0 (addonly-beta.3)",
+              "System > Plugins lists the installed Add-only build as GQuX/lidarr-plugin-crescendarr 0.26.0.0 (addonly-beta.3)")
 
         # 3. explicit configuration, approval, an interrupted add, the rollback warning, recovery
         plan = ready_plan(lane, host)          # performs the operator's release configuration (release guard)
