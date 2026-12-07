@@ -18,6 +18,10 @@ env:
   LIDARR_URL: https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz
   LIDARR_SHA256: fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc
 
+concurrency:
+  group: m31b-fingerprint-research-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   research:
     runs-on: ubuntu-24.04

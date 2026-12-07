@@ -1,6 +1,8 @@
 name: Pure planner specs
 on:
+  workflow_call:
   push:
+    branches: [main]
     paths:
       - 'src/Crescendarr.Core/**'
       - 'tests/Crescendarr.Core.Spec/**'
@@ -10,6 +12,10 @@ on:
       - 'deploy/portainer/**'
       - 'tools/**'
   pull_request:
+
+concurrency:
+  group: core-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   pure-core:

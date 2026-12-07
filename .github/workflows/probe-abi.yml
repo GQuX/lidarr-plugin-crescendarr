@@ -3,7 +3,9 @@ name: Stable Lidarr probe ABI (compile only)
 # Does not start Lidarr, install a plugin, mount media, connect to a NAS, or perform imports.
 # It only proves the test-only adapter can compile against a pinned upstream binary package.
 on:
+  workflow_call:
   push:
+    branches: [main]
     paths:
       - 'src/Crescendarr.Lidarr.Probe/**'
       - 'src/Crescendarr.Lidarr.Preflight/**'
@@ -16,6 +18,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: probe-abi-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   compile-only:

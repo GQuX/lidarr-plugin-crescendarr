@@ -3,7 +3,9 @@ name: Read-only download inventory specs
 # Pure, dependency-free C# specifications for the M10 completed-download inventory.
 # No Lidarr host, downloader, network service, filesystem fixture or database is used.
 on:
+  workflow_call:
   push:
+    branches: [main]
     paths:
       - 'src/Crescendarr.Core/**'
       - 'tests/Crescendarr.Core.Inventory.Spec/**'
@@ -21,6 +23,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: inventory-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   inventory-specs:

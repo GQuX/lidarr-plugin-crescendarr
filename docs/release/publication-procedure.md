@@ -10,7 +10,14 @@ Lidarr 3.1.6.5079's plugin installer and update check (`PluginService.GetRemoteP
 
 `v0.25.0-audit-beta.2` was first published this way. The fix (owner-approved, 2026-12-06) changed only its `target_commitish` to `main`. The tag, assets and every other field stayed as they were.
 
+## CI tiers (2026-12-07)
+
+- **Pull requests:** only the tiers their changes affect. Plugin source changes run the release-flavor gate (`addonly-build.yml`), `identity-eval.yml` (identity and selective lanes, execution probe), M18 and M19 (shared journal and recovery), and M25 (audit build, shared adapter files). The heavy full-writer and historical suites (M17, M20–M24, M23 CIFS, M27, NFS, command queue, observer) run on their own changes. Superseded pull-request runs are cancelled automatically.
+- **Before publication (mandatory):** dispatch `release-validation.yml` on `main` at the exact commit to be published. Every suite must be green, alongside the `addonly-build.yml` run that produced the candidate artifact. A release is never published on pull-request checks alone.
+
 ## Steps
+
+0. **Full gate.** `release-validation.yml` is green on the exact commit to be published.
 
 1. **Verify the artifact.** Download the exact validated CI artifact by its ID (`gh api repos/<repo>/actions/artifacts/<id>/zip`), and check that:
    - its digest matches the recorded one;
@@ -39,7 +46,7 @@ Lidarr 3.1.6.5079's plugin installer and update check (`PluginService.GetRemoteP
    - it is a pre-release, not a draft;
    - there are exactly two assets;
    - re-downloading both assets gives the approved checksums.
-5. **Verify installer discovery** with `.github/workflows/postpublish-beta2.yml` (adapt the version constants). It runs the digest-pinned LinuxServer.io Lidarr against the **real** GitHub API (no mock) and checks:
+5. **Verify installer discovery** with `.github/workflows/postpublish-addonly.yml` (adapt the version constants; the previous published Add-only release is the update source). It runs the digest-pinned LinuxServer.io Lidarr against the **real** GitHub API (no mock) and checks:
    - the release is discoverable (`target_commitish` is a default tree);
    - the previous release is offered the update;
    - the installer downloads exactly the validated DLL;

@@ -7,7 +7,6 @@ name: M31b-2a fpcalc process isolation (scanner fixtures, runner specs, official
 on:
   pull_request:
     paths:
-      - 'src/Crescendarr.Lidarr.AuditPlugin/Fpcalc*.cs'
       - 'tests/Crescendarr.Plugin.Disk.Spec/**'
       - 'tools/audit-scan/**'
       - '.github/workflows/m31b2a-fpcalc-isolation.yml'
@@ -18,6 +17,10 @@ permissions:
 
 env:
   RELEASE: https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079
+
+concurrency:
+  group: m31b2a-fpcalc-isolation-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   scanner-fixtures:

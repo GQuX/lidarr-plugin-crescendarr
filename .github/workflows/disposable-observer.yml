@@ -4,9 +4,9 @@ name: Read-only stock Lidarr download-client observer
 # CDH configuration in a REAL ephemeral stock host. Never imports, never polls
 # a configured external client and never mounts/downloads real media.
 on:
+  workflow_call:
   pull_request:
     paths:
-      - 'src/Crescendarr.Lidarr.ObserverProbe/**'
       - 'tools/experiments/run_disposable_observer.py'
       - 'tools/experiments/run_disposable_configured_observer.py'
       - '.github/workflows/disposable-observer.yml'
@@ -14,6 +14,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: disposable-observer-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   observer-only-host:

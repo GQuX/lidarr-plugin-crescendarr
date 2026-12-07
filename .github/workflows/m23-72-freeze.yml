@@ -7,16 +7,20 @@ name: "#72 post-import SMB stall: deterministic freeze (disposable)"
 # Lidarr thread's state, wchan and kernel stack is sampled WHILE frozen. Matrix: soft/hard mount x resume/kill x 3 runs.
 # Write-enabled Crescendarr stays NO-GO; no NAS, real account or media is involved.
 on:
+  workflow_call:
   pull_request:
     paths:
       - 'tools/experiments/run_disposable_m23.py'
       - 'tools/experiments/cifs_fixture.py'
-      - 'src/Crescendarr.Lidarr.Plugin/**'
       - '.github/workflows/m23-72-freeze.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: m23-72-freeze-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   freeze:
@@ -35,19 +39,9 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '8.0.x'
-      - name: Retrieve SHA-256-pinned upstream Lidarr stable runtime
+      - name: Pinned Lidarr runtime (cached; SHA-256 verified)
         id: runtime
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive="${RUNNER_TEMP}/lidarr-3.1.6.5079-linux-core-x64.tar.gz"
-          curl --fail --location --retry 3 --retry-delay 2 --output "$archive" \
-            "https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
-          printf '%s  %s\n' 'fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc' "$archive" | sha256sum --check
-          mkdir -p "${RUNNER_TEMP}/crescendarr-clean-host"
-          tar -xzf "$archive" -C "${RUNNER_TEMP}/crescendarr-clean-host"
-          bin="$(dirname "$(find "${RUNNER_TEMP}/crescendarr-clean-host" -type f -name Lidarr.Core.dll -print -quit)")"
-          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/lidarr-runtime
       - name: Install Samba and the kernel CIFS client
         shell: bash
         run: |
@@ -90,6 +84,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
+          retention-days: 7
           name: m23-72-${{ matrix.mount }}-${{ matrix.after }}-${{ matrix.repetition }}-evidence
           path: |
             ${{ runner.temp }}/m23-*-evidence.txt
