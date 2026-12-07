@@ -39,7 +39,7 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Pinned Lidarr runtime (cached; SHA-256 verified)
         id: runtime
-        uses: ./.github/actions/lidarr-runtime
+        uses: ./.github/actions/pinned-lidarr
       - name: Build the Add-only flavor (disposable test hooks), the seeder and the evaluator
         shell: bash
         run: |
@@ -86,7 +86,7 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Pinned Lidarr runtime (cached; SHA-256 verified)
         id: runtime
-        uses: ./.github/actions/lidarr-runtime
+        uses: ./.github/actions/pinned-lidarr
       - name: Build the Add-only flavor (disposable test hooks), the seeder and the evaluator
         shell: bash
         run: |
@@ -124,7 +124,7 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Pinned Lidarr runtime (cached; SHA-256 verified)
         id: runtime
-        uses: ./.github/actions/lidarr-runtime
+        uses: ./.github/actions/pinned-lidarr
       - name: Build the test-harness seeder (with the execution probe)
         shell: bash
         run: |

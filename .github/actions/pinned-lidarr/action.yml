@@ -1,0 +1,35 @@
+name: Pinned Lidarr runtime
+description: >-
+  The SHA-256-pinned upstream Lidarr 3.1.6.5079 linux-core-x64 runtime, cached by its digest. The digest is verified on
+  EVERY run, cached or downloaded, before anything is extracted.
+outputs:
+  bin:
+    description: Folder that holds Lidarr.Core.dll and the Lidarr executable.
+    value: ${{ steps.extract.outputs.bin }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/lidarr-archive
+        key: lidarr-3.1.6.5079-linux-core-x64-fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc
+    - id: extract
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "${RUNNER_TEMP}/lidarr-archive"
+        archive="${RUNNER_TEMP}/lidarr-archive/lidarr-3.1.6.5079-linux-core-x64.tar.gz"
+        if [ ! -f "$archive" ]; then
+          curl --fail --location --retry 3 --retry-delay 2 --output "$archive" \
+            "https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
+        fi
+        printf '%s  %s\n' 'fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc' "$archive" | sha256sum --check
+        mkdir -p "${RUNNER_TEMP}/crescendarr-clean-host"
+        tar -xzf "$archive" -C "${RUNNER_TEMP}/crescendarr-clean-host"
+        bin="$(dirname "$(find "${RUNNER_TEMP}/crescendarr-clean-host" -type f -name Lidarr.Core.dll -print -quit)")"
+        if [[ -z "$bin" || ! -f "$bin/Lidarr" || ! -f "$bin/Lidarr.Common.dll" ]]; then
+          echo "Expected official Lidarr binary layout is missing" >&2
+          exit 1
+        fi
+        echo "bin=$bin" >> "$GITHUB_OUTPUT"
+        echo "Verified upstream Lidarr 3.1.6.5079 release archive SHA-256" >> "$GITHUB_STEP_SUMMARY"

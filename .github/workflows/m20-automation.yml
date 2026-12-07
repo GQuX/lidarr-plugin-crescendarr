@@ -41,7 +41,7 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Pinned Lidarr runtime (cached; SHA-256 verified)
         id: runtime
-        uses: ./.github/actions/lidarr-runtime
+        uses: ./.github/actions/pinned-lidarr
       - name: Build the ONE experimental Crescendarr plugin and the separate test-harness seeder
         shell: bash
         run: |

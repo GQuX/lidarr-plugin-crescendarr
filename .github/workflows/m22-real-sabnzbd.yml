@@ -45,7 +45,7 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Pinned Lidarr runtime (cached; SHA-256 verified)
         id: runtime
-        uses: ./.github/actions/lidarr-runtime
+        uses: ./.github/actions/pinned-lidarr
       - name: Retrieve and install the SHA-256-pinned real SABnzbd release (disposable venv)
         id: sab
         shell: bash
