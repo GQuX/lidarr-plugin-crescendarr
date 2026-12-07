@@ -125,10 +125,15 @@ public static class Policy
                 .Select(r => r.GetProperty("text").GetString() ?? string.Empty).ToImmutableArray();
             var distance = c.TryGetProperty("distance", out var d) && d.ValueKind == JsonValueKind.Object ? d.GetProperty("normalized").GetDouble() : (double?)null;
             var accepted = trackRejections.IsEmpty && distance != null;
+            // Title / number / disc / album / artist: what the file EMBEDS (schema 2), never stock's file-name fallbacks.
+            // IDs only ever come from tags; the length is the decoded length.
             var tags = original.GetProperty("tags");
+            var emb = original.TryGetProperty("embedded", out var em) && em.ValueKind == JsonValueKind.Object ? em : tags;
+            var readable = !original.TryGetProperty("embedded", out _) || (em.TryGetProperty("readable", out var rd) && rd.GetBoolean());
             var embedded = new EmbeddedTags(Opt(tags, "recordingId"), Opt(tags, "releaseTrackId"), Opt(tags, "releaseId"), Opt(tags, "artistId"),
-                Opt(tags, "title"), tags.GetProperty("trackNumber").GetInt32(), tags.GetProperty("discNumber").GetInt32(), tags.GetProperty("durationMs").GetInt32(),
-                Opt(tags, "album"), Opt(tags, "artist"));
+                readable ? Opt(emb, "title") : null, readable ? emb.GetProperty("trackNumber").GetInt32() : 0, readable ? emb.GetProperty("discNumber").GetInt32() : 0,
+                tags.GetProperty("durationMs").GetInt32(), readable ? Opt(emb, "album") : null,
+                readable ? (Opt(emb, "albumArtist") ?? Opt(emb, "artist")) : null);
 
             // P3a: forced cross-edition: an album tag naming the sibling (candidate) edition is consistent with the album.
             if (!editionMatches && source == "manual-monitored" && candidateRelease is { } edition &&
@@ -140,15 +145,21 @@ public static class Policy
 
             // P3: sibling-edition tags. Only for a forced cross-edition match whose embedded RECORDING agrees with the monitored
             // track: the release / release-track IDs and album title of the candidate edition are then not conflicts.
+            // Exact catalog relationship only: the sibling release belongs to THIS album, and the embedded release-track ID is a
+            // track OF that release whose recording is the target's recording. Any other sibling ID stays a conflict.
             if (!editionMatches && source == "manual-monitored" && candidateRelease is { } sibling && mappedTrack is { } target &&
                 SameId(embedded.RecordingId, target.GetProperty("recordingId").GetString()) &&
-                SameId(embedded.ReleaseId, sibling.GetProperty("mbid").GetString()))
+                SameId(embedded.ReleaseId, sibling.GetProperty("mbid").GetString()) &&
+                root.TryGetProperty("candidateReleaseAlbumId", out var siblingAlbum) && siblingAlbum.ValueKind == JsonValueKind.Number &&
+                siblingAlbum.GetInt32() == album.GetProperty("id").GetInt32())
             {
-                var siblingTrack = Track(original, "matchedTrack");
+                var siblingTracks = root.TryGetProperty("candidateReleaseTracks", out var st) && st.ValueKind == JsonValueKind.Array ? st.EnumerateArray().ToList() : new List<JsonElement>();
+                var releaseTrackOk = siblingTracks.Any(x => SameId(embedded.ReleaseTrackId, x.GetProperty("releaseTrackId").GetString()) &&
+                                                             SameId(x.GetProperty("recordingId").GetString(), target.GetProperty("recordingId").GetString()));
                 embedded = embedded with
                 {
                     ReleaseId = null,
-                    ReleaseTrackId = siblingTrack is { } st && SameId(embedded.ReleaseTrackId, st.GetProperty("releaseTrackId").GetString()) ? null : embedded.ReleaseTrackId,
+                    ReleaseTrackId = releaseTrackOk ? null : embedded.ReleaseTrackId,
                     AlbumTitle = ProvisionalIdentity.NormalizeTitle(embedded.AlbumTitle) == ProvisionalIdentity.NormalizeTitle(sibling.GetProperty("title").GetString())
                         ? release.AlbumTitle : embedded.AlbumTitle,
                 };
@@ -187,13 +198,22 @@ public static class Policy
             else { tier = "NotJudged"; codes = ImmutableArray<string>.Empty; }
 
             // P4: uniqueness on the monitored release (stock's own track distance, best vs second best).
+            // Both stock's normal distance AND the distance without embedded IDs must single out the target (the IDs must not be
+            // what makes the match look unique).
             double? margin = null;
-            var uniqueOk = false;
-            if (original.TryGetProperty("uniqueness", out var u) && u.ValueKind == JsonValueKind.Object && target != null)
+            var uniqueOk = target != null;
+            foreach (var name in new[] { "uniqueness", "uniquenessWithoutIds" })
             {
+                if (!original.TryGetProperty(name, out var u) || u.ValueKind != JsonValueKind.Object)
+                {
+                    if (name == "uniqueness") uniqueOk = false;
+                    continue;
+                }
+
                 var second = u.GetProperty("secondBest");
-                margin = second.ValueKind == JsonValueKind.Number ? second.GetDouble() - u.GetProperty("best").GetDouble() : 1.0;
-                uniqueOk = u.GetProperty("bestPosition").GetString() == target && margin >= MinimumMargin;
+                var m = second.ValueKind == JsonValueKind.Number ? second.GetDouble() - u.GetProperty("best").GetDouble() : 1.0;
+                margin = margin is { } previous ? Math.Min(previous, m) : m;
+                uniqueOk &= u.GetProperty("bestPosition").GetString() == target && m >= MinimumMargin;
             }
 
             string verdict;

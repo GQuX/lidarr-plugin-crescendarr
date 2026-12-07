@@ -9,6 +9,7 @@
 // file never references the audit-only provisional preview (core.yml boundary). Assessment happens in tools/identity-eval.
 using System.Collections.Immutable;
 using System.Text.Json;
+using NzbDrone.Core.MediaFiles;
 using NzbDrone.Core.MediaFiles.TrackImport;
 using NzbDrone.Core.MediaFiles.TrackImport.Identification;
 using NzbDrone.Core.Music;
@@ -18,7 +19,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 {
     public static class IdentityFacts
     {
-        public const int Schema = 1;
+        public const int Schema = 2;
 
         // Stock album-level specifications copy their rejection onto EVERY track of the release (ImportDecisionMaker).
         private static readonly string[] AlbumLevel =
@@ -96,6 +97,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 album = o.Album == null ? null : new { id = o.Album.Id, title = o.Album.Title, artist = o.Artist?.Metadata?.Value?.Name },
                 monitoredRelease = Release(o.MonitoredRelease),
                 candidateRelease = Release(o.CandidateRelease),
+                candidateReleaseAlbumId = o.CandidateRelease?.AlbumId,
+                candidateReleaseTracks = editionMatches ? null : o.CandidateTracks.OrderBy(t => t.MediumNumber).ThenBy(t => t.AbsoluteTrackNumber)
+                    .Select(t => new { releaseTrackId = t.ForeignTrackId, recordingId = t.ForeignRecordingId, medium = t.MediumNumber, position = t.AbsoluteTrackNumber }),
                 editionMatches,
                 monitoredTrackCount = monitoredTracks.Count,
                 monitoredTracksWithFile = monitoredTracks.Count(t => t.TrackFileId > 0),
@@ -122,19 +126,35 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var checks = Checks(d, o.Artist);
             var monitoredEquivalents = track == null ? new List<Track>() : monitoredTracks.Where(t => SameId(t.ForeignRecordingId, track.ForeignRecordingId)).ToList();
 
-            // Uniqueness on the MONITORED release: stock's own track distance to every monitored track.
-            object uniqueness = null;
-            if (local.FileTrackInfo != null && monitoredTracks.Count > 0)
+            // Uniqueness on the MONITORED release: stock's own track distance to every monitored track, and the same distance
+            // with the embedded recording ID (and any fingerprint result) removed, so circular ID evidence cannot inflate it.
+            object uniqueness = local.FileTrackInfo != null ? Uniqueness(local, monitoredTracks) : null;
+#if CRESCENDARR_AUDIT_BUILD
+            object uniquenessWithoutIds = null;   // the audit build writes no facts report and constructs no Lidarr model objects
+#else
+            object uniquenessWithoutIds = local.FileTrackInfo != null ? Uniqueness(new LocalTrack
             {
-                var ranked = monitoredTracks.Select(t => (t, dist: DistanceCalculator.TrackDistance(local, t, DistanceCalculator.GetTotalTrackNumber(t, monitoredTracks)).NormalizedDistance()))
-                    .OrderBy(x => x.dist).ThenBy(x => x.t.AbsoluteTrackNumber).ToList();
-                uniqueness = new
+                Path = local.Path,
+                FileTrackInfo = new ParsedTrackInfo
                 {
-                    bestTrackId = ranked[0].t.Id,
-                    bestPosition = $"{ranked[0].t.MediumNumber}-{ranked[0].t.AbsoluteTrackNumber}",
-                    best = Math.Round(ranked[0].dist, 4),
-                    secondBest = ranked.Count > 1 ? Math.Round(ranked[1].dist, 4) : (double?)null,
-                };
+                    Title = info.Title, CleanTitle = info.CleanTitle, ArtistTitle = info.ArtistTitle, TrackNumbers = info.TrackNumbers,
+                    DiscNumber = info.DiscNumber, Duration = info.Duration,
+                },
+            }, monitoredTracks) : null;
+#endif
+
+            // What the file itself EMBEDS (stock's tag reader), as opposed to stock's parsed values, which fill missing tags
+            // from the file and folder names.
+            object embedded;
+            try
+            {
+                var tag = new AudioTag(local.Path);
+                embedded = new { readable = tag.IsValid, title = tag.Title, trackNumber = (int)tag.Track, discNumber = (int)tag.Disc, discCount = (int)tag.DiscCount, album = tag.Album,
+                    artist = tag.Performers?.FirstOrDefault(), albumArtist = tag.AlbumArtists?.FirstOrDefault() };
+            }
+            catch (Exception error)
+            {
+                embedded = new { readable = false, error = error.GetType().Name };
             }
 
             planned ??= new Dictionary<string, global::Crescendarr.Core.Domain.TrackDecision>(StringComparer.Ordinal);
@@ -147,7 +167,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 stockApproved = d.Approved,
                 rejections = d.Rejections.Select(r => new { text = r.Reason, scope = Scope(r.Reason) }),
                 distance = Distance(local.Distance),
-                tags = new
+                embedded,
+                corroboration = o.Corroboration.TryGetValue(key, out var corroboration) ? corroboration : (IEnumerable<string>)null,
+                tags = new   // stock's PARSED values (may come from the file name where a tag is missing); IDs only ever come from tags
                 {
                     title = info.Title, trackNumber = info.TrackNumbers?.FirstOrDefault() ?? 0, discNumber = info.DiscNumber, discCount = info.DiscCount,
                     durationMs = (int)Math.Round(info.Duration.TotalMilliseconds), album = info.AlbumTitle, artist = info.ArtistTitle,
@@ -158,6 +180,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 matchedRelease = local.Release?.ForeignReleaseId,
                 monitoredEquivalents = monitoredEquivalents.Select(t => new { id = t.Id, position = $"{t.MediumNumber}-{t.AbsoluteTrackNumber}", hasFile = t.TrackFileId > 0 }),
                 uniqueness,
+                uniquenessWithoutIds,
                 planner = plannedDecision == null ? null : new { action = plannedDecision.Action.ToString(), reason = plannedDecision.ReasonCode },
             };
         }
@@ -194,6 +217,20 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 return new { method, error = error.GetType().Name + ": " + error.Message };
             }
+        }
+
+        private static object Uniqueness(LocalTrack local, List<Track> monitoredTracks)
+        {
+            if (monitoredTracks.Count == 0) return null;
+            var ranked = monitoredTracks.Select(t => (t, dist: DistanceCalculator.TrackDistance(local, t, DistanceCalculator.GetTotalTrackNumber(t, monitoredTracks)).NormalizedDistance()))
+                .OrderBy(x => x.dist).ThenBy(x => x.t.MediumNumber).ThenBy(x => x.t.AbsoluteTrackNumber).ToList();
+            return new
+            {
+                bestTrackId = ranked[0].t.Id,
+                bestPosition = $"{ranked[0].t.MediumNumber}-{ranked[0].t.AbsoluteTrackNumber}",
+                best = Math.Round(ranked[0].dist, 4),
+                secondBest = ranked.Count > 1 ? Math.Round(ranked[1].dist, 4) : (double?)null,
+            };
         }
 
         private static object Track(Track t) => t == null ? null : new

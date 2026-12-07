@@ -1311,8 +1311,26 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (context.Manifest != null && context.Manifest.IsAddition(trackId) &&
                 LibraryBoundaryProblem(context.Manifest.AdditionBindingFor(trackId).DestinationPath) is { } outside) return outside;
             if (AddOnlySettingsProblem() is { } settings) return "stock settings changed after approval: " + settings;
-            if (_tracks.GetTrack(trackId).TrackFileId != 0) return $"track {trackId} gained a file after approval (a stock import or rescan raced the operation)";
+            var fresh = _tracks.GetTrack(trackId);
+            if (fresh.TrackFileId != 0) return $"track {trackId} gained a file after approval (a stock import or rescan raced the operation)";
+            if (IdentityStepProblem(context, fresh) is { } identity) return identity;
             return StockImported(context.DownloadId);
+        }
+
+        /// <summary>
+        /// Swapped-ID rule at the execution and recovery boundary: the bound file (staged copy, or the placed file once stock
+        /// moved it) must still corroborate the FRESH catalog track by its embedded title, number and length. Operations
+        /// recorded by an earlier build are judged by the same rule.
+        /// </summary>
+        private string IdentityStepProblem(OperationContext context, Track fresh)
+        {
+            if (context.Manifest == null || !context.Manifest.IsAddition(fresh.Id)) return null;
+            var add = context.Manifest.AdditionBindingFor(fresh.Id);
+            var path = File.Exists(add.IncomingPath) ? add.IncomingPath : File.Exists(add.DestinationPath) ? add.DestinationPath : null;
+            if (path == null) return null;   // nothing to read: the journal's own byte/identity checks decide
+            var info = context.StagedDecisionByTrack.TryGetValue(fresh.Id, out var staged) ? staged.Item.FileTrackInfo : null;
+            var problems = HostAdapter.Corroboration(path, info, fresh, _tracks.GetTracksByRelease(fresh.AlbumReleaseId));
+            return problems.IsEmpty ? null : $"track {fresh.Id}: the file does not corroborate the track ({string.Join(",", problems)}); nothing is added";
         }
 
         private string AddOnlySettingsProblem()

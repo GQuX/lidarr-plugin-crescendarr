@@ -774,7 +774,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         // ---------------------------------------------------------------- guarded manual Add-only: the operator surface
 
-        public sealed record AddOnlyProposalRecord(string Code, string DownloadId, string PlanId, string Album, List<string> Add, List<string> Untouched, List<string> UpgradesExcluded);
+        public sealed record AddOnlyProposalRecord(string Code, string DownloadId, string PlanId, string Album, List<string> Add, List<string> Untouched, List<string> UpgradesExcluded,
+            List<ProposalFile> Files = null);
+
+        /// <summary>One downloaded file in the approval report: what it is (its own embedded title), where it would go, and why.</summary>
+        public sealed record ProposalFile(string File, string EmbeddedTitle, string Target, string Tier, string Outcome);
+
+        private static string Cell(string value) => (value ?? string.Empty).Replace("|", "\\|").Replace("\n", " ");
 
         public static string ProposalsPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "proposals.json");
 
@@ -786,15 +792,44 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private static AddOnlyProposalRecord AddOnlyProposal(string downloadId, Observation o)
         {
             if (o.Plan == null || o.Album == null) return null;
-            string Name(Track t) => $"{t.AbsoluteTrackNumber} {t.Title}";
-            var add = o.Plan.Decisions.Where(d => d.Action == MergeAction.AddMissing && o.ByCandidate.ContainsKey(d.CandidateKey))
-                .SelectMany(d => o.ByCandidate[d.CandidateKey].Item.Tracks).OrderBy(t => t.AbsoluteTrackNumber).ToList();
+            string Name(Track t) => (o.MonitoredRelease?.Media?.Count ?? 1) > 1 ? $"{t.MediumNumber}-{t.AbsoluteTrackNumber} {t.Title}" : $"{t.AbsoluteTrackNumber} {t.Title}";
+            var adds = o.Plan.Decisions.Where(d => d.Action == MergeAction.AddMissing && o.ByCandidate.ContainsKey(d.CandidateKey))
+                .Select(d => (track: o.ByCandidate[d.CandidateKey].Item.Tracks.Single(), file: d.CandidateKey))
+                .OrderBy(x => x.track.MediumNumber).ThenBy(x => x.track.AbsoluteTrackNumber).ToList();
+            var add = adds.Select(x => x.track).ToList();
             if (add.Count == 0) return null;
+            string Embedded(string key)
+            {
+                try
+                {
+                    var tag = new NzbDrone.Core.MediaFiles.AudioTag(o.ByCandidate[key].Item.Path);
+                    return tag.IsValid ? tag.Title ?? string.Empty : "(unreadable)";
+                }
+                catch (Exception)
+                {
+                    return "(unreadable)";
+                }
+            }
+
+            var files = o.Plan.Decisions.OrderBy(d => d.CandidateKey, StringComparer.Ordinal).Select(d =>
+            {
+                var target = o.ByCandidate.TryGetValue(d.CandidateKey, out var s) && s.Item.Tracks?.Count == 1 ? Name(s.Item.Tracks[0]) : "(none)";
+                var outcome = d.Action switch
+                {
+                    MergeAction.AddMissing => "WILL ADD (missing track)",
+                    MergeAction.Upgrade => "excluded: would replace an existing file (Add-only never replaces)",
+                    MergeAction.KeepExisting => "excluded: the existing file is equal or better",
+                    _ => "excluded: " + d.ReasonCode,
+                };
+                var tier = d.Action is MergeAction.AddMissing or MergeAction.Upgrade or MergeAction.KeepExisting
+                    ? "verified (embedded IDs + embedded title/number + length)" : "not verified";
+                return new ProposalFile(d.CandidateKey, Embedded(d.CandidateKey), target, tier, outcome);
+            }).ToList();
             var upgrades = o.Plan.Decisions.Where(d => d.Action == MergeAction.Upgrade && o.ByCandidate.ContainsKey(d.CandidateKey))
                 .SelectMany(d => o.ByCandidate[d.CandidateKey].Item.Tracks).OrderBy(t => t.AbsoluteTrackNumber).ToList();
             var untouched = o.AlbumTracks.Where(t => t.TrackFileId > 0).OrderBy(t => t.AbsoluteTrackNumber).ToList();
             return new AddOnlyProposalRecord(ApprovalCode(o.Plan.PlanId), downloadId, o.Plan.PlanId, o.Album.Title,
-                add.Select(Name).ToList(), untouched.Select(Name).ToList(), upgrades.Select(Name).ToList());
+                adds.Select(x => $"{Name(x.track)} <- \"{x.file}\"").ToList(), untouched.Select(Name).ToList(), upgrades.Select(Name).ToList(), files);
         }
 
         /// <summary>
@@ -813,7 +848,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             Disk.WriteDurable(RecoveriesPath(_appFolder.AppDataFolder), JsonSerializer.Serialize(recoveries), replace: true);
             var md = new StringBuilder("# Crescendarr Add-only proposals\n\nApprove one by typing its code in Settings > Connect > Crescendarr > \"Approve Add-only (code)\".\n");
             foreach (var p in proposals)
+            {
                 md.Append($"\n## {p.Album} (code {p.Code})\n\n- Will ADD (missing): {string.Join("; ", p.Add)}\n- Untouched (kept exactly as they are): {(p.Untouched.Count == 0 ? "none" : string.Join("; ", p.Untouched))}\n- Upgrades available but EXCLUDED (Add-only never replaces): {(p.UpgradesExcluded.Count == 0 ? "none" : string.Join("; ", p.UpgradesExcluded))}\n");
+                if (p.Files is { Count: > 0 })
+                {
+                    md.Append("\nCheck that each file's own title matches its target track before approving.\n\n| Source file | Embedded title | Target track | Identity | Outcome |\n|---|---|---|---|---|\n");
+                    foreach (var f in p.Files)
+                        md.Append($"| {Cell(f.File)} | {Cell(f.EmbeddedTitle)} | {Cell(f.Target)} | {Cell(f.Tier)} | {Cell(f.Outcome)} |\n");
+                }
+            }
             Disk.WriteDurable(Path.Combine(folder, "proposals.md"), md.ToString(), replace: true);
 
             var code = (approveCode ?? string.Empty).Trim().ToUpperInvariant();

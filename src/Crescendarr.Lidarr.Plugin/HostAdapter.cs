@@ -39,6 +39,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// <summary>M29: track files of this album's tracks whose row belongs to ANOTHER album (shown, never assumed owned).</summary>
         public Dictionary<int, TrackFile> OtherAlbumFiles = new Dictionary<int, TrackFile>();
         public List<LyricFile> AlbumLyrics = new List<LyricFile>();
+
+        /// <summary>Swapped-ID rule: per candidate, the embedded title / number / length disagreements with its matched track.</summary>
+        public Dictionary<string, ImmutableArray<string>> Corroboration = new Dictionary<string, ImmutableArray<string>>(StringComparer.Ordinal);
+
+        /// <summary>Diagnostics only: the tracks of the (other) edition stock matched, for exact sibling-ID relationships.</summary>
+        public List<Track> CandidateTracks = new List<Track>();
         public MergePlan Plan;
 
         /// <summary>M29: exactly the inputs the verified plan was computed from (read by the audit-only preview, never by a writer).</summary>
@@ -200,6 +206,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (monitored.Count != 1) { o.Blocked = $"album has {monitored.Count} monitored releases"; return o; }
             o.MonitoredRelease = monitored[0];
             o.AlbumTracks = _tracks.GetTracksByRelease(o.MonitoredRelease.Id);
+            o.CandidateTracks = o.CandidateRelease.Id == o.MonitoredRelease.Id ? o.AlbumTracks : _tracks.GetTracksByRelease(o.CandidateRelease.Id);
             foreach (var file in _mediaFiles.GetFilesByAlbum(o.Album.Id)) o.TrackFiles[file.Id] = file;
             o.AlbumLyrics = _lyrics.GetFilesByArtist(o.Artist.Id).Where(l => l.AlbumId == o.Album.Id).ToList();
             o.Plan = BuildPlan(o);
@@ -230,6 +237,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     Same(info.RecordingMBId, track.ForeignRecordingId) && Same(info.TrackMBId, track.ForeignTrackId) &&
                     Same(info.ReleaseMBId, local.Release.ForeignReleaseId) &&
                     Same(info.ArtistMBId, o.Artist.Metadata.Value.ForeignArtistId);
+                // Swapped-ID safety rule: stock chose the track partly FROM these IDs, so they never prove identity on their own.
+                // The file's EMBEDDED title and number (not file-name fallbacks) must agree too, and its length must not differ
+                // flagrantly. Re-checked at execution (plan identity) and before every native add (AddOnlyStepProblem).
+                if (identity)
+                {
+                    var problems = Corroboration(local.Path, info, track, local.Release.Id == o.MonitoredRelease.Id ? o.AlbumTracks : o.CandidateTracks);
+                    o.Corroboration[key] = problems;
+                    identity = problems.IsEmpty;
+                }
                 // Explicit positive evidence (M29 review): at least one rejection and every one is the stock quality-only text.
                 // Stock defines Approved as Rejections.Empty(), so an unapproved decision always has a rejection (native-tested).
                 var onlyQualityRejections = decision.Rejections.Count > 0 &&
@@ -336,8 +352,34 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var track = stock.Item.Tracks?.Count == 1 ? stock.Item.Tracks[0] : null;
             return $"{d.CandidateKey}:track={track?.AbsoluteTrackNumber}:{d.Action}:{d.ReasonCode}:in={stock.Item.Quality?.Quality.Name}:" +
                 $"existingFile={d.ExpectedExistingTrackFileId}:keepLyric={d.Lyrics.PreserveExistingLrc}:stockApproved={stock.Approved}" +
-                (d.ReasonCode == ReasonCodes.UnverifiedIdentity ? ":identity=" + IdentityFacts.Summary(stock, o.Artist) : string.Empty) +
+                (d.ReasonCode == ReasonCodes.UnverifiedIdentity ? ":identity=" + IdentityFacts.Summary(stock, o.Artist) +
+                    (o.Corroboration.TryGetValue(d.CandidateKey, out var c) && !c.IsEmpty ? ":corroboration=" + string.Join("|", c) : string.Empty) : string.Empty) +
                 (stock.Approved ? string.Empty : ":" + string.Join("|", stock.Rejections.Select(r => IdentityFacts.Scope(r.Reason) + "/" + r.Reason)));
+        }
+
+        /// <summary>
+        /// Swapped-ID rule for one file against one catalog track, from the file's EMBEDDED tags (stock's own tag reader) and
+        /// decoded length. An unreadable file cannot corroborate anything.
+        /// </summary>
+        public static ImmutableArray<string> Corroboration(string path, ParsedTrackInfo info, Track track, List<Track> releaseTracks)
+        {
+            AudioTag tag;
+            try
+            {
+                tag = new AudioTag(path);
+            }
+            catch (Exception)
+            {
+                return ImmutableArray.Create("EMBEDDED_TAGS_UNREADABLE");
+            }
+
+            if (!tag.IsValid) return ImmutableArray.Create("EMBEDDED_TAGS_UNREADABLE");
+            var total = releaseTracks != null && releaseTracks.Any(t => t.Id == track.Id)
+                ? NzbDrone.Core.MediaFiles.TrackImport.Identification.DistanceCalculator.GetTotalTrackNumber(track, releaseTracks)
+                : track.AbsoluteTrackNumber;
+            return IdentityCorroboration.Problems(
+                new IdentityCorroboration.Embedded(tag.Title, (int)tag.Track, (int)tag.Disc, (int)Math.Round((info?.Duration ?? TimeSpan.Zero).TotalMilliseconds)),
+                new IdentityCorroboration.Matched(track.Title ?? string.Empty, track.AbsoluteTrackNumber, total, track.MediumNumber, track.Duration));
         }
 
         private static bool Same(string a, string b) => Guid.TryParse(a, out var x) && Guid.TryParse(b, out var y) && x == y && x != Guid.Empty;
