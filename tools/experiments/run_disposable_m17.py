@@ -199,6 +199,26 @@ def print_view(label: str, view: dict[int, dict]) -> None:
 
 # ------------------------------------------------------------------ setup
 
+# Storage layout of a lane. Default: everything below the disposable root (<base>/library, <base>/downloads, data root =
+# <base>). The NFS lanes (run_addonly_nfs.py) mirror a NAS deployment: the library and the completed downloads are on two
+# kernel NFSv3 mounts, AppData and the harness's fault files stay local.
+#   nas-journal    data root ON the library share (<base>/nas-hdd/media), library <base>/nas-hdd/media/music
+#   local-journal  data root LOCAL (<base>/ssd) with the library share mounted inside it (<base>/ssd/nas-hdd)
+LAYOUT = os.environ.get("CRESCENDARR_M17_LAYOUT", "")
+
+
+def library_dir(base: Path) -> Path:
+    return {"nas-journal": base / "nas-hdd" / "media" / "music", "local-journal": base / "ssd" / "nas-hdd" / "media" / "music"}.get(LAYOUT, base / "library")
+
+
+def downloads_dir(base: Path) -> Path:
+    return base / "nas-nvme" / "usenet-downloads" if LAYOUT else base / "downloads"
+
+
+def data_root(base: Path) -> Path:
+    return {"nas-journal": base / "nas-hdd" / "media", "local-journal": base / "ssd"}.get(LAYOUT, base)
+
+
 def environment(base: Path, home: Path, crescendarr: bool, seeder: bool) -> dict[str, str]:
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "XDG_CONFIG_HOME": str(home), "LANG": "C.UTF-8",
            "TMPDIR": str(base), "DOTNET_ROOT": os.environ.get("DOTNET_ROOT", ""), "CI": "true", "GITHUB_ACTIONS": "true",
@@ -206,6 +226,9 @@ def environment(base: Path, home: Path, crescendarr: bool, seeder: bool) -> dict
     if os.environ.get("CRESCENDARR_UI_LANE") == "1":
         # Disposable UI test host ONLY (set by the workflow for three-addonly-ui): the web UI without a login.
         env["Lidarr__Auth__Method"] = "External"
+    if LAYOUT:
+        env["CRESCENDARR_M17_LIBRARY"] = str(library_dir(base))
+        env["CRESCENDARR_M17_FAULT_ROOT"] = str(base / "faults")
     if crescendarr:
         env["CRESCENDARR_M17_OPT_IN"] = "DISPOSABLE_SYNTHETIC_ONLY"
     if seeder:
@@ -230,16 +253,16 @@ def configure_and_seed(host: Host, base: Path, scenario: str) -> dict:
     host.api("PUT", f"config/mediamanagement/{media['id']}", media)
     quality = host.api("GET", "qualityprofile")[0]["id"]
     metadata = host.api("GET", "metadataprofile")[0]["id"]
-    host.api("POST", "rootfolder", {"name": "synthetic", "path": str(base / "library"), "defaultQualityProfileId": quality,
+    host.api("POST", "rootfolder", {"name": "synthetic", "path": str(library_dir(base)), "defaultQualityProfileId": quality,
                                     "defaultMetadataProfileId": metadata, "defaultMonitorOption": "none",
                                     "defaultNewItemMonitorOption": "none", "defaultTags": []})
     schema = [p for p in host.api("GET", "downloadclient/schema") if p.get("implementation") == "UsenetBlackhole"][0]
     schema.update({"name": CLIENT, "enable": True, "priority": 1, "removeCompletedDownloads": False, "removeFailedDownloads": False})
     for field in schema["fields"]:
         if field["name"].lower() == "nzbfolder":
-            field["value"] = str(base / "downloads" / "nzb")
+            field["value"] = str(downloads_dir(base) / "nzb")
         elif field["name"].lower() == "watchfolder":
-            field["value"] = str(base / "downloads" / "watch")
+            field["value"] = str(downloads_dir(base) / "watch")
     host.api("POST", "downloadclient?forceSave=true", schema)
     seeded = host.command({"name": "CrescendarrSeedFixture", "scenario": scenario})
     check(status(seeded) == "completed", "fixture seeded through stock repositories in the setup boot")

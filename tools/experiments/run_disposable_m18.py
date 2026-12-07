@@ -61,11 +61,15 @@ class Lane:
 
     @property
     def root(self) -> Path:
-        return self.base   # release: the Crescendarr data root contains <base>/library (and <base>/crescendarr)
+        return m17.data_root(self.base)   # release: the Crescendarr data root contains the library (and <root>/crescendarr)
+
+    @property
+    def library(self) -> Path:
+        return m17.library_dir(self.base)
 
     @property
     def faults(self) -> Path:
-        folder = self.root / "faults"
+        folder = self.base / "faults"   # always local (the plugin reads CRESCENDARR_M17_FAULT_ROOT in the NFS layouts)
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
@@ -79,7 +83,7 @@ class Lane:
 
     @property
     def watch(self) -> Path:
-        return self.base / "downloads" / "watch"
+        return m17.downloads_dir(self.base) / "watch"
 
     def track(self, n: int) -> dict:
         return [t for t in self.seed["tracks"] if t["n"] == n][0]
@@ -123,8 +127,9 @@ class Lane:
 
 def prepare(bin_dir: Path, plugin: Path, seeder: Path, base: Path, fixture: str) -> Lane:
     data, home = base / "config", base / "home"
-    for d in (data, home, base / "library", base / "downloads" / "nzb", base / "downloads" / "watch", base / "recycle", base / "faults"):
-        d.mkdir(parents=True, exist_ok=d.name == "library")  # M23: the library may already be a mountpoint
+    library = m17.library_dir(base)
+    for d in (data, home, library, m17.downloads_dir(base) / "nzb", m17.downloads_dir(base) / "watch", base / "recycle", base / "faults"):
+        d.mkdir(parents=True, exist_ok=d == library)  # M23: the library may already be a mountpoint
     (base / ".crescendarr-disposable-host").write_text("CRESCENDARR_DISPOSABLE_HOST_V1\n", encoding="utf-8")
     seeder_dir = install(seeder, data, "CrescendarrFixtureSeeder")
     boot0 = Host(bin_dir, data, environment(base, home, crescendarr=False, seeder=True), base / "boot0.log")
@@ -153,10 +158,10 @@ def ready_plan(lane: Lane, host: Host) -> str:
 def release_configure(lane: Lane, host: Host) -> None:
     """The Add-only build's release guard: the operator's explicit configuration (default is Disabled)."""
     clients = [c["id"] for c in host.api("GET", "downloadclient") if c.get("name", "").startswith("Crescendarr Synthetic")]
-    writer_connect(host, 1, extra={"enableAddOnly": True, "libraryRoot": str(lane.base / "library"), "dataRoot": str(lane.base),
-                                   "observedClients": clients, "allowedDownloadFolders": str(lane.base / "downloads")})
+    writer_connect(host, 1, extra={"enableAddOnly": True, "libraryRoot": str(lane.library), "dataRoot": str(lane.root),
+                                   "observedClients": clients, "allowedDownloadFolders": str(m17.downloads_dir(lane.base))})
     lane.release = True
-    note(f"RELEASE_CONFIGURED clients={clients} libraryRoot={lane.base / 'library'}")
+    note(f"RELEASE_CONFIGURED clients={clients} libraryRoot={lane.library} dataRoot={lane.root}")
 
 
 def import_body(plan: str) -> dict:
@@ -610,7 +615,7 @@ def lane_journal_lost(lane: Lane, mode: str) -> None:
     if mode == "replaced":
         ops.mkdir()
     note(f"JOURNAL_{mode.upper()} ops folder {'replaced by an EMPTY folder' if mode == 'replaced' else 'removed'} between the crash and the restart")
-    library = lane.base / "library"
+    library = lane.library
     before = files_state(library)
     host = restart_after_kill(lane)
     try:
@@ -667,7 +672,7 @@ def lane_journal_admission(lane: Lane) -> None:
     crash_at_post_move(lane, host, plan, 1)
     host = restart_after_kill(lane)
     marker = lane.data / "crescendarr-writer" / "journal-store.json"
-    library = lane.base / "library"
+    library = lane.library
     try:
         check(marker.exists(), "the writer recorded its journal marker in Lidarr's AppData")
         original = marker.read_bytes()
@@ -720,7 +725,7 @@ def lane_addonly(lane: Lane) -> None:
     try:
         plan = ready_plan(lane, host)
         body = dict(import_body(plan), addOnly=True)
-        library = lane.base / "library"
+        library = lane.library
         recycle = lane.base / "recycle"
         staging = lane.root / "crescendarr" / "staging"
 
@@ -835,7 +840,7 @@ def lane_addonly_history_ambiguous(lane: Lane) -> None:
     try:
         plan = ready_plan(lane, host)
         addonly_settings(host)
-        library = lane.base / "library"
+        library = lane.library
         before = files_state(library)
         insert_history(lane, field(plan, "download"), 8)   # DownloadImported
         start = len(host.text())
@@ -1036,7 +1041,7 @@ def lane_addonly_approval(lane: Lane) -> None:
         check("WRITER_BUILD_READY flavor=\"guarded manual Add-only\"" in host.text(), "the daemon runs the Add-only BUILD (not a parameter)")
         plan = ready_plan(lane, host)
         addonly_settings(host)
-        library = lane.base / "library"
+        library = lane.library
         # Stock validates Connect settings only for providers with notification events enabled, so mode 2 (GuardedAuto,
         # automatic imports) can be STORED. The plugin validates at every use: invalid settings make it inert.
         writer_connect(host, 2)
@@ -1127,7 +1132,7 @@ def lane_addonly_foreign_journal(lane: Lane) -> None:
     note("FOREIGN_JOURNAL the interrupted operation now carries mode=full (a full-writer operation)")
     host = lane.boot()
     try:
-        library = lane.base / "library"
+        library = lane.library
         before, frozen = files_state(library), lane.view("foreign-before")
         start = len(host.text())
         recover(host)
@@ -1281,7 +1286,7 @@ def lane_addonly_sibling_root(lane: Lane) -> None:
         host.api("POST", "rootfolder", body)
         writer_connect(host, 1, extra={"libraryRoot": str(sibling)})   # only the SIBLING is approved now
         note(f"SIBLING_ROOTS approved={sibling} album lives in {lane.base / 'library'} (not approved)")
-        library = lane.base / "library"
+        library = lane.library
         before, frozen = files_state(library), lane.view("sibling-before")
         start = len(host.text())
         recover(host)

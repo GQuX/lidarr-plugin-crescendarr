@@ -133,15 +133,19 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             // Test hooks exist only on a marked disposable CI host: a release host can never be paused by a file.
             if (!CrescendarrGuard.DisposableHost) return;
-            var armed = Path.Combine(root, "faults", "pause-" + name);
+            // NFS lanes: the data root is on the (freezable) share, so the harness keeps its fault files on local storage.
+            var faults = Environment.GetEnvironmentVariable("CRESCENDARR_M17_FAULT_ROOT") is { Length: > 0 } local && Path.IsPathFullyQualified(local)
+                ? local
+                : Path.Combine(root, "faults");
+            var armed = Path.Combine(faults, "pause-" + name);
             if (!File.Exists(armed)) return;
 
             // One-shot: consume the arm so a restarted process (whose native-call counter restarts) never pauses again.
             File.Delete(armed);
-            Disk.WriteDurable(Path.Combine(root, "faults", "paused-" + name), "paused\n", replace: true);
+            Disk.WriteDurable(Path.Combine(faults, "paused-" + name), "paused\n", replace: true);
             CrescendarrGuard.Emit(logger, "FAULT_PAUSED " + name);
             var deadline = DateTime.UtcNow.AddMinutes(5);
-            while (!File.Exists(Path.Combine(root, "faults", "release-" + name)) && DateTime.UtcNow < deadline) Thread.Sleep(100);
+            while (!File.Exists(Path.Combine(faults, "release-" + name)) && DateTime.UtcNow < deadline) Thread.Sleep(100);
             CrescendarrGuard.Emit(logger, "FAULT_RELEASED " + name);
         }
     }

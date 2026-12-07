@@ -104,7 +104,7 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
                 _ => throw new CommandFailedException("Unknown scenario.")
             };
 
-            var library = Path.Combine(root, "library");
+            var library = Environment.GetEnvironmentVariable("CRESCENDARR_M17_LIBRARY") is { Length: > 0 } configured ? configured : Path.Combine(root, "library");
             var rootFolder = _rootFolders.All().Single(r => Path.GetFullPath(r.Path).TrimEnd('/') == library);
             var profile = _qualityProfiles.GetDefaultProfile("Crescendarr synthetic", Quality.FLAC,
                 Quality.MP3_192, Quality.MP3_256, Quality.MP3_320, Quality.FLAC);
