@@ -46,6 +46,7 @@
     <Compile Include="../Crescendarr.Core/**/*.cs" Exclude="../Crescendarr.Core/obj/**;../Crescendarr.Core/bin/**" LinkBase="Core" />
     <Compile Include="../Crescendarr.Lidarr.Plugin/Disk.cs" Link="Shared/Disk.cs" />
     <Compile Include="../Crescendarr.Lidarr.Plugin/HostAdapter.cs" Link="Shared/HostAdapter.cs" />
+    <Compile Include="../Crescendarr.Lidarr.Plugin/IdentityFacts.cs" Link="Shared/IdentityFacts.cs" />
     <Compile Include="../Crescendarr.Lidarr.Plugin/StockQualityPolicy.cs" Link="Shared/StockQualityPolicy.cs" />
   </ItemGroup>
   <ItemGroup>

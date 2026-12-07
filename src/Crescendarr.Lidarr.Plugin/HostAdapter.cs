@@ -114,6 +114,25 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
         /// <summary>
+        /// Identity diagnostics only (read-only): stock's identification of the same files FORCED onto one release (stock's
+        /// manual-import override). Never used for a plan, an approval or an import.
+        /// </summary>
+        public List<ImportDecision<LocalTrack>> DecideAgainst(string folder, DownloadClientItem item, Artist artist, Album album, AlbumRelease release)
+        {
+            var files = _diskScan.GetAudioFiles(folder).ToList();
+            return _decisions.GetImportDecisions(files, new IdentificationOverrides { Artist = artist, Album = album, AlbumRelease = release },
+                new ImportDecisionMakerInfo { DownloadClientItem = item },
+                new ImportDecisionMakerConfig
+                {
+                    Filter = FilterFilesType.None,
+                    NewDownload = true,
+                    SingleRelease = true,
+                    IncludeExisting = false,
+                    AddNewArtists = false
+                });
+        }
+
+        /// <summary>
         /// M18, OPERATOR-APPROVED recovery only: the stock disk-scan decision (existing file, IncludeExisting for identity)
         /// for ONE file already at its final library path. Only the decision for exactly that path is returned, so the
         /// album's other tracked files are never re-imported (no album-wide cascade, no lyric recycling).
@@ -317,7 +336,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var track = stock.Item.Tracks?.Count == 1 ? stock.Item.Tracks[0] : null;
             return $"{d.CandidateKey}:track={track?.AbsoluteTrackNumber}:{d.Action}:{d.ReasonCode}:in={stock.Item.Quality?.Quality.Name}:" +
                 $"existingFile={d.ExpectedExistingTrackFileId}:keepLyric={d.Lyrics.PreserveExistingLrc}:stockApproved={stock.Approved}" +
-                (stock.Approved ? string.Empty : ":" + string.Join("|", stock.Rejections.Select(r => r.Reason)));
+                (d.ReasonCode == ReasonCodes.UnverifiedIdentity ? ":identity=" + IdentityFacts.Summary(stock, o.Artist) : string.Empty) +
+                (stock.Approved ? string.Empty : ":" + string.Join("|", stock.Rejections.Select(r => IdentityFacts.Scope(r.Reason) + "/" + r.Reason)));
         }
 
         private static bool Same(string a, string b) => Guid.TryParse(a, out var x) && Guid.TryParse(b, out var y) && x == y && x != Guid.Empty;
