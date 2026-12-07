@@ -92,6 +92,9 @@ namespace NzbDrone.Core.Plugins.CrescendarrFixtureSeeder
             // Album-level match for exactly the staged files (stock re-identification; existing files join via the config).
             var releases = _identification.Identify(staged, overrides, config);
             var release = releases.Single();
+            // Exactly as ImportDecisionMaker does before its album specifications: the NEW-DOWNLOAD context (without it,
+            // NoMissingOrUnmatchedTracksSpecification and the new-download branch of CloseAlbumMatchSpecification never apply).
+            release.NewDownload = config.NewDownload;
             var albumTyped = _albumSpecs.Select(s => (spec: s.GetType().Name, d: s.IsSatisfiedBy(release, null))).ToList();
             release.PopulateMatch();
             var stagedPaths = staged.Select(s => s.Path).ToHashSet(StringComparer.Ordinal);

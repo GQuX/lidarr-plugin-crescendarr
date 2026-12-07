@@ -150,8 +150,11 @@ def partial_sets(host: Host, base: Path, data: Path, identity: dict) -> None:
     check(len(selective["selected"]) == 0 and any("Has missing tracks" in r for d in selective["decisions"] for r in d["rejections"]),
           "partial set: the completeness-preserving path refuses it (stock 'Has missing tracks')")
     accepted = typed(host, base, partial, disc_album, False, "partial")
-    check(accepted["missingCatalogTracks"] == 2 and accepted["unmatchedFiles"] == 0 and accepted["policyAccepted"],
-          "typed evidence: only MISSING catalog tracks (no unmatched file); every track specification accepts; policy accepts")
+    album_rejects = sorted(s["spec"] for s in accepted["albumSpecs"] if not s["accepted"])
+    check(accepted["missingCatalogTracks"] == 2 and accepted["unmatchedFiles"] == 0 and "NoMissingOrUnmatchedTracksSpecification" in album_rejects,
+          "typed evidence in the NEW-DOWNLOAD context: stock's completeness specification REJECTS (2 missing catalog tracks, no unmatched file)")
+    check(accepted["policyAccepted"] and all(s["accepted"] for t in accepted["trackSpecs"] for s in t["specs"]),
+          "every stock per-track specification accepts; the typed policy accepts ONLY the missing-catalog-track case")
     extra = stage(base, "disc2-extra", download, ("2-01",))
     shutil.copy2(base / "prepared" / f"{IDENTITY} [deluxe untagged]" / "11 - Hidden Frequency.flac", extra / "11 - Hidden Frequency.flac")
     refused = typed(host, base, extra, disc_album, False, "partial-with-unmatched-file")
