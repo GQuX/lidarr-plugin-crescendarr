@@ -1,6 +1,6 @@
 # Guarded Add-only on NFSv3: validation results and data-root placement
 
-Status: evaluation. Nothing here changes a safety requirement. Option C below needs an owner decision before any work.
+Status: **decided, option B** (owner, 2026-12-07). No code change, no new release, no path-confinement refactor. Nothing here changes a safety requirement.
 
 ## 1. Deployment it mirrors
 
@@ -70,11 +70,7 @@ Run 47735938822 at commit f06bc26: **22 of 22 lanes passed.**
    - .NET locks the files it opens, so Lidarr's file operations on the share stall that long after a NAS reboot.
    - This is stock NFS behaviour, not Crescendarr's. The test server uses 10 s.
 
-**Limits of this evidence:**
-- loopback server, not a NAS appliance;
-- freezes about 90 s long;
-- no power loss of the NAS itself;
-- one runner kernel (Ubuntu 24.04, kernel 7.0).
+**Limits of this evidence:** see section 6.
 
 ## 4. Data-root placement options
 
@@ -117,3 +113,30 @@ For `/mnt/nas-hdd/media/music`, the only containing directories are:
 - **Use option B if the container definition can change.** It moves the journal and staging to local SSD with no code change and is validated on real NFSv3.
 - **Option A is also validated and safe**, if the mounts must stay as they are.
 - **Do not start option C** unless B is operationally unacceptable. It changes confinement code for a convenience B already provides.
+
+## 6. Limitations of the NFS validation
+
+The results above hold for what was tested, not beyond it.
+
+- **Server:**
+  - The NFS server is the CI runner's own Linux kernel nfsd on loopback (`127.0.0.1`), not the production NAS appliance or its firmware.
+  - The production NAS's export options (`sync` or `async`, squashing), lock manager and grace period were not observed.
+  - The test server uses `sync` exports and a 10 s lock grace period. Linux defaults to 90 s, and a NAS may use longer.
+- **Faults:**
+  - The faults are a full freeze (all traffic dropped) for about 90 s, and a clean server restart.
+  - Not covered:
+    - longer outages (hours);
+    - partial network loss or packet reordering;
+    - a NAS power loss with lost unflushed writes;
+    - stale file handles from an export being re-created;
+    - the mount disappearing;
+    - client reboots.
+- **Host:**
+  - One kernel and NFS client (Ubuntu 24.04 runner, kernel 7.0, nfs-utils 2.6.4) runs Lidarr directly.
+  - The LinuxServer.io container (ls49) and its bind-mount propagation were not combined with NFS in these lanes. Nested bind mounts are a Docker mount detail, not tested here.
+- **Data:**
+  - The data is synthetic: one artist, one or two albums, and two additions per operation.
+  - Large libraries, large files and concurrent stock activity (refreshes, other imports) during a freeze were not exercised.
+- **Identity:** NFSv3 with AUTH_SYS and the runner's UID. The production UID/GID 1000 mapping was not reproduced.
+- **#72:** the import still waits for as long as the NAS is frozen. NFS showed that stop and kill take effect, but #72's residual risk stays documented and the issue stays open.
+
