@@ -39,7 +39,13 @@
 - **C6. Residual risk stays explicit.** Corroborated metadata is **not** acoustic verification. A remaster, re-recording or otherwise indistinguishable recording with the same title, position and length passes. See §6.
 - **C7. Approval report.** The report shows, per source file, its embedded title, target track, identity tier and outcome or exclusion reason. Implemented in #106: `proposals.md` table and `proposals.json` `Files`.
 
-**Next step after beta 3 is deployed:** collect facts reports for the 41 production downloads, run `tools/identity-eval` on them, and calibrate before any eligibility change is proposed for implementation.
+**Next step after beta 3 is deployed:**
+1. Run the on-demand `CrescendarrPlan` command once. Facts reports are written only by that command, never by the scheduled cycle, because the forced re-identification is expensive.
+2. Collect the facts reports for the 41 production downloads.
+3. Run `tools/identity-eval` on them.
+4. Calibrate before any eligibility change is proposed for implementation.
+
+**Beta 3 review correction:** the duration corroboration reads the file's freshly decoded length (`AudioTag.Duration`) on every path. Earlier it used stock's cached parse, which is absent for operator actions. Regression: the daemon lane `three-addonly-identity-duration`.
 
 **Evidence:** PR #104 adds three things:
 - identity facts reports;
