@@ -6,6 +6,7 @@ name: Native Lidarr safety characterization
 # and two separate NUnit test processes exchanging a faulted SQLite snapshot.
 # No user audio, real download clients, or production Lidarr database.
 on:
+  workflow_call:
   pull_request:
     paths:
       - 'tests/LidarrNative/**'
@@ -22,6 +23,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: native-lidarr-characterization-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   native-characterization:

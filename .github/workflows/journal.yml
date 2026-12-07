@@ -5,7 +5,9 @@ name: Crash-safe journal and recovery lab
 # fault point, and SIGKILLs separate lab processes. No Lidarr, NAS, SMB, downloader or
 # network service is involved, and nothing is packaged or released.
 on:
+  workflow_call:
   push:
+    branches: [main]
     paths:
       - 'src/Crescendarr.Core/**'
       - 'src/Crescendarr.RecoveryLab/**'
@@ -31,6 +33,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: journal-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   journal-lab:

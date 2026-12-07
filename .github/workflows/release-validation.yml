@@ -1,0 +1,41 @@
+name: "Release validation (full safety, failure-injection and compatibility gate before publication)"
+
+# The FULL gate, run on the exact commit to be published (dispatch on main), in addition to the release-flavor gate
+# (addonly-build.yml, which also produces the candidate artifact). Ordinary pull requests run only the tiers their
+# changes affect; everything below must be green here before a release is published (docs/release/publication-procedure.md).
+on:
+  workflow_dispatch:
+
+# Artifacts from this gate are retained 90 days (retention follows the triggering event).
+permissions:
+  contents: read
+
+concurrency:
+  group: release-validation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  workflow-lint: { uses: ./.github/workflows/workflow-lint.yml }
+  core: { uses: ./.github/workflows/core.yml }
+  journal: { uses: ./.github/workflows/journal.yml }
+  inventory: { uses: ./.github/workflows/inventory.yml }
+  probe-abi: { uses: ./.github/workflows/probe-abi.yml }
+  di-smoke: { uses: ./.github/workflows/disposable-host.yml }
+  native: { uses: ./.github/workflows/native-lidarr-characterization.yml }
+  addonly: { uses: ./.github/workflows/addonly-build.yml }
+  identity-selective: { uses: ./.github/workflows/identity-eval.yml }
+  m17: { uses: ./.github/workflows/m17-vertical-slice.yml }
+  m18: { uses: ./.github/workflows/m18-importer-safety.yml }
+  m19: { uses: ./.github/workflows/m19-multitrack-recovery.yml }
+  m20: { uses: ./.github/workflows/m20-automation.yml }
+  m21: { uses: ./.github/workflows/m21-compatibility.yml }
+  m22: { uses: ./.github/workflows/m22-real-sabnzbd.yml }
+  m23-cifs: { uses: ./.github/workflows/m23-cifs-durability.yml }
+  m23-72-freeze: { uses: ./.github/workflows/m23-72-freeze.yml }
+  m23-72-matrix: { uses: ./.github/workflows/m23-72-matrix.yml }
+  m24: { uses: ./.github/workflows/m24-registry-reevaluation.yml }
+  m25: { uses: ./.github/workflows/m25-audit-beta.yml }
+  m27: { uses: ./.github/workflows/m27-lsio-release-readiness.yml }
+  nfs: { uses: ./.github/workflows/addonly-nfs.yml }
+  command-queue: { uses: ./.github/workflows/command-queue.yml }
+  observer: { uses: ./.github/workflows/disposable-observer.yml }

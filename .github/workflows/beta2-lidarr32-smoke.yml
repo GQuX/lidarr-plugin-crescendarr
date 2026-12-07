@@ -19,6 +19,10 @@ env:
   DEVELOP_URL: https://github.com/Lidarr/Lidarr/releases/download/v3.2.1.5196/Lidarr.develop.3.2.1.5196.linux-core-x64.tar.gz
   DEVELOP_SHA256: 009ce48af3faab34578dd1fcd3945cae7db42f5449c7999e2ffd20d60a22ec06
 
+concurrency:
+  group: beta2-lidarr32-smoke-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   smoke:
     runs-on: ubuntu-24.04

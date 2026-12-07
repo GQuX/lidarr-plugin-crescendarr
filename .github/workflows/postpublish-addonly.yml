@@ -16,6 +16,10 @@ permissions:
 env:
   LIDARR_IMAGE: lscr.io/linuxserver/lidarr@sha256:8fb40ada166dd1880cb1b166df5bcbb081107523f20ab60df05c313e2052a467
 
+concurrency:
+  group: postpublish-addonly-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
     runs-on: ubuntu-24.04
@@ -38,6 +42,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
           name: postpublish-addonly-evidence
           path: |
             ${{ runner.temp }}/postpublish-addonly-evidence.txt

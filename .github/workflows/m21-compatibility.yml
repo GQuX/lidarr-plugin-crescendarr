@@ -4,10 +4,14 @@ name: M21 realistic compatibility and disposable packaging (disposable)
 # captured CC0 MusicBrainz metadata with synthetic audio, a CI-only mock SABnzbd API reached ONLY through Lidarr's own
 # SABnzbd client. No production host, media, NAS, SMB, real downloader, credentials or secrets. No release is published.
 on:
+  workflow_call:
+    inputs:
+      scenario:
+        type: string
+        required: false
+        default: ''
   pull_request:
     paths:
-      - 'src/Crescendarr.Lidarr.Plugin/**'
-      - 'src/Crescendarr.Core/**'
       - 'tools/experiments/**'
       - 'tools/package/**'
       - '.github/workflows/m21-compatibility.yml'
@@ -15,6 +19,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: m21-compatibility-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   compatibility:
@@ -31,20 +39,9 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '8.0.x'
-      - name: Retrieve SHA-256-pinned upstream Lidarr stable runtime
+      - name: Pinned Lidarr runtime (cached; SHA-256 verified)
         id: runtime
-        shell: bash
-        run: |
-          set -euo pipefail
-          archive="${RUNNER_TEMP}/lidarr-3.1.6.5079-linux-core-x64.tar.gz"
-          curl --fail --location --retry 3 --retry-delay 2 --output "$archive" \
-            "https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
-          printf '%s  %s\n' 'fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc' "$archive" | sha256sum --check
-          mkdir -p "${RUNNER_TEMP}/crescendarr-clean-host"
-          tar -xzf "$archive" -C "${RUNNER_TEMP}/crescendarr-clean-host"
-          bin="$(dirname "$(find "${RUNNER_TEMP}/crescendarr-clean-host" -type f -name Lidarr.Core.dll -print -quit)")"
-          test -f "$bin/Lidarr"
-          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/pinned-lidarr
       - name: Reproducible package build (twice; byte-identical or fail)
         shell: bash
         run: |
@@ -79,4 +76,4 @@ jobs:
             ${{ runner.temp }}/crescendarr-m21-*/db/**
             ${{ runner.temp }}/crescendarr-m21-*/crescendarr/**/*.json
             ${{ runner.temp }}/crescendarr-m21-*/seed.json
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}

@@ -5,6 +5,12 @@ name: M25 audit-only beta candidate (reproducible build, read-only proof, packag
 # a deterministic candidate zip with SHA256SUMS, then runs it on the official SHA-256-pinned stock Lidarr daemon with a
 # synthetic library. The candidate is a CI ARTIFACT ONLY: nothing is published, released or installed anywhere else.
 on:
+  workflow_call:
+    inputs:
+      scenario:
+        type: string
+        required: false
+        default: ''
   pull_request:
     paths:
       - 'src/**'
@@ -25,6 +31,10 @@ permissions:
 env:
   LIDARR_URL: https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz
   LIDARR_SHA256: fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc
+
+concurrency:
+  group: m25-audit-beta-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   candidate:
@@ -136,7 +146,7 @@ jobs:
         with:
           name: crescendarr-audit-beta-candidate
           path: ${{ runner.temp }}/candidate/
-          retention-days: 14
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
 
   daemon:
     needs: candidate
@@ -216,4 +226,4 @@ jobs:
             ${{ runner.temp }}/crescendarr-m25-*/boot*.log
             ${{ runner.temp }}/crescendarr-m25-*/config/crescendarr-audit/**
             ${{ runner.temp }}/crescendarr-m25-*/db/**
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
