@@ -11,6 +11,7 @@ on:
       - 'tools/identity-eval/**'
       - 'tools/experiments/m17-seeder/**'
       - 'tools/experiments/run_identity_eval.py'
+      - 'tools/experiments/run_execution_probe.py'
       - '.github/workflows/identity-eval.yml'
   workflow_dispatch:
 
@@ -69,4 +70,47 @@ jobs:
             ${{ runner.temp }}/crescendarr-identity-*/identity-eval.txt
             ${{ runner.temp }}/crescendarr-identity-*/crescendarr/plans/**
             ${{ runner.temp }}/crescendarr-identity-*/boot*.log
+          retention-days: 14
+
+  execution-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Retrieve SHA-256-pinned upstream Lidarr stable runtime
+        id: runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/lidarr-3.1.6.5079-linux-core-x64.tar.gz"
+          curl --fail --location --retry 3 --retry-delay 2 --output "$archive" \
+            "https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
+          printf '%s  %s\n' 'fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc' "$archive" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/crescendarr-clean-host"
+          tar -xzf "$archive" -C "${RUNNER_TEMP}/crescendarr-clean-host"
+          bin="$(dirname "$(find "${RUNNER_TEMP}/crescendarr-clean-host" -type f -name Lidarr.Core.dll -print -quit)")"
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Build the test-harness seeder (with the execution probe)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build tools/experiments/m17-seeder/Crescendarr.M17FixtureSeeder.csproj -c Release --nologo --output "${RUNNER_TEMP}/out-seeder"             -p:CrescendarrDisposableHostBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
+      - name: Native execution characterization (stock decisions and import; Crescendarr not installed)
+        shell: bash
+        run: |
+          python3 tools/experiments/run_execution_probe.py "${{ steps.runtime.outputs.bin }}"             "${RUNNER_TEMP}/out-seeder/Lidarr.Plugin.CrescendarrFixtureSeeder.dll"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: execution-probe-evidence
+          path: |
+            ${{ runner.temp }}/execution-probe-evidence.txt
+            ${{ runner.temp }}/crescendarr-execprobe-*/probe-*.json
+            ${{ runner.temp }}/crescendarr-execprobe-*/boot*.log
           retention-days: 14

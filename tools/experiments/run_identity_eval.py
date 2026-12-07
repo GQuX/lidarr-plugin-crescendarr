@@ -44,6 +44,9 @@ EXPECT = {
     "duplicate":          {"add": {"1-6", "1-8", "1-9", "1-10"}, "never": {"1-7"}},
     "multidisc per-disc": {"add": {"2-1", "2-2", "2-3", "2-4"}},
     "multidisc absolute": {"add": set(), "never": {"2-1", "2-2", "2-3", "2-4"}},
+    # Duplicated recording on the monitored release (2 = 6), near-identical interludes (3/4), a live version (5). Never: the
+    # ambiguous recording's slot (6) and both interludes (4 has no track number, so 3 is contested). 5 is recorded only.
+    "duplicate recording": {"add": None, "never": {"1-3", "1-4", "1-6"}},
 }
 
 
@@ -113,6 +116,14 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, evaluator: Path, base: Path) 
         check(all(not c["embedded"]["title"] for c in fname) and all(c["tags"]["title"] for c in fname),
               "filename-only titles: the facts separate the EMBEDDED title (absent) from stock's file-name fallback (present)")
         check(all(c.get("uniquenessWithoutIds") for c in by_case["full tags"]["candidates"]), "uniqueness is also reported without embedded IDs")
+        dup = by_case["duplicate recording"]
+        check(dup["schema"] >= 3 and all("plausible" in c and "plausibleWithoutIds" in c for c in dup["candidates"]), "schema 3: every file lists the tracks it plausibly is (with and without IDs)")
+        numberless = [c for c in dup["candidates"] if c["key"].startswith("04 ")][0]
+        positions = {p["position"] for p in numberless["plausible"]}
+        note(f"DUP_PLAUSIBLE file4={sorted(positions)} without_ids={sorted(p['position'] for p in numberless['plausibleWithoutIds'])}")
+        check({"1-3", "1-4"} <= positions, "the numberless interlude plausibly is BOTH interludes (the evidence that contests track 3)")
+        recordings = [t["recordingId"] for t in dup["monitoredTracks"]]
+        check(len(recordings) != len(set(recordings)), "the monitored release really carries a duplicated recording (production condition)")
         check(not by_case["deluxe tagged"]["editionMatches"] and by_case["deluxe tagged"].get("crossEdition") and "candidates" in by_case["deluxe tagged"]["crossEdition"],
               "deluxe: an edition mismatch carries stock's re-identification forced onto the monitored release")
 
@@ -120,6 +131,7 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, evaluator: Path, base: Path) 
         out = subprocess.run(["dotnet", str(evaluator), str(facts_dir), "--lines"], capture_output=True, text=True, timeout=300)
         (base / "identity-eval.txt").write_text(out.stdout + out.stderr)
         check(out.returncode == 0, f"identity-eval ran ({out.stderr[-400:]})")
+        check("verdict=NOT_EVALUATED" not in out.stdout, "every download was evaluated (a duplicated recording no longer breaks the evaluator)")
         for line in out.stdout.splitlines():
             if line.startswith(("DOWNLOAD", "IDENTITY_EVAL_SUMMARY")):
                 note("EVAL " + line[:400])
@@ -132,7 +144,7 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, evaluator: Path, base: Path) 
             unsafe = adds & expect.get("never", set())
             if unsafe:
                 failures.append(f"{name}: UNSAFE adds {sorted(unsafe)}")
-            if adds != expect["add"]:
+            if expect["add"] is not None and adds != expect["add"]:
                 failures.append(f"{name}: adds {sorted(adds)} != expected {sorted(expect['add'])}")
             if expect.get("verified") and not all(r["verdict"] in ("ADD_VERIFIED", "NOT_MISSING") for r in mine):
                 failures.append(f"{name}: expected strict Verified files")

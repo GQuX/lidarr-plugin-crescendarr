@@ -19,7 +19,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 {
     public static class IdentityFacts
     {
-        public const int Schema = 2;
+        public const int Schema = 3;
 
         // Stock album-level specifications copy their rejection onto EVERY track of the release (ImportDecisionMaker).
         private static readonly string[] AlbumLevel =
@@ -128,11 +128,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             // Uniqueness on the MONITORED release: stock's own track distance to every monitored track, and the same distance
             // with the embedded recording ID (and any fingerprint result) removed, so circular ID evidence cannot inflate it.
-            object uniqueness = local.FileTrackInfo != null ? Uniqueness(local, monitoredTracks) : null;
+            var (uniqueness, plausible) = local.FileTrackInfo != null ? Uniqueness(local, monitoredTracks) : (null, null);
 #if CRESCENDARR_AUDIT_BUILD
-            object uniquenessWithoutIds = null;   // the audit build writes no facts report and constructs no Lidarr model objects
+            (object uniquenessWithoutIds, object plausibleWithoutIds) = (null, null);   // the audit build writes no facts report and constructs no Lidarr model objects
 #else
-            object uniquenessWithoutIds = local.FileTrackInfo != null ? Uniqueness(new LocalTrack
+            var (uniquenessWithoutIds, plausibleWithoutIds) = local.FileTrackInfo != null ? Uniqueness(new LocalTrack
             {
                 Path = local.Path,
                 FileTrackInfo = new ParsedTrackInfo
@@ -140,7 +140,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     Title = info.Title, CleanTitle = info.CleanTitle, ArtistTitle = info.ArtistTitle, TrackNumbers = info.TrackNumbers,
                     DiscNumber = info.DiscNumber, Duration = info.Duration,
                 },
-            }, monitoredTracks) : null;
+            }, monitoredTracks) : (null, null);
 #endif
 
             // What the file itself EMBEDS (stock's tag reader), as opposed to stock's parsed values, which fill missing tags
@@ -181,6 +181,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 monitoredEquivalents = monitoredEquivalents.Select(t => new { id = t.Id, position = $"{t.MediumNumber}-{t.AbsoluteTrackNumber}", hasFile = t.TrackFileId > 0 }),
                 uniqueness,
                 uniquenessWithoutIds,
+                plausible,
+                plausibleWithoutIds,
                 planner = plannedDecision == null ? null : new { action = plannedDecision.Action.ToString(), reason = plannedDecision.ReasonCode },
             };
         }
@@ -219,18 +221,23 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
         }
 
-        private static object Uniqueness(LocalTrack local, List<Track> monitoredTracks)
+        /// <summary>Stock's per-track acceptance threshold (CloseTrackMatchSpecification): a track within it is one the file plausibly IS.</summary>
+        public const double PlausibleTrackDistance = 0.40;
+
+        /// <summary>Best / second-best summary, and EVERY monitored track within stock's acceptance distance (schema 3).</summary>
+        private static (object Summary, object Plausible) Uniqueness(LocalTrack local, List<Track> monitoredTracks)
         {
-            if (monitoredTracks.Count == 0) return null;
+            if (monitoredTracks.Count == 0) return (null, null);
             var ranked = monitoredTracks.Select(t => (t, dist: DistanceCalculator.TrackDistance(local, t, DistanceCalculator.GetTotalTrackNumber(t, monitoredTracks)).NormalizedDistance()))
                 .OrderBy(x => x.dist).ThenBy(x => x.t.MediumNumber).ThenBy(x => x.t.AbsoluteTrackNumber).ToList();
-            return new
+            return (new
             {
                 bestTrackId = ranked[0].t.Id,
                 bestPosition = $"{ranked[0].t.MediumNumber}-{ranked[0].t.AbsoluteTrackNumber}",
                 best = Math.Round(ranked[0].dist, 4),
                 secondBest = ranked.Count > 1 ? Math.Round(ranked[1].dist, 4) : (double?)null,
-            };
+            }, ranked.Where(x => x.dist <= PlausibleTrackDistance)
+                .Select(x => new { trackId = x.t.Id, position = $"{x.t.MediumNumber}-{x.t.AbsoluteTrackNumber}", distance = Math.Round(x.dist, 4) }).ToList());
         }
 
         private static object Track(Track t) => t == null ? null : new
