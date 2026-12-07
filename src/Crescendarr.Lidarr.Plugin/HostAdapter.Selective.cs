@@ -73,19 +73,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 qualified = allKeys;
             }
 
-            // Executability: stock must POSITIVELY approve exactly the qualified set, decided on exactly those files.
-            var exec = DecideSubset(folder, qualified, item, o.Artist, o.Album, o.MonitoredRelease);
-            if (ExistingDecisionProblem(o, exec) is { } ambiguousExec) { o.Blocked = "EXISTING_FILES_UNVERIFIED: " + ambiguousExec; return o; }
-            var staged = exec.Where(d => !d.Item.ExistingFile && qualified.Contains(Path.GetFileName(d.Item.Path))).ToList();
-            var refused = staged.Where(d => !d.Approved || d.Item.Tracks?.Count != 1 || d.Item.Release?.Id != o.MonitoredRelease.Id ||
-                                            (o.Identity != null && o.Identity.Files.Single(f => f.Key == Path.GetFileName(d.Item.Path)).TargetTrackId != d.Item.Tracks[0].Id)).ToList();
-            if (staged.Count != qualified.Count || refused.Count > 0)
-            {
-                o.Blocked = "COMPLETENESS_BLOCKED: stock does not positively approve exactly the qualified set (" +
-                            string.Join("; ", refused.Select(d => Path.GetFileName(d.Item.Path) + ": " + string.Join("|", d.Rejections.Select(r => r.Reason))).Distinct().Take(4)) + ")";
-                o.SelectiveQualified = qualified;
-                return o;
-            }
+            // Executability (one function for planning, staging and recovery): stock's positive approval of exactly the qualified
+            // set, or the narrowly typed PARTIAL-SET exception.
+            var targets = o.Identity?.Files.Where(f => qualified.Contains(f.Key)).ToDictionary(f => f.Key, f => f.TargetTrackId, StringComparer.Ordinal);
+            var staged = ExecutableDecisions(o, folder, qualified, item, targets, out var why, out var partial);
+            o.SelectiveQualified = qualified;
+            o.Partial = partial;
+            if (staged == null) { o.Blocked = why; return o; }
 
             // The observation now holds ONLY the executable decisions; the unchanged planner marks exactly them verified.
             o.Decisions = staged;
@@ -105,6 +99,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return o;
         }
 
+        /// <summary>Recovery: an observation of the operation's album (fresh catalog state) for the executability rule.</summary>
+        public Observation ObservationFor(Album album, string folder) => ObserveStaged(null, 0, null, folder, album);
+
         /// <summary>The staging copies of an operation, observed for a KNOWN album (catalog state read fresh).</summary>
         private Observation ObserveStaged(DownloadClientItem item, int clientId, string watchFolder, string folder, Album operationAlbum)
         {
@@ -123,6 +120,67 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             o.ArtistTrackFileCount = _mediaFiles.GetFilesByArtist(o.Artist.Id).Count;
             foreach (var path in Directory.GetFiles(o.Folder)) o.ByCandidate[Path.GetFileName(path)] = null;
             return o;
+        }
+
+        /// <summary>
+        /// The ONE executability rule. (1) Stock positively approves exactly these files (new-download decisions forced onto the
+        /// monitored release, existing files included): its own decisions are returned. (2) Otherwise the narrowly typed
+        /// PARTIAL-SET exception: stock's album match for exactly these files is re-derived in the NEW-DOWNLOAD context and
+        /// every stock album specification must accept EXCEPT NoMissingOrUnmatchedTracksSpecification, and only when the
+        /// mapping has missing CATALOG tracks and no unmatched FILE, the missing count being exactly the still-missing tracks
+        /// outside this set; every stock per-track specification must accept; each file maps to exactly one still-missing
+        /// target. Then explicit decisions for exactly those identified tracks are returned (stock manual-import semantics).
+        /// CloseAlbumMatchSpecification is never overridden. Null with the reason otherwise.
+        /// </summary>
+        public List<ImportDecision<LocalTrack>> ExecutableDecisions(Observation o, string folder, ICollection<string> keys, DownloadClientItem item,
+            IReadOnlyDictionary<string, int?> targets, out string why, out bool partial)
+        {
+            partial = false;
+            var exec = DecideSubset(folder, keys, item, o.Artist, o.Album, o.MonitoredRelease);
+            if (ExistingDecisionProblem(o, exec) is { } ambiguous) { why = "EXISTING_FILES_UNVERIFIED: " + ambiguous; return null; }
+            var staged = exec.Where(d => !d.Item.ExistingFile && keys.Contains(Path.GetFileName(d.Item.Path))).ToList();
+            bool OnTarget(LocalTrack l) => l.Tracks?.Count == 1 && l.Release?.Id == o.MonitoredRelease.Id && l.Tracks[0].TrackFileId == 0 &&
+                (targets == null || (targets.TryGetValue(Path.GetFileName(l.Path), out var t) && t == l.Tracks[0].Id));
+            if (staged.Count == keys.Count && staged.All(d => d.Approved && OnTarget(d.Item)))
+            {
+                why = null;
+                return staged;
+            }
+
+            var overrides = new IdentificationOverrides { Artist = o.Artist, Album = o.Album, AlbumRelease = o.MonitoredRelease };
+            var config = new ImportDecisionMakerConfig { Filter = FilterFilesType.None, NewDownload = true, SingleRelease = true, IncludeExisting = true, AddNewArtists = false };
+            var releases = _identification.Identify(staged.Select(d => d.Item).ToList(), overrides, config);
+            if (releases.Count != 1 || releases[0].AlbumRelease?.Id != o.MonitoredRelease.Id)
+            {
+                why = "COMPLETENESS_BLOCKED: the staged set does not identify exactly the monitored release";
+                return null;
+            }
+
+            var release = releases[0];
+            release.NewDownload = true;   // exactly as ImportDecisionMaker before its album specifications
+            var rejecting = _albumSpecifications.Where(s => !s.IsSatisfiedBy(release, null).Accepted).Select(s => s.GetType().Name).ToList();
+            var missingCatalog = release.TrackMapping?.MBExtra?.Count ?? -1;
+            var unmatchedFiles = release.TrackMapping?.LocalExtra?.Count ?? -1;
+            var stillMissing = o.AlbumTracks.Count(t => t.TrackFileId == 0) - keys.Count;
+            release.PopulateMatch();
+            var stagedPaths = staged.Select(d => d.Item.Path).ToHashSet(StringComparer.Ordinal);
+            var locals = release.LocalTracks.Where(l => stagedPaths.Contains(l.Path)).ToList();
+            var trackRejecting = locals.SelectMany(l => _trackSpecifications.Where(s => !s.IsSatisfiedBy(l, null).Accepted).Select(s => s.GetType().Name + "@" + Path.GetFileName(l.Path))).ToList();
+            var problems = new List<string>();
+            problems.AddRange(rejecting.Where(r => r != "NoMissingOrUnmatchedTracksSpecification").Select(r => "album:" + r));
+            if (rejecting.Contains("NoMissingOrUnmatchedTracksSpecification") && !(unmatchedFiles == 0 && missingCatalog > 0 && missingCatalog == stillMissing))
+                problems.Add($"album:NoMissingOrUnmatchedTracksSpecification(missing={missingCatalog},unmatched={unmatchedFiles},expectedMissing={stillMissing})");
+            problems.AddRange(trackRejecting.Select(r => "track:" + r));
+            if (locals.Count != keys.Count || !locals.All(OnTarget)) problems.Add("a staged file does not map to exactly its qualified, still-missing target");
+            if (problems.Count > 0)
+            {
+                why = "COMPLETENESS_BLOCKED: neither stock approval nor the typed partial-set exception (" + string.Join("; ", problems.Take(5)) + ")";
+                return null;
+            }
+
+            partial = true;
+            why = null;
+            return locals.Select(l => new ImportDecision<LocalTrack>(l)).ToList();
         }
 
         /// <summary>Every owned track of the monitored release: one row, its file present at that path with the row's size, unshared.</summary>
@@ -198,7 +256,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public string DescribeSelective(Observation o)
         {
             var files = o.Identity?.Files ?? ImmutableArray<FileVerdict>.Empty;
-            return $"download=\"{o.Item.DownloadId}\" planId={(o.Blocked == null ? o.Plan?.PlanId : "none")} executable={o.Blocked == null} blocked=\"{o.Blocked}\" " +
+            return $"download=\"{o.Item.DownloadId}\" planId={(o.Blocked == null ? o.Plan?.PlanId : "none")} executable={o.Blocked == null} partial={o.Partial} blocked=\"{o.Blocked}\" " +
                    $"qualified=[{string.Join(",", files.Where(f => f.Outcome == IdentityOutcome.Qualified).Select(f => f.Key))}] " +
                    $"notMissing={files.Count(f => f.Outcome == IdentityOutcome.NotMissing)} contested=[{string.Join(",", o.Identity?.Contested ?? ImmutableArray<int>.Empty)}] " +
                    $"excluded=[{string.Join(";", files.Where(f => f.Outcome == IdentityOutcome.Excluded).Select(f => f.Key + ":" + string.Join("|", f.Reasons)))}]";

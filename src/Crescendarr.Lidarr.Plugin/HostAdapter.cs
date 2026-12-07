@@ -51,6 +51,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public bool Selective;
         public global::Crescendarr.Core.Identity.IdentityVerdict Identity;
         public HashSet<string> SelectiveQualified;
+
+        /// <summary>True when executability rests on the typed partial-set exception (missing catalog tracks only).</summary>
+        public bool Partial;
 #endif
         public MergePlan Plan;
 
@@ -93,18 +96,24 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         /// <summary>Stock's per-TRACK import specifications, evaluated one by one (typed evidence, never rejection text).</summary>
         private readonly IEnumerable<IImportDecisionEngineSpecification<LocalTrack>> _trackSpecifications;
+        private readonly IEnumerable<IImportDecisionEngineSpecification<LocalAlbumRelease>> _albumSpecifications;
+        private readonly NzbDrone.Core.MediaFiles.TrackImport.Identification.IIdentificationService _identification;
 #endif
 
         public HostAdapter(IDownloadClientFactory clients, IDiskScanService diskScan, IMakeImportDecision decisions, IAlbumService albums,
             IArtistService artists, IReleaseService releases, ITrackService tracks, ITrackRepository trackRepository,
             IMediaFileService mediaFiles, IExtraFileService<LyricFile> lyrics, Logger logger
 #if !CRESCENDARR_AUDIT_BUILD
-            , IEnumerable<IImportDecisionEngineSpecification<LocalTrack>> trackSpecifications
+            , IEnumerable<IImportDecisionEngineSpecification<LocalTrack>> trackSpecifications,
+            IEnumerable<IImportDecisionEngineSpecification<LocalAlbumRelease>> albumSpecifications,
+            NzbDrone.Core.MediaFiles.TrackImport.Identification.IIdentificationService identification
 #endif
             )
         {
 #if !CRESCENDARR_AUDIT_BUILD
             _trackSpecifications = trackSpecifications;
+            _albumSpecifications = albumSpecifications;
+            _identification = identification;
 #endif
             _clients = clients;
             _diskScan = diskScan;

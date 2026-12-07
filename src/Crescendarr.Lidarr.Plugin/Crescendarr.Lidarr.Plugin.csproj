@@ -14,6 +14,8 @@
     <DefineConstants Condition="'$(CrescendarrAddOnlyBuild)' == 'true'">$(DefineConstants);ADDONLY_BUILD</DefineConstants>
     <!-- Disposable-host test builds only: the selective Add-only path is compiled in nowhere else (never a released DLL). -->
     <DefineConstants Condition="'$(CrescendarrDisposableHostBuild)' == 'true'">$(DefineConstants);DISPOSABLE_HOST_BUILD</DefineConstants>
+    <!-- Selective Add-only IMPORT wiring: the Add-only release flavor and disposable builds (never the audit build). -->
+    <DefineConstants Condition="'$(CrescendarrAddOnlyBuild)' == 'true' or '$(CrescendarrDisposableHostBuild)' == 'true'">$(DefineConstants);SELECTIVE_IMPORT</DefineConstants>
   </PropertyGroup>
   <!-- Add-only build only: the published version identity (as the audit build), read by stock System > Plugins. -->
   <PropertyGroup Condition="'$(CrescendarrAddOnlyBuild)' == 'true'">

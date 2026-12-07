@@ -549,7 +549,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         continue;
                     }
 
+#if ADDONLY_BUILD
+                    // Functional selective Add-only: proposals come from identity-qualified, executable missing tracks only.
+                    var observation = _adapter.ObserveSelective(item, clientId, watch, null);
+#else
                     var observation = _adapter.Observe(item, clientId, watch);
+#endif
                     var current = new SourceIdentity(clientId, item.DownloadId, folder, ContentDigest(observation.IncomingSha));
                     var disposition = observation.Blocked != null ? "Blocked" : observation.Plan?.Disposition.ToString() ?? "Blocked";
                     var evaluation = DownloadRegistryPolicy.Evaluation(disposition, observation.Plan?.PlanId, observation.Blocked);
@@ -825,6 +830,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     ? "verified (embedded IDs + embedded title/number + length)" : "not verified";
                 return new ProposalFile(d.CandidateKey, Embedded(d.CandidateKey), target, tier, outcome);
             }).ToList();
+#if !CRESCENDARR_AUDIT_BUILD
+            // Selective: every OTHER downloaded file, with the identity reason it is not part of this proposal.
+            if (o.Identity != null)
+            {
+                var listed = files.Select(f => f.File).ToHashSet(StringComparer.Ordinal);
+                files.AddRange(o.Identity.Files.Where(f => !listed.Contains(f.Key)).OrderBy(f => f.Key, StringComparer.Ordinal).Select(f => new ProposalFile(f.Key, "-",
+                    f.TargetTrackId?.ToString() ?? "(none)", f.Outcome == global::Crescendarr.Core.Identity.IdentityOutcome.Excluded ? "not qualified" : "qualified",
+                    f.Outcome == global::Crescendarr.Core.Identity.IdentityOutcome.NotMissing ? "excluded: the target already has a file" : "excluded: " + string.Join(", ", f.Reasons))));
+            }
+#endif
             var upgrades = o.Plan.Decisions.Where(d => d.Action == MergeAction.Upgrade && o.ByCandidate.ContainsKey(d.CandidateKey))
                 .SelectMany(d => o.ByCandidate[d.CandidateKey].Item.Tracks).OrderBy(t => t.AbsoluteTrackNumber).ToList();
             var untouched = o.AlbumTracks.Where(t => t.TrackFileId > 0).OrderBy(t => t.AbsoluteTrackNumber).ToList();
@@ -886,7 +901,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             consumed.Add(code);
             Disk.WriteDurable(consumedPath, JsonSerializer.Serialize(consumed), replace: true);
 #if ADDONLY_BUILD
-            _commandQueue.Push(new CrescendarrImportCommand { DownloadId = match.DownloadId, PlanId = match.PlanId });
+            _commandQueue.Push(new CrescendarrImportCommand { DownloadId = match.DownloadId, PlanId = match.PlanId, Selective = true });
 #else
             _commandQueue.Push(new CrescendarrImportCommand { DownloadId = match.DownloadId, PlanId = match.PlanId, AddOnly = true });
 #endif

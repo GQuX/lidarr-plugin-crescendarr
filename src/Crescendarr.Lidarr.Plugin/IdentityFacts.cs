@@ -204,6 +204,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 executable = s.Blocked == null && s.Plan != null,
                 completenessBlocked = s.Blocked?.StartsWith("COMPLETENESS_BLOCKED", StringComparison.Ordinal) == true,
+                partialSet = s.Blocked == null && s.Partial,
                 blocked = s.Blocked,
                 planId = s.Blocked == null ? s.Plan?.PlanId : null,
                 albumDoubts = s.Identity?.AlbumDoubts,

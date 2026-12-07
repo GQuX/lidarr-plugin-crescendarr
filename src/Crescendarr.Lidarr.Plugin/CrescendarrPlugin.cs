@@ -50,7 +50,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// </summary>
         public bool AddOnly { get; set; }
 #endif
-#if DISPOSABLE_HOST_BUILD
+#if SELECTIVE_IMPORT
 
         /// <summary>Disposable hosts only: completeness-preserving SELECTIVE Add-only (identity-qualified missing tracks only).</summary>
         public bool Selective { get; set; }

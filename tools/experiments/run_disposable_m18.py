@@ -1145,8 +1145,11 @@ def lane_addonly_approval(lane: Lane) -> None:
             check(all(f["Outcome"].startswith("excluded") for f in rows.values() if f is not three[0]), "every other file is listed with its exclusion reason")
             md = (lane.data / "crescendarr-writer" / "proposals.md").read_text()
             check("| Source file | Embedded title | Target track | Identity | Outcome |" in md, "proposals.md carries the per-file table")
-        check(any(u.startswith("1 ") for u in proposals[0]["Untouched"]) and any(u.startswith("1 ") for u in proposals[0]["UpgradesExcluded"]),
-              "track 1 is listed as untouched, and its upgrade as excluded")
+        check(any(u.startswith("1 ") for u in proposals[0]["Untouched"]), "track 1 is listed as untouched")
+        if proposals[0].get("Files"):   # selective proposals: every other file is listed with its reason
+            check(any(f["Outcome"].startswith("excluded") and f["File"].startswith("01") for f in proposals[0]["Files"]), "track 1's file is listed as excluded (Add-only never replaces)")
+        else:
+            check(any(u.startswith("1 ") for u in proposals[0]["UpgradesExcluded"]), "track 1's upgrade is listed as excluded")
         code = proposals[0]["Code"]
         host.command({"name": "CheckHealth"})
         health = [h.get("message", "") for h in host.api("GET", "health")]

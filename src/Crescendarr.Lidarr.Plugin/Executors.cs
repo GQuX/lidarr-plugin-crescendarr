@@ -184,7 +184,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return;
             }
 
-#if DISPOSABLE_HOST_BUILD
+#if SELECTIVE_IMPORT
             var selective = message.Selective;
 #else
             const bool selective = false;
@@ -225,7 +225,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (match.Count != 1) throw new CommandFailedException("Approved download is not exactly one completed client item.");
             var (item, clientId, watch) = match[0];
 
-#if DISPOSABLE_HOST_BUILD
+#if SELECTIVE_IMPORT
             var observed = selective ? _adapter.ObserveSelective(item, clientId, watch, null) : _adapter.Observe(item, clientId, watch);
 #else
             var observed = _adapter.Observe(item, clientId, watch);
@@ -297,7 +297,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             // 2. Identical stock decisions on identical bytes, now pointing at the staged copies.
-#if DISPOSABLE_HOST_BUILD
+#if SELECTIVE_IMPORT
             var staged = selective ? _adapter.ObserveSelective(item, clientId, watch, staging, observed.Album) : _adapter.Observe(item, clientId, watch, staging);
 #else
             var staged = _adapter.Observe(item, clientId, watch, staging);
@@ -533,7 +533,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var storedMode = operation.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String ? mode.GetString() : null;
             context.AddOnly = storedMode is "add-only" or "add-only-selective";
             context.Selective = storedMode == "add-only-selective";
-#if DISPOSABLE_HOST_BUILD
+#if SELECTIVE_IMPORT
             var knownModes = new[] { "add-only", "full", "add-only-selective" };
 #else
             var knownModes = new[] { "add-only", "full" };   // a selective operation is recoverable only by a disposable build
@@ -573,7 +573,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private bool RefillAndDecide(OperationContext context, string downloadFolder, Dictionary<string, string?> candidates)
         {
             Disk.RequireConfined(context.Root, context.Staging, "staging folder");
-#if DISPOSABLE_HOST_BUILD
+#if SELECTIVE_IMPORT
             // Selective: only the additions whose tracks are STILL missing are re-staged and re-decided. An already imported
             // addition is a library file now; a re-staged copy of it would compete with that file (stock then approves nothing).
             if (context.Selective)
@@ -599,13 +599,25 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             context.StagedDecisionByTrack.Clear();
-#if DISPOSABLE_HOST_BUILD
+#if SELECTIVE_IMPORT
             // Selective: the SAME decision mode as approval (new-download, forced onto the monitored release, existing files
             // included, exactly the staged qualified files); existing-file decisions are never import candidates.
-            var decisions = context.Selective
-                ? _adapter.DecideSubset(context.Staging, candidates.Keys.ToHashSet(StringComparer.Ordinal), null, context.Artist, context.Album,
-                    _releases.GetReleasesByAlbum(context.Album.Id).Single(r => r.Monitored)).Where(d => !d.Item.ExistingFile).ToList()
-                : _adapter.Decide(context.Staging, null);
+            List<ImportDecision<LocalTrack>> decisions;
+            if (context.Selective)
+            {
+                // The SAME executability rule as approval (stock approval, or the typed partial-set exception), for exactly the
+                // pending staged files, each bound to its journaled target track.
+                var targets = context.Manifest.Binding.Additions.ToDictionary(a => Path.GetFileName(a.IncomingPath), a => (int?)a.TrackId, StringComparer.Ordinal);
+                var view = _adapter.ObservationFor(context.Album, context.Staging);
+                decisions = view.Blocked == null
+                    ? _adapter.ExecutableDecisions(view, context.Staging, candidates.Keys.ToHashSet(StringComparer.Ordinal), null, targets, out var why, out _) ?? new List<ImportDecision<LocalTrack>>()
+                    : new List<ImportDecision<LocalTrack>>();
+                if (decisions.Count == 0) CrescendarrGuard.Emit(_logger, "RECOVERY_REVIEW selective staged set is no longer executable: " + (view.Blocked ?? "see the executability rule"));
+            }
+            else
+            {
+                decisions = _adapter.Decide(context.Staging, null);
+            }
             foreach (var decision in decisions)
 #else
             foreach (var decision in _adapter.Decide(context.Staging, null))
@@ -1370,7 +1382,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var fresh = _tracks.GetTrack(trackId);
             if (fresh.TrackFileId != 0) return $"track {trackId} gained a file after approval (a stock import or rescan raced the operation)";
             if (IdentityStepProblem(context, fresh) is { } identity) return identity;
-#if DISPOSABLE_HOST_BUILD
+#if SELECTIVE_IMPORT
             if (context.Selective && SelectiveStepProblem(context) is { } selectiveProblem) return selectiveProblem;
 #endif
             return StockImported(context.DownloadId);
@@ -1391,7 +1403,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return problems.IsEmpty ? null : $"track {fresh.Id}: the file does not corroborate the track ({string.Join(",", problems)}); nothing is added";
         }
 
-#if DISPOSABLE_HOST_BUILD
+#if SELECTIVE_IMPORT
         /// <summary>
         /// Selective Add-only, immediately before every native add: the monitored release is still the bound one, and every
         /// other owned track's file is still present at its row's path with the row's size (completeness premise).
