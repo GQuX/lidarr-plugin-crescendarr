@@ -54,10 +54,23 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 var line = _adapter.Describe(observation);
                 var stem = Disk.Sha(System.Text.Encoding.UTF8.GetBytes(item.DownloadId))[..16];
                 Disk.WriteDurable(Path.Combine(plans, stem + ".txt"), line + "\n", replace: true);
+                // Selective diagnostics (READ-ONLY in every writer build): identity-qualified vs executable. Only disposable builds
+                // can import a selective proposal (DISPOSABLE_HOST_BUILD); here it is reported, never acted upon.
+                Observation selective = null;
+                try
+                {
+                    selective = _adapter.ObserveSelective(item, clientId, watch, null);
+                    CrescendarrGuard.Emit(_logger, "SELECTIVE_PLAN " + _adapter.DescribeSelective(selective));
+                }
+                catch (Exception error)
+                {
+                    CrescendarrGuard.Emit(_logger, $"SELECTIVE_PLAN_FAILED download=\"{item.DownloadId}\" {error.GetType().Name}: {error.Message}");
+                }
+
                 // Identity diagnostics (facts only; no eligibility change). A failure here never affects planning.
                 try
                 {
-                    var facts = IdentityFacts.Json(observation, newDownload => _adapter.DecideAgainst(observation.Folder, item, observation.Artist, observation.Album, observation.MonitoredRelease, newDownload));
+                    var facts = IdentityFacts.Json(observation, newDownload => _adapter.DecideAgainst(observation.Folder, item, observation.Artist, observation.Album, observation.MonitoredRelease, newDownload), selective);
                     Disk.WriteDurable(Path.Combine(plans, stem + ".facts.json"), facts + "\n", replace: true);
                 }
                 catch (Exception error)
@@ -84,6 +97,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         /// <summary>Guarded manual Add-only: persisted in operation.json ("mode") so that recovery keeps the restriction.</summary>
         public bool AddOnly;
+
+        /// <summary>Selective Add-only (disposable hosts only): mode "add-only-selective"; decisions are re-derived the same way.</summary>
+        public bool Selective;
         public string DownloadId;
         public string StorageProblem;
         public List<string> Salvaged = new List<string>();
@@ -168,10 +184,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return;
             }
 
-#if ADDONLY_BUILD
-            var outcome = RunImport(message.DownloadId, message.PlanId, addOnly: true);
+#if DISPOSABLE_HOST_BUILD
+            var selective = message.Selective;
 #else
-            var outcome = RunImport(message.DownloadId, message.PlanId, message.AddOnly);
+            const bool selective = false;
+#endif
+#if ADDONLY_BUILD
+            var outcome = RunImport(message.DownloadId, message.PlanId, addOnly: true, selective);
+#else
+            var outcome = RunImport(message.DownloadId, message.PlanId, message.AddOnly || selective, selective);
 #endif
             if (outcome != Completed && outcome != Refused) throw new CommandFailedException($"Crescendarr import ended {outcome}.");
         }
@@ -180,7 +201,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// The ONE import path (manual command and M20 automatic cycle): re-observes, requires the exact approved plan ID,
         /// and returns Completed, Refused, RequiresReview or OperatorApprovalRequired. Must run inside a disk-access command.
         /// </summary>
-        private string RunImport(string downloadId, string planId, bool addOnly = false)
+        private string RunImport(string downloadId, string planId, bool addOnly = false, bool selective = false)
         {
 #if ADDONLY_BUILD
             addOnly = true;
@@ -204,7 +225,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (match.Count != 1) throw new CommandFailedException("Approved download is not exactly one completed client item.");
             var (item, clientId, watch) = match[0];
 
+#if DISPOSABLE_HOST_BUILD
+            var observed = selective ? _adapter.ObserveSelective(item, clientId, watch, null) : _adapter.Observe(item, clientId, watch);
+#else
             var observed = _adapter.Observe(item, clientId, watch);
+#endif
             if (observed.Blocked != null || observed.Plan == null)
             {
                 return Refuse(downloadId, "blocked: " + observed.Blocked, observed);
@@ -272,7 +297,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             // 2. Identical stock decisions on identical bytes, now pointing at the staged copies.
+#if DISPOSABLE_HOST_BUILD
+            var staged = selective ? _adapter.ObserveSelective(item, clientId, watch, staging, observed.Album) : _adapter.Observe(item, clientId, watch, staging);
+#else
             var staged = _adapter.Observe(item, clientId, watch, staging);
+#endif
             if (staged.Blocked != null || staged.Plan?.PlanId != plan.PlanId)
                 throw new CommandFailedException($"Staged copies did not reproduce the approved plan ({staged.Blocked}).");
 
@@ -293,7 +322,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 Root = root, OperationId = operationId, OperationRoot = opRoot, Artist = staged.Artist, Album = staged.Album,
                 ArtistMbid = staged.Artist.Metadata.Value.ForeignArtistId, Staging = staging, LibraryIdentity = Disk.MountIdentity(staged.Artist.Path),
-                AddOnly = addOnly, DownloadId = item.DownloadId
+                AddOnly = addOnly, Selective = selective, DownloadId = item.DownloadId
             };
             var artistRoot = staged.Artist.Path.TrimEnd('/');
             var upgrades = new List<TrackBinding>();
@@ -353,7 +382,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             Disk.WriteDurable(Path.Combine(opRoot, "operation.json"), JsonSerializer.Serialize(new
             {
                 operationId, planId = plan.PlanId, downloadId = item.DownloadId, clientId, staging, downloadFolder = observed.Folder,
-                mode = addOnly ? "add-only" : "full",
+                mode = selective ? "add-only-selective" : addOnly ? "add-only" : "full",
                 candidates = observed.IncomingSha,
                 artistId = staged.Artist.Id, albumId = staged.Album.Id, artistMbid = staged.Artist.Metadata.Value.ForeignArtistId,
                 storage = new { library = Disk.MountIdentity(artistRoot), operations = Disk.MountIdentity(opRoot) },
@@ -501,8 +530,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             context.Artist = _artists.GetArtist(operation.GetProperty("artistId").GetInt32());
             context.ArtistMbid = operation.GetProperty("artistMbid").GetString();
             // Add-only survives restarts: the restriction is read from the operation record, never from a command parameter.
-            context.AddOnly = operation.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String && mode.GetString() == "add-only";
-            if (operation.TryGetProperty("mode", out var anyMode) && !(anyMode.ValueKind == JsonValueKind.String && anyMode.GetString() is "add-only" or "full"))
+            var storedMode = operation.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.String ? mode.GetString() : null;
+            context.AddOnly = storedMode is "add-only" or "add-only-selective";
+            context.Selective = storedMode == "add-only-selective";
+#if DISPOSABLE_HOST_BUILD
+            var knownModes = new[] { "add-only", "full", "add-only-selective" };
+#else
+            var knownModes = new[] { "add-only", "full" };   // a selective operation is recoverable only by a disposable build
+#endif
+            if (operation.TryGetProperty("mode", out _) && !knownModes.Contains(storedMode))
                 return RequiresReviewWithoutJournal(context, "operation record has an unknown mode");
             context.DownloadId = operation.TryGetProperty("downloadId", out var dl) && dl.ValueKind == JsonValueKind.String ? dl.GetString() : null;
 #if ADDONLY_BUILD
@@ -537,6 +573,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private bool RefillAndDecide(OperationContext context, string downloadFolder, Dictionary<string, string?> candidates)
         {
             Disk.RequireConfined(context.Root, context.Staging, "staging folder");
+#if DISPOSABLE_HOST_BUILD
+            // Selective: only the additions whose tracks are STILL missing are re-staged and re-decided. An already imported
+            // addition is a library file now; a re-staged copy of it would compete with that file (stock then approves nothing).
+            if (context.Selective)
+            {
+                var pending = context.Manifest.Binding.Additions.Where(a => _tracks.GetTrack(a.TrackId).TrackFileId == 0)
+                    .Select(a => Path.GetFileName(a.IncomingPath)).ToHashSet(StringComparer.Ordinal);
+                candidates = candidates.Where(c => pending.Contains(c.Key)).ToDictionary(c => c.Key, c => c.Value);
+            }
+#endif
             foreach (var (key, sha) in candidates)
             {
                 var staged = Path.Combine(context.Staging, key);
@@ -553,7 +599,17 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             context.StagedDecisionByTrack.Clear();
+#if DISPOSABLE_HOST_BUILD
+            // Selective: the SAME decision mode as approval (new-download, forced onto the monitored release, existing files
+            // included, exactly the staged qualified files); existing-file decisions are never import candidates.
+            var decisions = context.Selective
+                ? _adapter.DecideSubset(context.Staging, candidates.Keys.ToHashSet(StringComparer.Ordinal), null, context.Artist, context.Album,
+                    _releases.GetReleasesByAlbum(context.Album.Id).Single(r => r.Monitored)).Where(d => !d.Item.ExistingFile).ToList()
+                : _adapter.Decide(context.Staging, null);
+            foreach (var decision in decisions)
+#else
             foreach (var decision in _adapter.Decide(context.Staging, null))
+#endif
             {
                 if (decision.Item.Tracks?.Count == 1) context.StagedDecisionByTrack[decision.Item.Tracks[0].Id] = decision;
             }
@@ -1314,6 +1370,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var fresh = _tracks.GetTrack(trackId);
             if (fresh.TrackFileId != 0) return $"track {trackId} gained a file after approval (a stock import or rescan raced the operation)";
             if (IdentityStepProblem(context, fresh) is { } identity) return identity;
+#if DISPOSABLE_HOST_BUILD
+            if (context.Selective && SelectiveStepProblem(context) is { } selectiveProblem) return selectiveProblem;
+#endif
             return StockImported(context.DownloadId);
         }
 
@@ -1332,6 +1391,27 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return problems.IsEmpty ? null : $"track {fresh.Id}: the file does not corroborate the track ({string.Join(",", problems)}); nothing is added";
         }
 
+#if DISPOSABLE_HOST_BUILD
+        /// <summary>
+        /// Selective Add-only, immediately before every native add: the monitored release is still the bound one, and every
+        /// other owned track's file is still present at its row's path with the row's size (completeness premise).
+        /// </summary>
+        private string SelectiveStepProblem(OperationContext context)
+        {
+            var monitored = _releases.GetReleasesByAlbum(context.Album.Id).Where(r => r.Monitored).ToList();
+            if (monitored.Count != 1 || monitored[0].Id != context.Manifest.Binding.MonitoredReleaseId)
+                return "the monitored release changed after approval";
+            foreach (var track in _tracks.GetTracksByRelease(monitored[0].Id).Where(t => t.TrackFileId > 0))
+            {
+                var file = _mediaFiles.Get(track.TrackFileId);
+                if (file == null || Disk.Probe(file.Path) != Disk.PathState.File || new FileInfo(file.Path).Length != file.Size)
+                    return $"existing track {track.Id}'s file is missing or changed after approval (completeness premise broken)";
+            }
+
+            return null;
+        }
+
+#endif
         private string AddOnlySettingsProblem()
         {
             var settings = new List<string>();

@@ -37,6 +37,27 @@ foreach (var path in files)
 
     Count("downloads");
     Count("download:" + verdicts.DownloadVerdict);
+    // Schema 4: the WRITER's own selective proposal (identity-qualified vs executable), as computed on the host.
+    if (root.TryGetProperty("selective", out var sel) && sel.ValueKind == JsonValueKind.Object)
+    {
+        var selFiles = sel.GetProperty("files").EnumerateArray().ToList();
+        var qualified = selFiles.Count(f => f.GetProperty("outcome").GetString() == "Qualified");
+        var executable = sel.GetProperty("executable").GetBoolean();
+        var completeness = sel.GetProperty("completenessBlocked").GetBoolean();
+        var contested = sel.TryGetProperty("contested", out var ct) && ct.ValueKind == JsonValueKind.Array ? ct.GetArrayLength() : 0;
+        Count("writer:identityQualified", qualified);
+        Count("writer:executableAdditions", executable ? qualified : 0);
+        Count("writer:completenessBlockedAdditions", completeness ? qualified : 0);
+        Count("writer:excludedFiles", selFiles.Count(f => f.GetProperty("outcome").GetString() == "Excluded"));
+        Count("writer:contestedTargets", contested);
+        Console.WriteLine($"SELECTIVE folder=\"{Str(root, "folder")}\" executable={executable} completenessBlocked={completeness} qualified={qualified} " +
+                          $"excluded={selFiles.Count(f => f.GetProperty("outcome").GetString() == "Excluded")} contested={contested} blocked=\"{Str(sel, "blocked")}\"");
+        report.Append($"### Writer selective proposal: {(executable ? "EXECUTABLE" : completeness ? "COMPLETENESS-BLOCKED" : "not executable")}\n\n" +
+                      $"- Identity-qualified additions: {qualified}; executable additions: {(executable ? qualified : 0)}; completeness-blocked additions: {(completeness ? qualified : 0)}\n" +
+                      $"- Individually excluded files: {selFiles.Count(f => f.GetProperty("outcome").GetString() == "Excluded")}; contested target tracks: {contested}\n" +
+                      (Str(sel, "blocked").Length > 0 ? $"- Not executable because: {Str(sel, "blocked")}\n" : string.Empty) + "\n");
+
+    }
     var title = $"{Str(root, "folder")}";
     Console.WriteLine($"DOWNLOAD folder=\"{title}\" disposition={Str(root, "disposition")} edition={(root.GetProperty("editionMatches").GetBoolean() ? "monitored" : "other")} " +
                       $"source={verdicts.Source} verdict={verdicts.DownloadVerdict} reason=\"{verdicts.DownloadReason}\"");
@@ -76,8 +97,8 @@ public sealed record DownloadVerdicts(string Source, string DownloadVerdict, str
 /// <summary>
 /// The PROPOSED Add-only identity policy, evaluated on facts only (shadow). Layers on the unchanged M29 assessment:
 ///   P1 identification source: the monitored release only. A download that matches it without album-wide rejection is
-///      judged on stock's own decisions; otherwise on stock's Manual Import re-identification FORCED onto the monitored
-///      release (identification only: Manual Import never executes);
+///      judged on stock's own decisions; otherwise on stock's EXISTING-FILE identification (NewDownload=false) FORCED onto the
+///      monitored release (schema 2/3 diagnostics only; the writer's selective path uses NewDownload=true, see schema 4);
 ///   P2 any album-wide rejection stock still raises in the judged mode blocks the download;
 ///   I1 an addition needs POSITIVE stock approval of the judged decision (no rejection is ever classified away);
 ///   I2/I3 M29 Provisional checks on EMBEDDED values for every file (matching IDs never skip them); M29's album-level doubts
@@ -121,14 +142,16 @@ public static class Policy
             chosen = originals;
             source = "monitored";
         }
-        else if (root.TryGetProperty("manualImport", out var x) && x.ValueKind == JsonValueKind.Object && x.TryGetProperty("candidates", out var forced))
+        else if ((root.TryGetProperty("existingFileIdentification", out var x) || root.TryGetProperty("manualImport", out x)) &&
+                 x.ValueKind == JsonValueKind.Object && x.TryGetProperty("candidates", out var forced))
         {
+            // Schema 2/3 "manualImport" is EXISTING-FILE identification (NewDownload=false), not stock Manual Import.
             chosen = forced.EnumerateArray().ToList();
-            source = "manual-monitored";
+            source = "existing-file-monitored";
         }
         else
         {
-            return Blocked("none", "no stock Manual Import re-identification on the monitored release", originals);
+            return Blocked("none", "no forced re-identification on the monitored release", originals);
         }
 
         // P2.
@@ -173,7 +196,7 @@ public static class Policy
                 readable ? Opt(em, "title") : null, readable ? em.GetProperty("trackNumber").GetInt32() : 0, readable ? em.GetProperty("discNumber").GetInt32() : 0,
                 tags.GetProperty("durationMs").GetInt32(), readable ? Opt(em, "album") : null, readable ? (Opt(em, "albumArtist") ?? Opt(em, "artist")) : null);
 
-            if (!editionMatches && source == "manual-monitored" && candidateRelease is { } edition &&
+            if (!editionMatches && source == "existing-file-monitored" && candidateRelease is { } edition &&
                 ProvisionalIdentity.NormalizeTitle(embedded.AlbumTitle) == ProvisionalIdentity.NormalizeTitle(edition.GetProperty("title").GetString()))
             {
                 embedded = embedded with { AlbumTitle = release.AlbumTitle };
@@ -181,7 +204,7 @@ public static class Policy
             }
 
             // X2: exact catalog relationship only.
-            if (!editionMatches && source == "manual-monitored" && candidateRelease is { } sibling && mappedTrack is { } target &&
+            if (!editionMatches && source == "existing-file-monitored" && candidateRelease is { } sibling && mappedTrack is { } target &&
                 SameId(embedded.RecordingId, target.GetProperty("recordingId").GetString()) &&
                 SameId(embedded.ReleaseId, sibling.GetProperty("mbid").GetString()) &&
                 root.TryGetProperty("candidateReleaseAlbumId", out var siblingAlbum) && siblingAlbum.ValueKind == JsonValueKind.Number &&
@@ -284,7 +307,7 @@ public static class Policy
         if (unknown.Count > 0) reason.Add($"{unknown.Count} excluded file(s) with an unknown plausible-track set (schema 2): every track contested");
         var newDownloadRejections = originals.SelectMany(c => c.GetProperty("rejections").EnumerateArray()).Where(r => r.GetProperty("scope").GetString() == "album")
             .Select(r => r.GetProperty("text").GetString()).Distinct().ToList();
-        if (newDownloadRejections.Count > 0) reason.Add("new-download album rejection not raised in Manual Import mode: " + string.Join(" | ", newDownloadRejections));
+        if (newDownloadRejections.Count > 0) reason.Add("new-download album rejection not raised in existing-file identification: " + string.Join(" | ", newDownloadRejections));
         return new DownloadVerdicts(source, adds > 0 ? "ADDS_POSSIBLE" : "NOTHING_TO_ADD", string.Join("; ", reason), final);
     }
 

@@ -116,6 +116,20 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, evaluator: Path, base: Path) 
         check(all(not c["embedded"]["title"] for c in fname) and all(c["tags"]["title"] for c in fname),
               "filename-only titles: the facts separate the EMBEDDED title (absent) from stock's file-name fallback (present)")
         check(all(c.get("uniquenessWithoutIds") for c in by_case["full tags"]["candidates"]), "uniqueness is also reported without embedded IDs")
+        # Schema 4: the writer's own selective proposal (read-only): identity-qualified vs executable vs completeness-blocked.
+        def sel(name):
+            s = by_case[name].get("selective") or {}
+            q = sorted(f["key"][:2] for f in s.get("files", []) if f["outcome"] == "Qualified")
+            note(f"SELECTIVE case=\"{name}\" executable={s.get('executable')} completenessBlocked={s.get('completenessBlocked')} qualified={q} contested={s.get('contested')} blocked={str(s.get('blocked'))[:140]}")
+            return s, q
+        s, q = sel("untagged flac")
+        check(s.get("executable") is True and q == ["06", "07", "08", "09", "10"], "untagged: tracks 6-10 identity-qualified AND executable (library + staged complete the release)")
+        s, q = sel("incomplete")
+        check(s.get("executable") is False and s.get("completenessBlocked") is True and q == ["06", "07", "08"], "incomplete: 6-8 identity-qualified but COMPLETENESS-BLOCKED (9-10 stay missing)")
+        s, q = sel("wrong ids")
+        check("06" not in q and "07" not in q and s.get("executable") is False, "swapped IDs: 6 and 7 never qualify; the remaining set is not executable")
+        sel("deluxe tagged")
+        sel("duplicate recording")
         dup = by_case["duplicate recording"]
         check(dup["schema"] >= 3 and all("plausible" in c and "plausibleWithoutIds" in c for c in dup["candidates"]), "schema 3: every file lists the tracks it plausibly is (with and without IDs)")
         numberless = [c for c in dup["candidates"] if c["key"].startswith("04 ")][0]

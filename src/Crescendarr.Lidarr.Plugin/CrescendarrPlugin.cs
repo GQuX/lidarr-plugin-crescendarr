@@ -50,6 +50,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// </summary>
         public bool AddOnly { get; set; }
 #endif
+#if DISPOSABLE_HOST_BUILD
+
+        /// <summary>Disposable hosts only: completeness-preserving SELECTIVE Add-only (identity-qualified missing tracks only).</summary>
+        public bool Selective { get; set; }
+#endif
         public override bool RequiresDiskAccess => true;
         public override bool SendUpdatesToClient => true;
         public override bool UpdateScheduledTask => false;

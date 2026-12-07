@@ -81,7 +81,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          stamp="0.26.0-addonly-beta.3+$(git rev-parse --short=12 HEAD)"
+          stamp="0.26.0-addonly-beta.4+$(git rev-parse --short=12 HEAD)"
           python3 - "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "$stamp" <<'PY'
           import sys
           data = open(sys.argv[1], "rb").read()
@@ -89,10 +89,10 @@ jobs:
           assert stamp in data and b"+unknown" not in data, f"the DLL does not carry the informational version {sys.argv[2]}"
           print("ADDONLY_VERSION_STAMP", sys.argv[2])
           PY
-          python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.3 "${RUNNER_TEMP}/candidate"
-          python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.3 "${RUNNER_TEMP}/candidate-again"
-          cmp "${RUNNER_TEMP}/candidate/Crescendarr-v0.26.0-addonly-beta.3.net8.0.zip" "${RUNNER_TEMP}/candidate-again/Crescendarr-v0.26.0-addonly-beta.3.net8.0.zip"
-          if python3 tools/package_addonly.py "${RUNNER_TEMP}/writer/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.3 "${RUNNER_TEMP}/must-reject"; then
+          python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.4 "${RUNNER_TEMP}/candidate"
+          python3 tools/package_addonly.py "${RUNNER_TEMP}/addonly-a/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.4 "${RUNNER_TEMP}/candidate-again"
+          cmp "${RUNNER_TEMP}/candidate/Crescendarr-v0.26.0-addonly-beta.4.net8.0.zip" "${RUNNER_TEMP}/candidate-again/Crescendarr-v0.26.0-addonly-beta.4.net8.0.zip"
+          if python3 tools/package_addonly.py "${RUNNER_TEMP}/writer/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/addonly-scan.txt" 0.26.0-addonly-beta.4 "${RUNNER_TEMP}/must-reject"; then
             echo "the Add-only packager accepted the FULL writer" >&2; exit 1
           fi
           ( cd "${RUNNER_TEMP}/candidate" && sha256sum *.zip | tee -a "$GITHUB_STEP_SUMMARY" )
