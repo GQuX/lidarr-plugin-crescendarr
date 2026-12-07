@@ -31,11 +31,19 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
         /// <summary>
-        /// Typed per-track evidence for identity qualification: EVERY stock per-track import specification, evaluated one by one on
-        /// the file's stock identification, accepts. Album-level specifications (completeness, album distance) are deliberately
-        /// not part of IDENTITY: they decide EXECUTABILITY, where stock's positive overall approval is required.
+        /// Typed per-track IDENTITY evidence: stock's track-match specification (CloseTrackMatchSpecification, the per-track
+        /// distance check), evaluated on the file's stock identification. Operational specifications (quality upgrade, free
+        /// space, unpacking, file contents) are not identity: they, and every album-level specification, decide EXECUTABILITY,
+        /// where stock's positive approval (or the typed partial-set check of EVERY specification) is required. Fails closed
+        /// when the identity specification is not present.
         /// </summary>
-        private bool TrackSpecificationsAccept(LocalTrack local) => _trackSpecifications.All(s => s.IsSatisfiedBy(local, null).Accepted);
+        private bool TrackSpecificationsAccept(LocalTrack local)
+        {
+            var identity = _trackSpecifications.Where(s => IdentitySpecifications.Contains(s.GetType().Name)).ToList();
+            return identity.Count == IdentitySpecifications.Count && identity.All(s => s.IsSatisfiedBy(local, null).Accepted);
+        }
+
+        private static readonly HashSet<string> IdentitySpecifications = new(StringComparer.Ordinal) { "CloseTrackMatchSpecification" };
 
         /// <summary>
         /// The selective observation. With <paramref name="qualify"/> (the completed download): identity qualification over all
