@@ -1,0 +1,82 @@
+name: M31b-2 decoder isolation (pinned fpcalc, synthetic hostile inputs)
+
+# RESEARCH, M31b-2 Phase 4. (1) Runs the PINNED official x64 fpcalc under strace on synthetic, deliberately hostile local
+# inputs and fails if it opens any file besides its input, makes any socket/connect syscall or starts a process.
+# (2) Reads the FFmpeg build configuration embedded in all three pinned binaries (x64, arm64, arm) without executing
+# them and fails unless networking is disabled and only the file/pipe protocols exist. No real music, no AcoustID, no
+# third-party network endpoints (the URL fixture names a closed loopback port only).
+on:
+  pull_request:
+    paths:
+      - 'tools/experiments/fpcalc_decoder_isolation.py'
+      - 'tools/experiments/fpcalc_static_config.py'
+      - '.github/workflows/m31b2-decoder-isolation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RELEASE: https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079
+
+jobs:
+  traced-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Pinned x64 fpcalc, ffmpeg and strace (fixture generation and tracing only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --output "${RUNNER_TEMP}/lidarr.tar.gz" "$RELEASE/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
+          printf '%s  %s\n' fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc "${RUNNER_TEMP}/lidarr.tar.gz" | sha256sum --check
+          tar -xzf "${RUNNER_TEMP}/lidarr.tar.gz" -C "${RUNNER_TEMP}" Lidarr/fpcalc
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg strace >/dev/null
+      - name: Trace hostile inputs (fails on any extra file, socket or process)
+        shell: bash
+        run: |
+          python3 -I tools/experiments/fpcalc_decoder_isolation.py "${RUNNER_TEMP}/Lidarr/fpcalc" "${RUNNER_TEMP}/work" "${RUNNER_TEMP}/decoder.md" "${RUNNER_TEMP}/decoder.json"
+          cat "${RUNNER_TEMP}/decoder.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: m31b2-decoder-isolation
+          path: |
+            ${{ runner.temp }}/decoder.md
+            ${{ runner.temp }}/decoder.json
+          retention-days: 14
+
+  static-config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { asset: linux-core-x64, tarball: fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc }
+          - { asset: linux-core-arm64, tarball: 52cbf5468cc3ee11149891e5a43333ebfd62591989a3226795067736bf93fb97 }
+          - { asset: linux-core-arm, tarball: bd2984ea575945c537eac74669bce03517cc93c2332716b57ddee7ffe0c77177 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Embedded FFmpeg configuration of the ${{ matrix.asset }} fpcalc (not executed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --output "${RUNNER_TEMP}/lidarr.tar.gz" "$RELEASE/Lidarr.master.3.1.6.5079.${{ matrix.asset }}.tar.gz"
+          printf '%s  %s\n' "${{ matrix.tarball }}" "${RUNNER_TEMP}/lidarr.tar.gz" | sha256sum --check
+          tar -xzf "${RUNNER_TEMP}/lidarr.tar.gz" -C "${RUNNER_TEMP}" Lidarr/fpcalc
+          python3 tools/experiments/fpcalc_static_config.py "${RUNNER_TEMP}/Lidarr/fpcalc" "${{ matrix.asset }}" | tee "${RUNNER_TEMP}/config.json"
+          python3 - "${RUNNER_TEMP}/config.json" <<'PY'
+          import json, sys
+          c = json.load(open(sys.argv[1]))
+          assert c["configFound"], "no embedded configuration"
+          assert c["networkDisabled"], "FFmpeg networking is ENABLED in this fpcalc"
+          assert c["allProtocolsDisabledThenAllowlisted"] and c["protocols"] == ["file", "pipe"], c["protocols"]
+          assert c["allDemuxersDisabledThenAllowlisted"], "demuxers are not allow-listed"
+          print("STATIC_CONFIG_OK", c["label"], c["sha256"][:16], len(c["demuxers"]), "demuxers")
+          PY
