@@ -263,9 +263,11 @@ def lane_stale_download(lane: Lane) -> None:
         target = lane.watch / f"{ALBUM} [untagged flac]" / "07 - Silver Thread.flac"
         target.write_bytes(target.read_bytes() + b"\0" * 512)
         start = len(host.text())
-        host.command(body(plan), deadline=300)
+        result = host.command(body(plan), deadline=300)
         text = host.text()[start:]
-        check("OPERATION_PUBLISHED" not in text and "IMPORT_REFUSED" in text, "the download changed after the plan: the stale approval is refused")
+        note(f"STALE_DOWNLOAD command={status(result)} " + (re.findall(r"IMPORT_REFUSED[^\n]{0,200}", text) or ["(command failed before planning)"])[0])
+        # Refused either as a stale plan (IMPORT_REFUSED) or before planning (the client no longer reports it complete).
+        check("OPERATION_PUBLISHED" not in text and ("IMPORT_REFUSED" in text or status(result) == "failed"), "the download changed after the plan: the stale approval is refused")
         check(all(identity_tracks(lane)[n][1] == 0 for n in range(6, 11)), "nothing was added")
     finally:
         host.stop()

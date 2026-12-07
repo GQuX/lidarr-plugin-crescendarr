@@ -322,7 +322,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             {
                 Root = root, OperationId = operationId, OperationRoot = opRoot, Artist = staged.Artist, Album = staged.Album,
                 ArtistMbid = staged.Artist.Metadata.Value.ForeignArtistId, Staging = staging, LibraryIdentity = Disk.MountIdentity(staged.Artist.Path),
-                AddOnly = addOnly, DownloadId = item.DownloadId
+                AddOnly = addOnly, Selective = selective, DownloadId = item.DownloadId
             };
             var artistRoot = staged.Artist.Path.TrimEnd('/');
             var upgrades = new List<TrackBinding>();
@@ -573,6 +573,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private bool RefillAndDecide(OperationContext context, string downloadFolder, Dictionary<string, string?> candidates)
         {
             Disk.RequireConfined(context.Root, context.Staging, "staging folder");
+#if DISPOSABLE_HOST_BUILD
+            // Selective: only the additions whose tracks are STILL missing are re-staged and re-decided. An already imported
+            // addition is a library file now; a re-staged copy of it would compete with that file (stock then approves nothing).
+            if (context.Selective)
+            {
+                var pending = context.Manifest.Binding.Additions.Where(a => _tracks.GetTrack(a.TrackId).TrackFileId == 0)
+                    .Select(a => Path.GetFileName(a.IncomingPath)).ToHashSet(StringComparer.Ordinal);
+                candidates = candidates.Where(c => pending.Contains(c.Key)).ToDictionary(c => c.Key, c => c.Value);
+            }
+#endif
             foreach (var (key, sha) in candidates)
             {
                 var staged = Path.Combine(context.Staging, key);
