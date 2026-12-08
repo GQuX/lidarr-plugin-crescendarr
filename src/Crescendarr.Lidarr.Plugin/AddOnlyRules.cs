@@ -170,8 +170,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public sealed record ApprovalStep(string? Target, ApprovalVerdict? Verdict, bool WriteStatus, List<string>? WriteConsumed, bool WriteLedger, bool Sticky, bool Reset);
 
         /// <summary>
-        /// One cycle. Empty field: nothing on a first installation; once established, an earlier refusal (or a lost status) is
-        /// replaced by None. A typed code establishes the ledger first. A missing or unreadable used-code list refuses every
+        /// One cycle. Empty field: establishes the state on a first installation (automatically, no manual files); otherwise an
+        /// earlier refusal (or a lost status) is replaced by None. A code present before the field was ever seen empty is refused. A missing or unreadable used-code list refuses every
         /// code; it is re-established only by <see cref="ResetUsedCodes"/> typed into a field a cycle observed EMPTY (status
         /// None), so a value left in the field can never reset it again later. Otherwise <see cref="Settle"/> decides.
         /// </summary>
@@ -180,9 +180,19 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             code = (code ?? string.Empty).Trim().ToUpperInvariant();
             if (code.Length == 0)
             {
-                if (!state.Established) return new ApprovalStep(null, null, false, null, false, false, false);   // first installation: nothing written
+                // The first cycle that sees the field EMPTY establishes the approval state automatically (ledger, None, empty
+                // used-code list): from then on, any code in the field was typed after Crescendarr saw it empty.
                 var none = new ApprovalVerdict(string.Empty, VerdictNone, string.Empty, null);
-                return new ApprovalStep(null, none, state.Previous != none, null, true, false, false);
+                return new ApprovalStep(null, none, state.Previous != none, state.Established ? null : new List<string>(), true, false, false);
+            }
+
+            if (!state.Established)
+            {
+                // A code already in the field before Crescendarr ever saw it empty (e.g. left over from a version that kept no
+                // approval state) is never acted on: refused, sticky, until the owner clears the field and types a code afresh.
+                var leftover = new ApprovalVerdict(code, VerdictRefused, "this code was already in the field before Crescendarr first saw the approval field empty " +
+                    "(it may be left over from an earlier version); clear the field, wait for the next cycle, then type the code currently shown", null);
+                return new ApprovalStep(null, leftover, true, new List<string>(), true, false, false);
             }
 
             if (state.ConsumedProblem != null)
@@ -198,9 +208,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             var (target, verdict, sticky) = Settle(code, state.Previous, shownBefore, current, state.Consumed);
-            // Establishing the ledger also creates the (empty) used-code list, so from now on a MISSING list always means a lost one.
-            var consumed = target != null ? state.Consumed.Append(code).ToList() : state.Established ? null : new List<string>();
-            return new ApprovalStep(target, verdict, verdict != state.Previous || !state.Established, consumed, true, sticky, false);
+            return new ApprovalStep(target, verdict, verdict != state.Previous, target == null ? null : state.Consumed.Append(code).ToList(), true, sticky, false);
         }
     }
 

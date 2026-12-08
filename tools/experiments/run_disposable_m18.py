@@ -1428,11 +1428,6 @@ def lane_addonly_stale_approval(lane: Lane) -> None:
     host = lane.boot()
     try:
         check("WRITER_BUILD_READY flavor=\"guarded manual Add-only\"" in host.text(), "the daemon runs the Add-only BUILD")
-        ready_plan(lane, host)
-        addonly_settings(host)
-        writer_connect(host, 1)
-        library = lane.library
-        before = files_state(library)
         writer_state = lane.data / "crescendarr-writer"
 
         def cycle(reason: str) -> str:
@@ -1443,6 +1438,24 @@ def lane_addonly_stale_approval(lane: Lane) -> None:
         def health() -> list[str]:
             host.command({"name": "CheckHealth"})
             return [h.get("message", "") for h in host.api("GET", "health")]
+
+        # A code already in the field when Add-only is first enabled (as left over from beta 1, which kept no approval
+        # state) is refused. The mode and the code are saved in ONE settings update, so no cycle can see the field empty first.
+        addonly_settings(host)
+        clients = [c["id"] for c in host.api("GET", "downloadclient") if c.get("name", "").startswith("Crescendarr Synthetic")]
+        writer_connect(host, 1, "ABC123", extra={"enableAddOnly": True, "libraryRoot": str(lane.library), "dataRoot": str(lane.root),
+                                                  "observedClients": clients, "allowedDownloadFolders": str(m17.downloads_dir(lane.base))})
+        check(not (writer_state / "approval-ledger.json").exists(), "no approval state exists before the first cycle")
+        text = cycle("stale-0-leftover-code")
+        note("STALE_LEFTOVER " + " | ".join(re.findall(r"APPROVAL_[A-Z_]+[^\n]*", text))[:300])
+        check("APPROVAL_CODE_STALE code=ABC123" in text and "before Crescendarr first saw the approval field empty" in text, "a code present before the field was ever seen empty is refused")
+        check(json.loads((writer_state / "approval-status.json").read_text())["Verdict"] == "Refused", "the leftover refusal is recorded")
+
+        ready_plan(lane, host)
+        addonly_settings(host)
+        writer_connect(host, 1)
+        library = lane.library
+        before = files_state(library)
 
         cycle("stale-1-ready")
         proposals = json.loads((writer_state / "proposals.json").read_text())
