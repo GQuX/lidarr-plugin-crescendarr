@@ -179,15 +179,31 @@ internal static class AddOnlyRulesSpecs
         var shown = new[] { a };
         var none = Array.Empty<ShownCode>();
 
-        // First installation, approval field empty: works with no files and creates none (any number of cycles/restarts).
+        // First installation, approval field empty: no manual files; the first cycle establishes the state automatically.
         var fresh = new Store();
-        for (var i = 0; i < 3; i++) Check(fresh.Cycle("", shown).Target == null && fresh.Empty, "first installation, empty field: nothing required, nothing written");
-        Check(!fresh.Load().Established && fresh.Load().ConsumedProblem == null && fresh.Load().Previous == null, "first installation is not 'established'");
+        Check(fresh.Empty && !fresh.Load().Established && fresh.Load().ConsumedProblem == null && fresh.Load().Previous == null, "a clean installation has no files and is not 'established'");
+        for (var i = 0; i < 3; i++) Check(fresh.Cycle("", shown).Target == null, "first installation, empty field: nothing approved");
+        Check(fresh.LedgerAppData != null && fresh.LedgerRoot != null && fresh.Consumed == "[]" && fresh.Load().Previous!.Verdict == AddOnlyRules.VerdictNone,
+            "the first empty-field cycle established the state (both ledger copies, None, an empty used-code list)");
 
-        // First installation, first code: the ledger is established (both copies) before anything else; the code is accepted.
+        // A code already in the field before Crescendarr ever saw it empty (left over from beta 1, which kept no approval state)
+        // is never acted on, across restarts, even when its proposal is shown and current in consecutive cycles.
+        var leftover = new Store();
+        for (var i = 0; i < 3; i++)
+        {
+            var step = leftover.Cycle("ABC123", shown);
+            Check(step.Target == null && step.Verdict!.Verdict == AddOnlyRules.VerdictRefused, $"cycle {i}: a leftover code is refused");
+        }
+
+        Check(leftover.Load().Previous!.Reason.Contains("before Crescendarr first saw the approval field empty", StringComparison.Ordinal), "the refusal names why");
+        Check(leftover.Cycle("", shown).Verdict!.Verdict == AddOnlyRules.VerdictNone && leftover.Cycle("ABC123", shown).Target == "plan:plan-a",
+            "fresh owner action (clear, one cycle, type the shown code) approves");
+
+        // First installation, normal flow: the field is empty first, then the shown code is accepted.
         var s = new Store();
+        s.Cycle("", shown);
         var first = s.Cycle("abc123", shown);
-        Check(first.Target == "plan:plan-a" && s.LedgerAppData != null && s.LedgerRoot != null && s.Consumed!.Contains("ABC123"), "the first code is accepted on a clean installation and establishes the ledger");
+        Check(first.Target == "plan:plan-a" && s.LedgerAppData != null && s.LedgerRoot != null && s.Consumed!.Contains("ABC123"), "after an empty-field cycle, the first code is accepted");
 
         // Missing used-code list after a successful approval: the consumed code must not become usable again, across restarts.
         s.Consumed = null;
@@ -222,6 +238,7 @@ internal static class AddOnlyRulesSpecs
 
         // Unreadable state during restarts.
         var u = new Store();
+        u.Cycle("", shown);
         u.Cycle("ABC123", shown);
         u.ConsumedUnreadable = true;
         Check(u.Cycle("ABC123", shown).Target == null && u.Load().ConsumedProblem!.Contains("could not be read", StringComparison.Ordinal), "an unreadable used-code list refuses every code");
@@ -232,12 +249,14 @@ internal static class AddOnlyRulesSpecs
         // Losing the whole AppData approval folder (status, list and its ledger copy): the data-root ledger copy still says
         // history exists, so nothing is treated as a first installation; the AppData copy is restored on the next cycle.
         var l = new Store();
-        l.Cycle("ABC123", shown);
+        l.Cycle("", shown);
+        Check(l.Cycle("ABC123", shown).Target != null, "accepted");
         l.LedgerAppData = null; l.Status = null; l.Consumed = null;
         Check(l.Load().Established && l.Load().ConsumedProblem != null, "one surviving ledger copy keeps the state established");
         Check(l.Cycle("ABC123", shown).Target == null && l.LedgerAppData != null, "the consumed code stays refused; the missing ledger copy is mirrored back");
         var m = new Store();
-        m.Cycle("ABC123", shown);
+        m.Cycle("", shown);
+        Check(m.Cycle("ABC123", shown).Target != null, "accepted");
         m.LedgerRoot = null; m.Consumed = null;
         Check(m.Cycle("ABC123", shown).Target == null && m.LedgerRoot != null, "the same with the data-root copy lost (e.g. a replaced data root)");
     }
