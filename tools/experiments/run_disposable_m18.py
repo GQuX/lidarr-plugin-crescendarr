@@ -126,7 +126,11 @@ class Lane:
         note(f"TEST_SQL {statement} {params}")
 
 
-def prepare(bin_dir: Path, plugin: Path, seeder: Path, base: Path, fixture: str) -> Lane:
+def prepare(bin_dir: Path, plugin: Path, seeder: Path, base: Path, fixture: str, fingerprinting: str = "never") -> Lane:
+    """fingerprinting: stock's Allow Fingerprinting ("never", "newFiles", "allFiles"). The runtime bundles fpcalc, so with
+    fingerprinting allowed stock calls the AcoustID web service, which has no entry for synthetic audio: stock then never has
+    acoustic evidence, and Crescendarr (correctly) refuses every set for which stock asks for it. Lanes that test other
+    properties pin "never" (deterministic, no network); lanes that test that refusal pass the production value."""
     data, home = base / "config", base / "home"
     library = m17.library_dir(base)
     for d in (data, home, library, m17.downloads_dir(base) / "nzb", m17.downloads_dir(base) / "watch", base / "recycle", base / "faults"):
@@ -137,6 +141,11 @@ def prepare(bin_dir: Path, plugin: Path, seeder: Path, base: Path, fixture: str)
     boot0.start("")
     try:
         seed = configure_and_seed(boot0, base, fixture)
+        media = boot0.api("GET", "config/mediamanagement")
+        media["allowFingerprinting"] = fingerprinting
+        boot0.api("PUT", f"config/mediamanagement/{media['id']}", media)
+        check(boot0.api("GET", "config/mediamanagement")["allowFingerprinting"] == fingerprinting, f"Allow Fingerprinting is {fingerprinting}")
+        note(f"ALLOW_FINGERPRINTING {fingerprinting}")
     finally:
         boot0.stop()
     shutil.rmtree(seeder_dir)
@@ -1391,6 +1400,17 @@ def lane_addonly_sibling_root(lane: Lane) -> None:
         host.stop()
 
 
+AUDIO = {".mp2", ".mp3", ".m4a", ".m4b", ".m4p", ".ogg", ".oga", ".opus", ".wma", ".wav", ".wv", ".flac", ".ape", ".aif", ".aiff", ".aifc"}
+
+
+def source_digest(folder: Path) -> str:
+    """The registry's source identity, recomputed independently: EVERY audio file in the download (stock's audio
+    extensions, all subfolders) by relative path and SHA-256, whether or not stock can parse, match or import it."""
+    import hashlib
+    rows = sorted((p.relative_to(folder).as_posix(), sha(p)) for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO)
+    return hashlib.sha256(chr(10).join(f"{k}:{v}" for k, v in rows).encode("utf-8")).hexdigest()
+
+
 def registry_record(lane: Lane) -> dict:
     records = sorted((lane.root / "crescendarr" / "downloads").glob("*.json"))
     check(len(records) == 1, f"exactly one download registry record ({len(records)})")
@@ -1430,6 +1450,8 @@ def lane_addonly_stale_approval(lane: Lane) -> None:
         code = proposals[0]["Code"]
         first = registry_record(lane)
         check(first["state"] == "AwaitingApproval" and first["inventoryDigest"], "cycle 1: AwaitingApproval, with a source digest")
+        download = lane.watch / GOOD
+        check(first["inventoryDigest"] == source_digest(download), "the source digest covers every audio file of the download (recomputed independently)")
         incoming = sorted(lane.incoming)
         note(f"STALE_CYCLE1 state={first['state']} digest={first['inventoryDigest'][:12]} files={len(incoming)} code={code}")
 
@@ -1490,6 +1512,24 @@ def lane_addonly_stale_approval(lane: Lane) -> None:
         note(f"STALE_AFTER_IMPORT state={done['state']} reason={done['reason']!r}")
         check(done["state"] == "Imported" and done["inventoryDigest"] == first["inventoryDigest"], "the completed import is recorded for the same source (Imported)")
         check(not any("need review in the download registry" in m for m in health()), "no identity-conflict review after a selective import")
+
+        # Source completeness: an audio file stock cannot parse or match still changes the source identity.
+        (download / "99 - unparsable.flac").write_bytes(b"not audio " * 4096)
+        cycle("stale-8-unparsable-added")
+        changed = registry_record(lane)
+        note(f"STALE_UNPARSABLE state={changed['state']} reason={changed['reason']!r} digest={changed['inventoryDigest'][:12]}")
+        check(changed["inventoryDigest"] == source_digest(download) and changed["inventoryDigest"] != first["inventoryDigest"],
+              "an unparsable, unmatched audio file is part of the source digest")
+        check(changed["state"] == "IdentityConflict", "an imported download whose audio changed goes to review (never re-planned silently)")
+
+        # A refusal stays visible when another warning (the registry review) takes priority.
+        writer_connect(host, 1, "ABCDEF" if code != "ABCDEF" else "123456")
+        text = cycle("stale-9-refused-under-review")
+        check("APPROVAL_CODE_STALE" in text, "the stale code is refused explicitly")
+        messages = [m for m in health() if "Crescendarr" in m]
+        note(f"STALE_PRIORITY {[m[:400] for m in messages]}")
+        check(any("was NOT accepted" in m and "need review in the download registry" in m for m in messages),
+              "the refusal is shown together with the higher-priority registry review warning")
         note("ADDONLY_STALE_APPROVAL_LANE_COMPLETE")
     finally:
         host.stop()

@@ -76,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [add, partial, partial-interrupt, cross-edition, interrupt, integrity, race, config, stale-download]
+        lane: [add, partial, partial-fingerprint-gap, partial-interrupt, cross-edition, interrupt, integrity, race, config, stale-download]
     steps:
       - uses: actions/checkout@v5
         with:

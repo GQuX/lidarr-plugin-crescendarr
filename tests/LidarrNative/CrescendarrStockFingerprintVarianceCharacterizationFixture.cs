@@ -33,11 +33,11 @@ namespace NzbDrone.Core.Test.MediaFiles
     [TestFixture]
     public class CrescendarrStockFingerprintVarianceCharacterizationFixture : DbTest
     {
-        // The reported shape: a 13-track monitored release, 11 tracks owned, ONE missing track downloaded (track 8), one
-        // track still missing (13), so the typed partial-set exception applies and CloseAlbumMatch decides executability.
-        private const int TrackCount = 13;
+        // Two shapes. PARTIAL: a 13-track release, 11 owned, track 8 downloaded, track 13 still missing (the typed partial-set
+        // exception; a missing catalog track alone makes stock fingerprint). COMPLETING (the reported album's shape): a 12-track
+        // release, 11 owned, the ONE missing track 8 downloaded; stock fingerprints only when the match is otherwise imperfect.
         private const int Added = 8;
-        private const int StillMissing = 13;
+        private const string OtherReleaseMbid = "5b0e6c0e-55b4-4c36-a6ac-0a3d3c3f1d04";
         private const string ArtistMbid = "5b0e6c0e-55b4-4c36-a6ac-0a3d3c3f1d01";
         private const string AlbumMbid = "5b0e6c0e-55b4-4c36-a6ac-0a3d3c3f1d02";
         private const string ReleaseMbid = "5b0e6c0e-55b4-4c36-a6ac-0a3d3c3f1d03";
@@ -49,6 +49,9 @@ namespace NzbDrone.Core.Test.MediaFiles
         private Dictionary<int, Track> _tracks;
         private Dictionary<string, ParsedTrackInfo> _ownedTags;
         private string _downloadPath;
+        private int _trackCount;
+        private int? _stillMissing;
+        private bool _remasterTaggedLibrary;
 
         [SetUp]
         public void SetUp()
@@ -69,13 +72,15 @@ namespace NzbDrone.Core.Test.MediaFiles
 
             // Augmentation only fills gaps from file and folder names; every synthetic tag is complete, so it is a no-op.
             Mocker.GetMock<IAugmentingService>();
-
-            SeedLibrary();
-            Mocker.GetMock<IAudioTagService>().Setup(x => x.ReadTags(It.IsAny<string>())).Returns<string>(path => Copy(_ownedTags[path]));
         }
 
-        private void SeedLibrary()
+        /// <param name="remasterTaggedLibrary">The OWNED files carry another release's MBID and a remaster year (a library
+        /// imported from a different pressing): the album match is imperfect but still accepted (distance in (0.15, 0.20]).</param>
+        private void SeedLibrary(int trackCount, int? stillMissing, bool remasterTaggedLibrary = false)
         {
+            _trackCount = trackCount;
+            _stillMissing = stillMissing;
+            _remasterTaggedLibrary = remasterTaggedLibrary;
             _metadata = Builder<ArtistMetadata>.CreateNew()
                 .With(x => x.Id = 0)
                 .With(x => x.Name = "Crescendarr Synthetic Band")
@@ -129,7 +134,7 @@ namespace NzbDrone.Core.Test.MediaFiles
                 .With(x => x.OldForeignReleaseIds = new List<string>())
                 .With(x => x.ReleaseDate = released)
                 .With(x => x.Media = new List<Medium> { new Medium { Number = 1, Name = "", Format = "CD" } })
-                .With(x => x.TrackCount = TrackCount)
+                .With(x => x.TrackCount = _trackCount)
                 .With(x => x.Monitored = true)
                 .Build();
             Db.Insert(release);
@@ -137,9 +142,9 @@ namespace NzbDrone.Core.Test.MediaFiles
 
             _tracks = new Dictionary<int, Track>();
             _ownedTags = new Dictionary<string, ParsedTrackInfo>(StringComparer.Ordinal);
-            for (var n = 1; n <= TrackCount; n++)
+            for (var n = 1; n <= _trackCount; n++)
             {
-                var owned = n != Added && n != StillMissing;
+                var owned = n != Added && n != _stillMissing;
                 var fileId = 0;
                 if (owned)
                 {
@@ -177,9 +182,18 @@ namespace NzbDrone.Core.Test.MediaFiles
                 _tracks[n] = track;
                 if (owned)
                 {
-                    _ownedTags[Path.Combine(_artist.Path, _album.Title, $"{n:00} - Synthetic Song {n}.flac")] = Tags(n);
+                    var tags = Tags(n);
+                    if (_remasterTaggedLibrary)
+                    {
+                        tags.ReleaseMBId = OtherReleaseMbid;
+                        tags.Year = 2022;
+                    }
+
+                    _ownedTags[Path.Combine(_artist.Path, _album.Title, $"{n:00} - Synthetic Song {n}.flac")] = tags;
                 }
             }
+
+            Mocker.GetMock<IAudioTagService>().Setup(x => x.ReadTags(It.IsAny<string>())).Returns<string>(path => Copy(_ownedTags[path]));
 
             _downloadPath = Path.Combine(root, "downloads", "complete", "synthetic-release", $"{Added:00} - Synthetic Song {Added}.flac");
         }
@@ -281,13 +295,14 @@ namespace NzbDrone.Core.Test.MediaFiles
         public void without_fingerprinting_stock_identification_is_deterministic_across_cycles()
         {
             // Release selection, existing-file inclusion, track mapping and distance: five cycles, one answer.
+            SeedLibrary(13, 13);
             GivenFingerprinting(AllowFingerprinting.Never, answered: true);
             var spec = Mocker.Resolve<CloseAlbumMatchSpecification>();
             var first = Cycle();
             TestContext.WriteLine("NEVER_CYCLE " + Fingerprint(first));
             Assert.That(first.AlbumRelease.Id, Is.EqualTo(_releaseId), "the forced monitored release is the only candidate");
-            Assert.That(first.ExistingTracks, Has.Count.EqualTo(TrackCount - 2), "all 11 owned files are included (IncludeExisting)");
-            Assert.That(first.TrackMapping.MBExtra.Select(t => t.AbsoluteTrackNumber), Is.EqualTo(new[] { StillMissing }), "exactly the still-missing track is missing");
+            Assert.That(first.ExistingTracks, Has.Count.EqualTo(11), "all 11 owned files are included (IncludeExisting)");
+            Assert.That(first.TrackMapping.MBExtra.Select(t => t.AbsoluteTrackNumber), Is.EqualTo(new[] { 13 }), "exactly the still-missing track is missing");
             Assert.That(spec.IsSatisfiedBy(first, null).Accepted, Is.True);
             for (var i = 0; i < 4; i++)
             {
@@ -299,25 +314,62 @@ namespace NzbDrone.Core.Test.MediaFiles
             Mocker.GetMock<IFingerprintingService>().Verify(x => x.Lookup(It.IsAny<List<LocalTrack>>(), It.IsAny<double>()), Times.Never());
         }
 
-        [Test]
-        public void stock_fingerprint_outcome_alone_flips_close_album_match_between_cycles()
+        [TestCase(AllowFingerprinting.NewFiles)]
+        [TestCase(AllowFingerprinting.AllFiles)]   // the production setting
+        public void partial_set_stock_fingerprint_outcome_alone_flips_close_album_match(AllowFingerprinting allow)
+        {
+            SeedLibrary(13, 13);
+            AssertFlip(allow, "PARTIAL");
+        }
+
+        [TestCase(AllowFingerprinting.NewFiles)]
+        [TestCase(AllowFingerprinting.AllFiles)]
+        public void completing_set_with_clean_tags_is_never_fingerprinted_and_stable(AllowFingerprinting allow)
+        {
+            // 12 tracks, 11 owned, the one missing track downloaded, every tag clean: stock's ShouldFingerprint is false, so
+            // the verdict cannot depend on AcoustID. A production flip in this shape requires an imperfect match.
+            SeedLibrary(12, null);
+            var spec = Mocker.Resolve<CloseAlbumMatchSpecification>();
+            GivenFingerprinting(allow, answered: false);
+            var failed = Cycle();
+            GivenFingerprinting(allow, answered: true);
+            var answered = Cycle();
+            TestContext.WriteLine($"COMPLETING_CLEAN_{allow} " + Fingerprint(answered));
+            Mocker.GetMock<IFingerprintingService>().Verify(x => x.Lookup(It.IsAny<List<LocalTrack>>(), It.IsAny<double>()), Times.Never(), "a clean complete match is not fingerprinted");
+            Assert.That(answered.TrackMapping.MBExtra, Is.Empty);
+            Assert.That(Fingerprint(answered), Is.EqualTo(Fingerprint(failed)));
+            Assert.That(spec.IsSatisfiedBy(failed, null).Accepted && spec.IsSatisfiedBy(answered, null).Accepted, Is.True);
+        }
+
+        [TestCase(AllowFingerprinting.NewFiles)]
+        [TestCase(AllowFingerprinting.AllFiles)]
+        public void completing_set_with_an_imperfect_library_match_flips_on_the_fingerprint_outcome(AllowFingerprinting allow)
+        {
+            // The reported album's shape, with owned files tagged from another pressing (release MBID, remaster year): the
+            // match is accepted but above stock's 0.15 fingerprint trigger, so the lookup outcome decides the verdict.
+            SeedLibrary(12, null, remasterTaggedLibrary: true);
+            AssertFlip(allow, "COMPLETING_IMPERFECT");
+        }
+
+        private void AssertFlip(AllowFingerprinting allow, string label)
         {
             var spec = Mocker.Resolve<CloseAlbumMatchSpecification>();
 
-            // Cycle 1: stock decides to fingerprint (a catalog track is missing: ShouldFingerprint), the lookup fails.
-            GivenFingerprinting(AllowFingerprinting.NewFiles, answered: false);
+            // Cycle 1: stock decides to fingerprint, the lookup fails (timeout, HTTP error, rate limit): logged and ignored.
+            GivenFingerprinting(allow, answered: false);
             var ready = Cycle();
             var readyVerdict = spec.IsSatisfiedBy(ready, null);
-            TestContext.WriteLine("CYCLE_LOOKUP_FAILED " + Fingerprint(ready) + " accepted=" + readyVerdict.Accepted);
+            TestContext.WriteLine($"{label}_{allow}_LOOKUP_FAILED " + Fingerprint(ready) + " accepted=" + readyVerdict.Accepted);
             Mocker.GetMock<IFingerprintingService>().Verify(x => x.Lookup(It.IsAny<List<LocalTrack>>(), It.IsAny<double>()), Times.AtLeastOnce(),
-                "stock attempts fingerprinting for this NEW download even though the tag match is clean");
+                "stock attempts fingerprinting for this NEW download");
             Assert.That(readyVerdict.Accepted, Is.True, "lookup failed: CloseAlbumMatch accepts (Ready)");
+            Assert.That(ready.LocalTracks.Concat(ready.ExistingTracks).All(t => t.AcoustIdResults == null), Is.True, "a failed lookup leaves no acoustic evidence on any file");
 
             // Cycle 2: same bytes, same library, same catalog; the lookup answers with recordings other than the catalog's.
-            GivenFingerprinting(AllowFingerprinting.NewFiles, answered: true);
+            GivenFingerprinting(allow, answered: true);
             var blocked = Cycle();
             var blockedVerdict = spec.IsSatisfiedBy(blocked, null);
-            TestContext.WriteLine("CYCLE_LOOKUP_ANSWERED " + Fingerprint(blocked) + " accepted=" + blockedVerdict.Accepted + " reason=" + blockedVerdict.Reason);
+            TestContext.WriteLine($"{label}_{allow}_LOOKUP_ANSWERED " + Fingerprint(blocked) + " accepted=" + blockedVerdict.Accepted + " reason=" + blockedVerdict.Reason);
             Assert.That(blockedVerdict.Accepted, Is.False, "lookup answered: CloseAlbumMatch rejects (Blocked)");
             Assert.That(blockedVerdict.Reason, Does.StartWith("Album match is not close enough"));
             Assert.That(blocked.LocalTracks.Concat(blocked.ExistingTracks).All(t => t.AcoustIdResults != null), Is.True, "the owned files were fingerprinted too");
@@ -328,7 +380,7 @@ namespace NzbDrone.Core.Test.MediaFiles
             Assert.That(blocked.Distance.NormalizedDistance(), Is.GreaterThan(ready.Distance.NormalizedDistance()));
 
             // Cycle 3: the lookup fails again: Ready again. Ready -> Blocked -> Ready on unchanged inputs.
-            GivenFingerprinting(AllowFingerprinting.NewFiles, answered: false);
+            GivenFingerprinting(allow, answered: false);
             var readyAgain = Cycle();
             Assert.That(spec.IsSatisfiedBy(readyAgain, null).Accepted, Is.True, "lookup failed again: Ready again");
             Assert.That(Fingerprint(readyAgain), Is.EqualTo(Fingerprint(ready)));

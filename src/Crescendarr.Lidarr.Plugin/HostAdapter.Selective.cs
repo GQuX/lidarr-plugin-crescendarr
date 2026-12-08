@@ -150,10 +150,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             bool OnTarget(LocalTrack l) => l.Tracks?.Count == 1 && l.Release?.Id == o.MonitoredRelease.Id && l.Tracks[0].TrackFileId == 0 &&
                 (targets == null || (targets.TryGetValue(Path.GetFileName(l.Path), out var t) && t == l.Tracks[0].Id));
             o.StockEvidence = AcoustIdEvidence(exec.Select(d => d.Item));
-            if (staged.Count == keys.Count && staged.All(d => d.Approved && OnTarget(d.Item)))
+            var stockApproved = staged.Count == keys.Count && staged.All(d => d.Approved && OnTarget(d.Item));
+            var fingerprintGap = stockApproved ? FingerprintEvidenceProblem(exec.Select(d => d.Item), null, null, o) : null;
+            if (stockApproved)
             {
-                why = null;
-                return staged;
+                // Stock approved, but possibly only because its fingerprint lookup failed: then it is not executable.
+                why = fingerprintGap == null ? null : "COMPLETENESS_BLOCKED: stock approval without the identity evidence stock asked for (" + fingerprintGap + ")";
+                return fingerprintGap == null ? staged : null;
             }
 
             var overrides = new IdentificationOverrides { Artist = o.Artist, Album = o.Album, AlbumRelease = o.MonitoredRelease };
@@ -185,6 +188,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (rejecting.Contains("NoMissingOrUnmatchedTracksSpecification") && !(unmatchedFiles == 0 && missingCatalog > 0 && missingCatalog == stillMissing))
                 problems.Add($"album:NoMissingOrUnmatchedTracksSpecification(missing={missingCatalog},unmatched={unmatchedFiles},expectedMissing={stillMissing})");
             problems.AddRange(trackRejecting.Select(r => "track:" + r));
+            if (FingerprintEvidenceProblem(release.LocalTracks.Concat(release.ExistingTracks ?? new List<LocalTrack>()), release.Distance, release.TrackMapping, o) is { } gap)
+                problems.Add(gap);
             if (locals.Count != keys.Count || !locals.All(OnTarget)) problems.Add("a staged file does not map to exactly its qualified, still-missing target");
             if (problems.Count > 0)
             {
@@ -195,6 +200,54 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             partial = true;
             why = null;
             return locals.Select(l => new ImportDecision<LocalTrack>(l)).ToList();
+        }
+
+        /// <summary>
+        /// Stock asks for ACOUSTIC evidence exactly when IdentificationService.ShouldFingerprint holds (album distance above
+        /// 0.15, an unmatched file, a missing catalog track, or a track match worse than 0.40) and fingerprinting is allowed for
+        /// new downloads (AllowFingerprinting NewFiles or AllFiles; Crescendarr's decisions are always NewDownload). Stock's lookup
+        /// is a web call whose failure is logged and ignored, so the SAME files are then judged without the acoustic check. A
+        /// failed or unanswered lookup is never identity evidence: when stock wanted fingerprints and NONE of the matched files
+        /// (download and library) carries an AcoustID result, the set is not executable. Stock's own acceptance rules are
+        /// unchanged; when fpcalc is not set up stock never fingerprints, so nothing is expected and nothing is added.
+        /// <paramref name="distance"/>/<paramref name="mapping"/> null: rebuilt from stock's decisions exactly as stock computed
+        /// them (with no AcoustID result present, the final distance IS the pre-fingerprint distance).
+        /// </summary>
+        private string FingerprintEvidenceProblem(IEnumerable<LocalTrack> tracks, Distance distance, TrackMapping mapping, Observation o)
+        {
+            var allowed = _config.AllowFingerprinting != NzbDrone.Core.Configuration.AllowFingerprinting.Never;
+            var setup = allowed && _fingerprinting.IsSetup();
+            var matched = tracks.Where(t => t != null).GroupBy(t => t.Path, StringComparer.Ordinal).Select(g => g.First()).ToList();
+            var answered = matched.Count(t => t.AcoustIdResults != null);
+            if (!setup || answered > 0)
+            {
+                o.StockEvidence = $"acoustid={answered}/{matched.Count} fingerprinting={(allowed ? setup ? "allowed" : "fpcalc-unavailable" : "never")}";
+                return null;
+            }
+
+            if (mapping == null)
+            {
+                var mapped = matched.Where(t => t.Tracks?.Count == 1 && t.Distance != null).ToList();
+                var mappedIds = mapped.Select(t => t.Tracks[0].Id).ToHashSet();
+                mapping = new TrackMapping
+                {
+                    Mapping = mapped.ToDictionary(t => t, t => Tuple.Create(t.Tracks[0], t.Distance)),
+                    LocalExtra = matched.Except(mapped).ToList(),
+                    MBExtra = o.AlbumTracks.Where(t => !mappedIds.Contains(t.Id)).ToList(),
+                };
+                distance = DistanceCalculator.AlbumReleaseDistance(matched, o.MonitoredRelease, mapping);
+            }
+
+            var album = distance?.NormalizedDistance() ?? 1.0;
+            var worst = mapping.Mapping.Values.Select(v => v.Item2.NormalizedDistance()).DefaultIfEmpty(1.0).Max();
+            var wanted = new List<string>();
+            if (album > 0.15) wanted.Add($"album distance {album:0.000} > 0.15");
+            if (mapping.LocalExtra?.Count > 0) wanted.Add($"{mapping.LocalExtra.Count} unmatched file(s)");
+            if (mapping.MBExtra?.Count > 0) wanted.Add($"{mapping.MBExtra.Count} missing catalog track(s)");
+            if (worst > 0.40) wanted.Add($"worst track {worst:0.000} > 0.40");
+            o.StockEvidence = $"acoustid=0/{matched.Count} fingerprinting=allowed wanted={(wanted.Count > 0 ? "yes" : "no")}";
+            return wanted.Count == 0 ? null
+                : $"fingerprint:EVIDENCE_UNAVAILABLE[stock requires AcoustID evidence ({string.Join(", ", wanted)}) and its lookup returned none for all {matched.Count} files; a failed lookup is never identity evidence]";
         }
 
         /// <summary>How many of the files stock matched carried AcoustID results (stock's fingerprint lookup); diagnostics only.</summary>

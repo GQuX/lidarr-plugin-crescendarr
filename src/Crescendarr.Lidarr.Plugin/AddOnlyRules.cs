@@ -56,29 +56,77 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public const string VerdictRefused = "Refused";
         public const string VerdictAlreadyUsed = "AlreadyUsed";
 
+        /// <summary>Targets an approval code can name: a shown proposal's plan, or a shown recovery's operation.</summary>
+        public const string PlanTarget = "plan:";
+        public const string RecoveryTarget = "recover:";
+
+        /// <summary>Wildcard code of the fail-closed record that stands in for a missing, malformed or invalid status file.</summary>
+        public const string AnyCode = "*";
+
         /// <summary>
-        /// One cycle's handling of the code typed in the settings, with the durable verdict of the previous cycle. Every
-        /// non-empty code ends in exactly one explicit verdict. A code is evaluated ONCE: a refusal is STICKY for that typed
-        /// value, so a code typed for a proposal that changed (or vanished) before the next cycle is never accepted later on
-        /// its own when the same proposal returns. To retry, the operator clears the field (a cycle then records
-        /// <see cref="VerdictNone"/>) and types the code currently shown.
+        /// One cycle's handling of the code typed in the settings, for proposals AND recoveries alike (the shown and current
+        /// lists hold both, their targets prefixed <see cref="PlanTarget"/> / <see cref="RecoveryTarget"/>), with the durable
+        /// verdict of the previous cycle. Every non-empty code ends in exactly one explicit verdict. A code is evaluated ONCE: a
+        /// refusal is STICKY for that typed value, so a code typed for a proposal or recovery that changed (or vanished) before
+        /// the next cycle is never acted on later when it returns. To retry, the operator clears the field (a cycle then
+        /// records <see cref="VerdictNone"/>) and types the code currently shown. A proposal and a recovery sharing a code is
+        /// ambiguous: nothing is approved.
         /// </summary>
-        public static (string? PlanId, ApprovalVerdict Verdict, bool Sticky) Settle(string code, ApprovalVerdict? previous, IReadOnlyCollection<ShownCode> shownBefore,
+        public static (string? Target, ApprovalVerdict Verdict, bool Sticky) Settle(string code, ApprovalVerdict? previous, IReadOnlyCollection<ShownCode> shownBefore,
             IReadOnlyCollection<ShownCode> current, IReadOnlyCollection<string> consumed)
         {
             code = (code ?? string.Empty).Trim().ToUpperInvariant();
             if (code.Length == 0) return (null, new ApprovalVerdict(string.Empty, VerdictNone, string.Empty, null), false);
-            // "*": an unreadable earlier verdict refuses whatever is typed until the field is cleared.
-            if (previous is { Verdict: VerdictRefused } && (previous.Code == code || previous.Code == "*"))
+            if (previous is { Verdict: VerdictRefused } && (previous.Code == code || previous.Code == AnyCode))
                 return (null, previous, true);
 
-            var planId = Approve(code, shownBefore, current, consumed, out var why);
-            if (planId != null) return (planId, new ApprovalVerdict(code, VerdictAccepted, string.Empty, planId), false);
-            if (consumed.Contains(code)) return (null, new ApprovalVerdict(code, VerdictAlreadyUsed, why, previous?.Code == code ? previous.PlanId : null), false);
+            var target = Approve(code, shownBefore, current, consumed, out var why);
+            if (target != null) return (target, new ApprovalVerdict(code, VerdictAccepted, string.Empty, target), false);
+            if (consumed.Contains(code)) return (null, new ApprovalVerdict(code, VerdictAlreadyUsed, why, previous?.Code == code ? previous.Target : null), false);
             return (null, new ApprovalVerdict(code, VerdictRefused, why, null), false);
         }
+
+        /// <summary>A recorded verdict is usable only when its value and its fields form a valid combination.</summary>
+        public static bool IsValid(ApprovalVerdict? v)
+        {
+            if (v is null || v.Code is null || v.Verdict is null || v.Reason is null) return false;
+            static bool Typed(string c) => c.Length is > 0 and <= 64 && c == c.Trim().ToUpperInvariant() && !c.Any(char.IsControl) && c != AnyCode;
+            static bool Targeted(string? t) => t is not null && (t.StartsWith(PlanTarget, StringComparison.Ordinal) && t.Length > PlanTarget.Length ||
+                t.StartsWith(RecoveryTarget, StringComparison.Ordinal) && t.Length > RecoveryTarget.Length);
+            return v.Verdict switch
+            {
+                VerdictNone => v.Code.Length == 0 && v.Reason.Length == 0 && v.Target is null,
+                VerdictAccepted => Typed(v.Code) && v.Reason.Length == 0 && Targeted(v.Target),
+                VerdictRefused => (Typed(v.Code) || v.Code == AnyCode) && v.Reason.Length > 0 && v.Target is null,
+                VerdictAlreadyUsed => Typed(v.Code) && v.Reason.Length > 0 && (v.Target is null || Targeted(v.Target)),
+                _ => false,
+            };
+        }
+
+        /// <summary>
+        /// The previous verdict from the status file's text: null when there is no file; otherwise the record when it is
+        /// well formed and valid, else a STICKY refusal of any typed code (only clearing the field ends it). Missing, empty,
+        /// truncated, malformed, unknown-valued, inconsistent and unreadable records all fail closed.
+        /// </summary>
+        public static ApprovalVerdict? ParseVerdict(bool exists, string? json, string? readError = null)
+        {
+            if (!exists) return null;
+            if (readError != null) return Invalid("the approval status could not be read: " + readError);
+            try
+            {
+                var options = new System.Text.Json.JsonSerializerOptions { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow };
+                var v = System.Text.Json.JsonSerializer.Deserialize<ApprovalVerdict>(json ?? string.Empty, options);
+                return IsValid(v) ? v : Invalid("the approval status record is invalid");
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                return Invalid("the approval status record is malformed");
+            }
+        }
+
+        private static ApprovalVerdict Invalid(string reason) => new ApprovalVerdict(AnyCode, VerdictRefused, reason, null);
     }
 
     /// <summary>The durable verdict on the code currently typed in the settings (shown in System &gt; Status when refused).</summary>
-    public sealed record ApprovalVerdict(string Code, string Verdict, string Reason, string? PlanId);
+    public sealed record ApprovalVerdict(string Code, string Verdict, string Reason, string? Target);
 }

@@ -315,6 +315,26 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public override NzbDrone.Core.HealthCheck.HealthCheck Check()
         {
+            var result = CheckCore();
+#if ADDONLY_BUILD
+            // An explicit refusal of the typed approval code stays visible until the field is cleared, whatever else is shown:
+            // it is prefixed to the message that takes priority (an error stays an error), or shown on its own.
+            var refusal = CrescendarrImportExecutor.ReadVerdict(CrescendarrImportExecutor.ApprovalStatusPath(_appFolder.AppDataFolder)) is { Verdict: AddOnlyRules.VerdictRefused } r
+                ? $"Crescendarr Add-only: approval code {(r.Code == AddOnlyRules.AnyCode ? "(any)" : r.Code)} was NOT accepted ({r.Reason}); nothing was imported or recovered. " +
+                  "A refused code is never acted on later on its own: clear \"Approve Add-only (code)\", wait for the next cycle, then type the code currently shown."
+                : null;
+            if (refusal != null)
+            {
+                return result.Type == HealthCheckResult.Ok
+                    ? new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Warning, HealthCheckReason.ServerNotification, refusal)
+                    : new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), result.Type, result.Reason, refusal + " | " + result.Message);
+            }
+#endif
+            return result;
+        }
+
+        private NzbDrone.Core.HealthCheck.HealthCheck CheckCore()
+        {
             if (!CrescendarrGuard.TryRoot(out var root, out _))
             {
 #if ADDONLY_BUILD
@@ -364,18 +384,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         $"Crescendarr: {registryReview} completed download(s) need review in the download registry (identity conflict, unverified completion, " +
                         "unreadable record or several clients reporting one folder). Nothing is imported for them until an operator removes the record.");
 #if ADDONLY_BUILD
-                // An explicit refusal of the typed code stays visible here (not only in the log) until the field is cleared.
-                var refused = CrescendarrImportExecutor.ReadVerdict(CrescendarrImportExecutor.ApprovalStatusPath(_appFolder.AppDataFolder)) is { Verdict: AddOnlyRules.VerdictRefused } r
-                    ? $"Crescendarr Add-only: approval code {r.Code} was NOT accepted ({r.Reason}); nothing was imported. A refused code is never accepted later on its own: " +
-                      "clear \"Approve Add-only (code)\", wait for the next cycle, then type the code currently shown. "
-                    : string.Empty;
                 var proposalsPath = CrescendarrImportExecutor.ProposalsPath(_appFolder.AppDataFolder);
                 var proposals = File.Exists(proposalsPath) ? JsonSerializer.Deserialize<List<CrescendarrImportExecutor.AddOnlyProposalRecord>>(File.ReadAllText(proposalsPath)) : null;
-                if (proposals is not { Count: > 0 } && refused.Length > 0)
-                    return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Warning, HealthCheckReason.ServerNotification, refused.TrimEnd());
                 if (proposals is { Count: > 0 })
                     return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Warning, HealthCheckReason.ServerNotification,
-                        refused + "Crescendarr Add-only: " + string.Join(" | ", proposals.Take(3).Select(p =>
+                        "Crescendarr Add-only: " + string.Join(" | ", proposals.Take(3).Select(p =>
                             $"\"{p.Album}\" can ADD {string.Join(", ", p.Add)}; untouched: {(p.Untouched.Count == 0 ? "none" : string.Join(", ", p.Untouched))}; " +
                             $"upgrades excluded: {(p.UpgradesExcluded.Count == 0 ? "none" : string.Join(", ", p.UpgradesExcluded))}; approve with code {p.Code}")) +
                         (proposals.Count > 3 ? $" (+{proposals.Count - 3} more)" : string.Empty) +
@@ -902,22 +915,19 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             var consumedPath = Path.Combine(folder, "approvals.json");
-            var consumed = ReadList<string>(consumedPath);
+            var consumed = ReadConsumed(consumedPath, out var consumedProblem);
 
-            // A recovery code queues the explicit recovery command (an operator task); it never imports anything new.
-            if (AddOnlyRules.Approve(code, shownRecoveries, recoveries, consumed, out _) is { } operationId)
-            {
-                consumed.Add(code);
-                Disk.WriteDurable(consumedPath, JsonSerializer.Serialize(consumed), replace: true);
-                _commandQueue.Push(new CrescendarrRecoverCommand());
-                CrescendarrGuard.Emit(_logger, $"RECOVERY_APPROVED code={code} op={operationId} recovery=queued");
-                return;
-            }
-
-            var current = proposals.Select(p => new ShownCode(p.Code, p.PlanId)).ToList();
-            var (planId, verdict, sticky) = AddOnlyRules.Settle(code, previousVerdict, shownProposals, current, consumed);
+            // Proposals and recoveries go through ONE lifecycle: a code approves only what was shown under it in the previous
+            // cycle and is current now, once; any refusal is explicit, recorded and sticky (never acted on later on its own).
+            var shownBefore = shownProposals.Select(p => new ShownCode(p.Code, AddOnlyRules.PlanTarget + p.PlanId))
+                .Concat(shownRecoveries.Select(r => new ShownCode(r.Code, AddOnlyRules.RecoveryTarget + r.PlanId))).ToList();
+            var current = proposals.Select(p => new ShownCode(p.Code, AddOnlyRules.PlanTarget + p.PlanId))
+                .Concat(recoveries.Select(r => new ShownCode(r.Code, AddOnlyRules.RecoveryTarget + r.PlanId))).ToList();
+            var (target, verdict, sticky) = consumedProblem == null
+                ? AddOnlyRules.Settle(code, previousVerdict, shownBefore, current, consumed)
+                : (null, new ApprovalVerdict(code, AddOnlyRules.VerdictRefused, consumedProblem, null), false);
             if (verdict != previousVerdict) Disk.WriteDurable(statusPath, JsonSerializer.Serialize(verdict), replace: true);
-            if (planId == null)
+            if (target == null)
             {
                 var reason = sticky
                     ? $"refused in an earlier cycle ({verdict.Reason}); a refused code is never accepted later on its own: clear the code, wait for the next cycle, then type the code currently shown"
@@ -926,9 +936,18 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return;
             }
 
-            var match = proposals.Single(p => p.PlanId == planId);
             consumed.Add(code);
             Disk.WriteDurable(consumedPath, JsonSerializer.Serialize(consumed), replace: true);
+            if (target.StartsWith(AddOnlyRules.RecoveryTarget, StringComparison.Ordinal))
+            {
+                // A recovery code queues the explicit recovery command (an operator task); it never imports anything new.
+                _commandQueue.Push(new CrescendarrRecoverCommand());
+                CrescendarrGuard.Emit(_logger, $"RECOVERY_APPROVED code={code} op={target[AddOnlyRules.RecoveryTarget.Length..]} recovery=queued");
+                return;
+            }
+
+            var planId = target[AddOnlyRules.PlanTarget.Length..];
+            var match = proposals.Single(p => p.PlanId == planId);
 #if ADDONLY_BUILD
             _commandQueue.Push(new CrescendarrImportCommand { DownloadId = match.DownloadId, PlanId = match.PlanId, Selective = true });
 #else
@@ -939,24 +958,36 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public static string ApprovalStatusPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "approval-status.json");
 
-        /// <summary>
-        /// The previous cycle's verdict, or null when none was recorded. An unreadable record never lets a code through: it
-        /// reads as a refusal of any typed code (code "*"), which only clearing the field ends.
-        /// </summary>
+        /// <summary>The previous cycle's verdict (strictly validated; anything unusable fails closed, see AddOnlyRules.ParseVerdict).</summary>
         public static ApprovalVerdict ReadVerdict(string path)
         {
-            if (!File.Exists(path)) return null;
+            if (!File.Exists(path) && !Directory.Exists(path)) return null;
             try
             {
-                return JsonSerializer.Deserialize<ApprovalVerdict>(File.ReadAllText(path)) is { Code: not null, Verdict: not null } v ? v : Unreadable;
+                return AddOnlyRules.ParseVerdict(true, File.ReadAllText(path));
             }
-            catch (JsonException)
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
-                return Unreadable;
+                return AddOnlyRules.ParseVerdict(true, null, error.GetType().Name);
             }
         }
 
-        private static readonly ApprovalVerdict Unreadable = new ApprovalVerdict("*", AddOnlyRules.VerdictRefused, "the previous approval status could not be read", null);
+        /// <summary>Consumed codes; an unreadable list refuses every code (a used code must never look unused).</summary>
+        private static List<string> ReadConsumed(string path, out string problem)
+        {
+            problem = null;
+            if (!File.Exists(path)) return new List<string>();
+            try
+            {
+                if (JsonSerializer.Deserialize<List<string>>(File.ReadAllText(path)) is { } list && list.All(c => c != null)) return list;
+            }
+            catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException)
+            {
+            }
+
+            problem = "the list of used approval codes could not be read; no code is accepted until it is repaired";
+            return new List<string>();
+        }
 
         private static List<T> ReadList<T>(string path)
         {
