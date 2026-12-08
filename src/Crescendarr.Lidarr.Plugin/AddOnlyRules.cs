@@ -214,4 +214,60 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
     /// <summary>The durable verdict on the code currently typed in the settings (shown in System &gt; Status when refused).</summary>
     public sealed record ApprovalVerdict(string Code, string Verdict, string Reason, string? Target);
+
+    /// <summary>
+    /// What became of ONE accepted approval: the import command it queued ran and ended Completed, was refused before any
+    /// change (no operation was ever created: nothing in the library, Lidarr's database or the download was touched), created
+    /// an operation that the journal and recovery now own, or ended in a way that could not be classified.
+    /// </summary>
+    public sealed record ApprovalOutcome(string Code, string PlanId, string Outcome, string Reason, DateTime Utc);
+
+    public static class ApprovalOutcomes
+    {
+        public const string Completed = "Completed";
+        public const string RefusedBeforeChange = "RefusedBeforeChange";
+        public const string OperationCreated = "OperationCreated";
+        public const string Unknown = "Unknown";
+
+        /// <summary>RefusedBeforeChange only when it is PROVEN that no operation exists for the plan; otherwise never.</summary>
+        public static string Classify(string? importOutcome, bool? operationExists) =>
+            importOutcome == "Completed" ? Completed
+            : operationExists == true ? OperationCreated
+            : operationExists == false ? RefusedBeforeChange
+            : Unknown;
+
+        public static int RefusedAttempts(IEnumerable<ApprovalOutcome> outcomes, string planId) =>
+            outcomes.Count(o => o.PlanId == planId && o.Outcome == RefusedBeforeChange);
+
+        /// <summary>
+        /// The code shown for a plan. A code works once (replay protection), so a plan whose approved import was refused before
+        /// any change would otherwise be unapprovable forever (the same plan always derives the same, used, code). Each such
+        /// proven refusal gives the plan its NEXT code, never one already used; the operator must still see it shown and type
+        /// it. With no recorded refusal the code is the original one, so a lost or unreadable outcome record only falls back
+        /// to the used code (refused as already used): it can never revive a code.
+        /// </summary>
+        public static string ProposalCode(string planId, int refusedAttempts, IReadOnlyCollection<string> consumed)
+        {
+            if (refusedAttempts <= 0) return AddOnlyRules.Code(planId);
+            for (var attempt = refusedAttempts; ; attempt++)
+            {
+                var code = AddOnlyRules.Code(planId + "\nattempt:" + attempt.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                if (!consumed.Contains(code)) return code;
+            }
+        }
+
+        /// <summary>The outcome list from its text: null when unreadable (the caller keeps it aside and starts afresh).</summary>
+        public static List<ApprovalOutcome>? Parse(string? json)
+        {
+            try
+            {
+                var list = System.Text.Json.JsonSerializer.Deserialize<List<ApprovalOutcome>>(json ?? string.Empty);
+                return list != null && list.All(o => o != null && o.Code != null && o.PlanId != null && o.Outcome != null && o.Reason != null) ? list : null;
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                return null;
+            }
+        }
+    }
 }

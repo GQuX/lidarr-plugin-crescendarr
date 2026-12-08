@@ -129,7 +129,7 @@ A file is eligible to be **added** only if all of the following hold:
 
 ### Cross-edition (X1–X3)
 
-- **X1.** Stock's decision for another edition is never imported; it would switch the monitored release. Only the forced monitored-release decisions are used.
+- **X1.** Stock's decision for another edition is never imported; it would switch the monitored release. Only the forced monitored-release decisions are used. This holds whatever the album's `AnyReleaseOk`: Add-only preserves the **current** monitored release (`CrescendarrEditionPolicy.PreserveMonitoredEdition`, see `addonly-edition-eligibility.md`), and the edition gate also runs when the proposal is made, so an ineligible import never gets a code.
 - **X2.** When the forced match's embedded **recording** ID equals the monitored track's recording, tags that name the **sibling edition** of the same album are not conflicts: its release ID, its release-track IDs and its release title as the album tag.
   - An untagged sibling file may use only the album-title allowance, and must pass I2 against the monitored track.
   - Example: a deluxe edition that inserts tracks mid-list fails on track number. That is correct, because the positions don't correspond.

@@ -51,6 +51,14 @@ The **Test** button reports whether the host is inert, and why. More than one Cr
      - `resolve`: release the album block once everything is verified. This is not import completion and not download settlement.
 - **Never delete `crescendarr/ops/<id>`.** After a destructive rescan it can hold the only copy of your lyrics.
 
+## Add-only approval codes (lifecycle and revocation)
+
+- A code is shown only for an import that is **eligible now**. A download whose missing tracks are identity-verified but whose import would be refused (for example an edition blocker such as an unmonitored album, or files matched to another edition) is listed in `crescendarr-writer/proposals.md` under "Not importable now", with the blocker and **no code**. It is re-evaluated every cycle.
+- Albums that allow **any** edition (Lidarr's default) do not need to be locked. Add-only always targets the album's **current** monitored release and never changes the edition or the album's preference.
+- A typed code is accepted once and queues exactly one import. What happened to that import is recorded (`approval-outcomes.json`) and shown in System > Status when it did not complete.
+- An accepted code never acts again: not after a restart, not after re-enabling, and not when the album becomes eligible. If its import was refused before any change, the proposal is shown with a **new** code. Clear the field, wait one cycle, then type the new code.
+- **To revoke:** clear "Approve Add-only (code)", or disable Add-only or Crescendarr. Never edit Crescendarr's JSON state, journals or ledgers by hand. Details: `docs/architecture/addonly-edition-eligibility.md`.
+
 ## Known limits
 
 - **Cutoff searches:** stock wanted/cutoff searches may still grab albums Crescendarr considers done. Stock has no per-track "satisfied" concept, and no plugin-only suppression was found.

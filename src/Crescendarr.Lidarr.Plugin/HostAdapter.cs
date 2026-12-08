@@ -39,6 +39,15 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         /// <summary>Diagnostics only: the stock identification evidence behind the executability verdict (e.g. AcoustID participation).</summary>
         public string StockEvidence;
+
+        /// <summary>
+        /// Add-only proposals: the edition gate's verdict on the planned additions (the same read-only preflight the executor runs
+        /// again immediately before import), e.g. "ExactEditionConfirmed policy=PreserveMonitoredEdition anyReleaseOk=True".
+        /// </summary>
+        public string EditionEvidence;
+
+        /// <summary>Set when the planned additions are identity-verified but NOT eligible for import (no approval code is offered).</summary>
+        public string EligibilityBlocker;
         public Artist Artist;
         public Album Album;
         public AlbumRelease MonitoredRelease;
@@ -112,6 +121,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// <summary>Read only: whether stock may fingerprint new downloads (AllowFingerprinting) and whether fpcalc is set up.</summary>
         private readonly NzbDrone.Core.Configuration.IConfigService _config;
         private readonly NzbDrone.Core.Parser.IFingerprintingService _fingerprinting;
+
+        /// <summary>Read only: the album row as stored (the edition preflight's source of the album's preferences).</summary>
+        private readonly IAlbumRepository _albumRepository;
 #endif
 
         public HostAdapter(IDownloadClientFactory clients, IDiskScanService diskScan, IMakeImportDecision decisions, IAlbumService albums,
@@ -121,11 +133,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             , IEnumerable<IImportDecisionEngineSpecification<LocalTrack>> trackSpecifications,
             IEnumerable<IImportDecisionEngineSpecification<LocalAlbumRelease>> albumSpecifications,
             NzbDrone.Core.MediaFiles.TrackImport.Identification.IIdentificationService identification,
-            NzbDrone.Core.Configuration.IConfigService config, NzbDrone.Core.Parser.IFingerprintingService fingerprinting
+            NzbDrone.Core.Configuration.IConfigService config, NzbDrone.Core.Parser.IFingerprintingService fingerprinting,
+            IAlbumRepository albumRepository
 #endif
             )
         {
 #if !CRESCENDARR_AUDIT_BUILD
+            _albumRepository = albumRepository;
             _config = config;
             _fingerprinting = fingerprinting;
             _trackSpecifications = trackSpecifications;

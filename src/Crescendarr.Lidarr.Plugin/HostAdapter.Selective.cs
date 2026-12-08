@@ -104,7 +104,47 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             o.CandidateRelease = o.MonitoredRelease;
             o.SelectiveQualified = qualified;
             o.Plan = BuildPlan(o);
+
+            // Eligibility is decided where the proposal is made, by the SAME read-only edition gate the executor runs again
+            // immediately before import: an import already known to be refused is never offered an approval code.
+            if (EditionEligibilityProblem(o) is { } ineligible) { o.Blocked = ineligible; o.EligibilityBlocker = ineligible; }
             return o;
+        }
+
+        /// <summary>
+        /// The edition gate over exactly the planned additions (Add-only policy: the album's CURRENT monitored release is
+        /// preserved whatever its AnyReleaseOk preference). Null when eligible or when nothing would be added.
+        /// </summary>
+        private string EditionEligibilityProblem(Observation o)
+        {
+            var selected = o.Plan?.Decisions.Where(d => d.Action == global::Crescendarr.Core.Domain.MergeAction.AddMissing && o.ByCandidate.ContainsKey(d.CandidateKey))
+                .Select(d => o.ByCandidate[d.CandidateKey]).ToList();
+            if (selected == null || selected.Count == 0) return null;
+            var result = new CrescendarrEditionPreflight(_albumRepository, _releases, _trackRepository, _config)
+                .Check(o.Album.Id, o.Album.ForeignAlbumId, o.MonitoredRelease.ForeignReleaseId, selected, CrescendarrEditionPolicy.PreserveMonitoredEdition);
+            o.EditionEvidence = $"{result.Reason} policy={result.Policy} anyReleaseOk={(result.AlbumAnyReleaseOk?.ToString() ?? "unread")} monitoredRelease={o.MonitoredRelease.ForeignReleaseId}";
+            return result.EditionMatches ? null : EligibilityText(result.Reason);
+        }
+
+        /// <summary>The operator-facing blocker for an edition gate refusal (identity verified, import not eligible).</summary>
+        public static string EligibilityText(CrescendarrEditionPreflightReason reason)
+        {
+            var why = reason switch
+            {
+                CrescendarrEditionPreflightReason.CandidateEditionMismatch =>
+                    "the files were matched to a different edition than the album's monitored release; importing them would switch the album's edition, which Crescendarr never does",
+                CrescendarrEditionPreflightReason.MonitoredReleaseAmbiguous => "the album does not have exactly one monitored release, so the edition to preserve is unknown",
+                CrescendarrEditionPreflightReason.SelectedEditionChanged => "the album's monitored release changed while the proposal was being made",
+                CrescendarrEditionPreflightReason.AlbumUnmonitored => "the album is not monitored",
+                CrescendarrEditionPreflightReason.AlbumIdentityChanged => "the album's catalog identity changed",
+                CrescendarrEditionPreflightReason.TrackIdentityMismatch => "a target track's catalog row (release membership, IDs or file link) changed or is not a single track",
+                CrescendarrEditionPreflightReason.AlbumAllowsAnyEdition => "the album allows any edition and this import path requires a locked edition",
+                CrescendarrEditionPreflightReason.CompletedDownloadHandlingEnabled => "stock Completed Download Handling is on",
+                CrescendarrEditionPreflightReason.HostReadFailed => "Lidarr's album, release or track rows could not be read",
+                _ => "the planned additions could not be checked",
+            };
+            return $"EDITION_BLOCKED:{reason}: {why}. Track identity may be verified, but the import is not eligible now, so no approval code is offered; " +
+                "it is re-evaluated every cycle";
         }
 
         /// <summary>Recovery: an observation of the operation's album (fresh catalog state) for the executability rule.</summary>

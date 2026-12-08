@@ -120,7 +120,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.scenario != '' && format('["{0}"]', inputs.scenario) || '["three-addonly","three-addonly-history-ambiguous","three-addonly-config-change","three-addonly-rescan-queued","three-addonly-partial","three-addonly-recovery","three-addonly-never-upgrade","three-addonly-approval","three-addonly-stale-approval","three-addonly-stranded-staging","three-addonly-foreign-journal","three-addonly-tamper","three-addonly-ui","three-addonly-sibling-root","three-addonly-identity-boundary","three-addonly-identity-duration"]') }}
+        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.scenario != '' && format('["{0}"]', inputs.scenario) || '["three-addonly","three-addonly-history-ambiguous","three-addonly-config-change","three-addonly-rescan-queued","three-addonly-partial","three-addonly-recovery","three-addonly-never-upgrade","three-addonly-approval","three-addonly-stale-approval","three-addonly-stranded-staging","three-addonly-foreign-journal","three-addonly-tamper","three-addonly-ui","three-addonly-sibling-root","three-addonly-identity-boundary","three-addonly-identity-duration","three-addonly-any-edition","three-addonly-edition-change"]') }}
     steps:
       - uses: actions/checkout@v5
         with:

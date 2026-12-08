@@ -13,6 +13,7 @@ internal static class AddOnlyRulesSpecs
         ("Add-only recovery codes: the same sticky lifecycle; a stale recovery code never becomes actionable later; a code shared by a proposal and a recovery is ambiguous", Recovery),
         ("Add-only approval state: missing, empty, malformed, unknown-valued, inconsistent and unreadable records fail closed (refuse any code until cleared)", VerdictRecords),
         ("Add-only approval state lifecycle: a first installation needs no files; once history exists, a lost or unreadable status or used-code list fails closed across restarts until an explicit owner action", StateLifecycle),
+        ("Add-only approval outcomes: an accepted code whose import was refused before any change is used up and never acts again; the plan is offered a NEW code that must be shown and typed; lost outcome records fall back to the used code", Outcomes),
     };
 
     private static void Check(bool condition, string message)
@@ -259,5 +260,58 @@ internal static class AddOnlyRulesSpecs
         Check(m.Cycle("ABC123", shown).Target != null, "accepted");
         m.LedgerRoot = null; m.Consumed = null;
         Check(m.Cycle("ABC123", shown).Target == null && m.LedgerRoot != null, "the same with the data-root copy lost (e.g. a replaced data root)");
+    }
+
+    private static void Outcomes()
+    {
+        const string plan = "5ca1ab1e0000000000000000000000000000000000000000000000000000beef";
+        var consumed = new List<string>();
+        var original = ApprovalOutcomes.ProposalCode(plan, 0, consumed);
+        Check(original == AddOnlyRules.Code(plan), "with no recorded refusal the code is the original one (unchanged for existing proposals)");
+
+        Check(ApprovalOutcomes.Classify("Completed", true) == ApprovalOutcomes.Completed, "completed");
+        Check(ApprovalOutcomes.Classify("Refused", false) == ApprovalOutcomes.RefusedBeforeChange, "a refusal with no operation is 'refused before any change'");
+        Check(ApprovalOutcomes.Classify(null, false) == ApprovalOutcomes.RefusedBeforeChange, "an exception before any operation existed is too");
+        Check(ApprovalOutcomes.Classify("RequiresReview", true) == ApprovalOutcomes.OperationCreated, "an operation exists: the journal owns it (no new code)");
+        Check(ApprovalOutcomes.Classify("Refused", true) == ApprovalOutcomes.OperationCreated, "a refusal while an operation exists for the plan is never 'before any change'");
+        Check(ApprovalOutcomes.Classify(null, null) == ApprovalOutcomes.Unknown, "unknown storage state: never classified as refused before change");
+
+        // The production sequence: accepted, import refused before any change (edition preflight), code left in the field.
+        var store = new Store();
+        store.Cycle("", Array.Empty<ShownCode>());
+        var shown0 = new[] { new ShownCode(original, AddOnlyRules.PlanTarget + plan) };
+        Check(store.Cycle(original, shown0).Target == AddOnlyRules.PlanTarget + plan, "the shown code is accepted (one import queued)");
+        var outcomes = new List<ApprovalOutcome> { new ApprovalOutcome(original, plan, ApprovalOutcomes.Classify("Refused", false), "Edition preflight refused", DateTime.UtcNow) };
+        var used = store.Load().Consumed;
+        Check(used.Contains(original), "the accepted code is used up");
+
+        // Re-enabling, restarting or the album becoming eligible never acts on it: the same code in the field approves nothing.
+        var next = ApprovalOutcomes.ProposalCode(plan, ApprovalOutcomes.RefusedAttempts(outcomes, plan), used);
+        Check(next != original && !used.Contains(next), "the plan is offered a NEW code after a proven pre-change refusal");
+        var shown1 = new[] { new ShownCode(next, AddOnlyRules.PlanTarget + plan) };
+        for (var i = 0; i < 3; i++)
+            Check(store.Cycle(original, shown1).Target == null, "the used code left in the field never acts again (eligible album, restart or re-enable)");
+        Check(store.Load().Previous!.Verdict == AddOnlyRules.VerdictAlreadyUsed, "recorded as already used");
+
+        // Only an explicit act approves the plan again: clear, one cycle, type the NEW code that was shown.
+        Check(store.Cycle("", shown1).Target == null, "cleared: nothing approved");
+        Check(store.Cycle(next, shown1).Target == AddOnlyRules.PlanTarget + plan, "the new, shown code approves the plan once");
+        Check(store.Cycle(next, shown1).Target == null, "and only once");
+
+        // Never a used code: the attempt code skips any code already consumed.
+        var attempt1 = ApprovalOutcomes.ProposalCode(plan, 1, Array.Empty<string>());
+        var skipped = ApprovalOutcomes.ProposalCode(plan, 1, new[] { attempt1 });
+        Check(skipped != attempt1 && skipped == ApprovalOutcomes.ProposalCode(plan, 2, Array.Empty<string>()), "a consumed attempt code is skipped");
+
+        // A lost or unreadable outcome record: attempts read as zero, so the plan shows its ORIGINAL (used) code: refused.
+        Check(ApprovalOutcomes.RefusedAttempts(new List<ApprovalOutcome>(), plan) == 0 && ApprovalOutcomes.ProposalCode(plan, 0, used) == original,
+            "a lost outcome record falls back to the used code (fail closed, never a revived code)");
+        Check(ApprovalOutcomes.Parse("not json") == null && ApprovalOutcomes.Parse("[{\"Code\":null}]") == null && ApprovalOutcomes.Parse("null") == null,
+            "malformed outcome records are unreadable");
+        var roundTrip = ApprovalOutcomes.Parse(JsonSerializer.Serialize(outcomes));
+        Check(roundTrip != null && roundTrip.Single().Outcome == ApprovalOutcomes.RefusedBeforeChange, "a written record reads back");
+        Check(ApprovalOutcomes.RefusedAttempts(new[] { outcomes[0] with { Outcome = ApprovalOutcomes.OperationCreated } }, plan) == 0 &&
+              ApprovalOutcomes.RefusedAttempts(new[] { outcomes[0] with { Outcome = ApprovalOutcomes.Unknown } }, plan) == 0,
+            "only a PROVEN pre-change refusal earns a new code");
     }
 }

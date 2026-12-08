@@ -8,6 +8,8 @@
 
 The adapter does **not** call `ImportApprovedTracks.Import`, `ReleaseService.SetMonitored`, file writers, scanner, download removal, or database mutation. It is not registered into a running plugin or production Lidarr. Its result `EditionMatches` means only this specific edition/track snapshot matches, **never permission to write**.
 
+**Update (Add-only edition policy):** `Check` takes a `CrescendarrEditionPolicy`. `RequireLockedEdition` (the default, every non-Add-only path) keeps the `AnyReleaseOk` refusal below. `PreserveMonitoredEdition` (Add-only) records `AnyReleaseOk` instead of requiring it off, and keeps every other check: each candidate must be the album's current monitored release row, read fresh. Source basis and native evidence: `docs/architecture/addonly-edition-eligibility.md`.
+
 For a given planned stock Album DB ID + MusicBrainz album group UUID + selected release UUID it refuses all of the following:
 
 - Stock Completed Download Handling ON, unmonitored album, or `AnyReleaseOk` ON.
