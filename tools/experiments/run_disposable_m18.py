@@ -1515,8 +1515,14 @@ def lane_addonly_stale_approval(lane: Lane) -> None:
 
         # Source completeness: an audio file stock cannot parse or match still changes the source identity.
         (download / "99 - unparsable.flac").write_bytes(b"not audio " * 4096)
-        cycle("stale-8-unparsable-added")
-        changed = registry_record(lane)
+        # Stock blackhole reports a changed folder as still downloading for its grace period: cycle until it is completed again.
+        limit = time.monotonic() + 180
+        while True:
+            cycle("stale-8-unparsable-added")
+            changed = registry_record(lane)
+            if changed["inventoryDigest"] != first["inventoryDigest"] or time.monotonic() > limit:
+                break
+            time.sleep(10)
         note(f"STALE_UNPARSABLE state={changed['state']} reason={changed['reason']!r} digest={changed['inventoryDigest'][:12]}")
         check(changed["inventoryDigest"] == source_digest(download) and changed["inventoryDigest"] != first["inventoryDigest"],
               "an unparsable, unmatched audio file is part of the source digest")

@@ -74,8 +74,8 @@ namespace NzbDrone.Core.Test.MediaFiles
             Mocker.GetMock<IAugmentingService>();
         }
 
-        /// <param name="remasterTaggedLibrary">The OWNED files carry another release's MBID and a remaster year (a library
-        /// imported from a different pressing): the album match is imperfect but still accepted (distance in (0.15, 0.20]).</param>
+        // remasterTaggedLibrary: the OWNED files carry another release's MBID and a remaster year (a library imported from a
+        // different pressing): the album match is imperfect but still accepted (distance in (0.15, 0.20]).
         private void SeedLibrary(int trackCount, int? stillMissing, bool remasterTaggedLibrary = false)
         {
             _trackCount = trackCount;
