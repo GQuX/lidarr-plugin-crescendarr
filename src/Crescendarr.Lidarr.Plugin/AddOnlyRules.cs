@@ -50,5 +50,35 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             why = string.Empty;
             return now[0].PlanId;
         }
+
+        public const string VerdictNone = "None";
+        public const string VerdictAccepted = "Accepted";
+        public const string VerdictRefused = "Refused";
+        public const string VerdictAlreadyUsed = "AlreadyUsed";
+
+        /// <summary>
+        /// One cycle's handling of the code typed in the settings, with the durable verdict of the previous cycle. Every
+        /// non-empty code ends in exactly one explicit verdict. A code is evaluated ONCE: a refusal is STICKY for that typed
+        /// value, so a code typed for a proposal that changed (or vanished) before the next cycle is never accepted later on
+        /// its own when the same proposal returns. To retry, the operator clears the field (a cycle then records
+        /// <see cref="VerdictNone"/>) and types the code currently shown.
+        /// </summary>
+        public static (string? PlanId, ApprovalVerdict Verdict, bool Sticky) Settle(string code, ApprovalVerdict? previous, IReadOnlyCollection<ShownCode> shownBefore,
+            IReadOnlyCollection<ShownCode> current, IReadOnlyCollection<string> consumed)
+        {
+            code = (code ?? string.Empty).Trim().ToUpperInvariant();
+            if (code.Length == 0) return (null, new ApprovalVerdict(string.Empty, VerdictNone, string.Empty, null), false);
+            // "*": an unreadable earlier verdict refuses whatever is typed until the field is cleared.
+            if (previous is { Verdict: VerdictRefused } && (previous.Code == code || previous.Code == "*"))
+                return (null, previous, true);
+
+            var planId = Approve(code, shownBefore, current, consumed, out var why);
+            if (planId != null) return (planId, new ApprovalVerdict(code, VerdictAccepted, string.Empty, planId), false);
+            if (consumed.Contains(code)) return (null, new ApprovalVerdict(code, VerdictAlreadyUsed, why, previous?.Code == code ? previous.PlanId : null), false);
+            return (null, new ApprovalVerdict(code, VerdictRefused, why, null), false);
+        }
     }
+
+    /// <summary>The durable verdict on the code currently typed in the settings (shown in System &gt; Status when refused).</summary>
+    public sealed record ApprovalVerdict(string Code, string Verdict, string Reason, string? PlanId);
 }

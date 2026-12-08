@@ -8,6 +8,7 @@ internal static class AddOnlyRulesSpecs
     {
         ("Add-only: a multi-recording or zero-track candidate, or a track that already has a file, is refused (synthetic decisions)", Candidates),
         ("Add-only approval codes: ambiguous, stale, colliding and consumed codes approve nothing; only the shown plan is approved", Codes),
+        ("Add-only approval lifecycle: every typed code ends in one explicit verdict; a refusal is sticky (never accepted later on its own) until the field is cleared", Lifecycle),
     };
 
     private static void Check(bool condition, string message)
@@ -39,5 +40,45 @@ internal static class AddOnlyRulesSpecs
             "a code matching two current proposals approves nothing (ambiguous)");
         Check(AddOnlyRules.Approve("ABC123", Array.Empty<ShownCode>(), new[] { a }, none, out _) == null, "a code never shown before approves nothing");
         Check(AddOnlyRules.Code("plan-a") == AddOnlyRules.Code("plan-a") && AddOnlyRules.Code("plan-a").Length == 6, "codes are deterministic, 6 characters");
+    }
+
+    // The reported production shape: a Ready proposal is shown, the operator types its code, the next cycle
+    // finds the download Blocked, and later cycles find the SAME proposal Ready again.
+    private static void Lifecycle()
+    {
+        var a = new ShownCode("ABC123", "plan-a");
+        var none = Array.Empty<ShownCode>();
+        var unused = Array.Empty<string>();
+
+        // Cycle 2 (the proposal vanished): an explicit, recorded refusal.
+        var (plan, refused, sticky) = AddOnlyRules.Settle("abc123", null, new[] { a }, none, unused);
+        Check(plan == null && refused.Verdict == AddOnlyRules.VerdictRefused && refused.Code == "ABC123" && !sticky && refused.Reason.Contains("no current proposal", StringComparison.Ordinal),
+            "a code whose proposal changed before the next cycle is refused explicitly");
+
+        // Cycle 3 (Ready again, but not shown in cycle 2) and cycle 4 (shown in 3 and current in 4): the old code would have
+        // been ACCEPTED in cycle 4. The refusal is sticky instead: the operator never sees a code silently come back to life.
+        var (plan3, again3, sticky3) = AddOnlyRules.Settle("ABC123", refused, none, new[] { a }, unused);
+        Check(plan3 == null && sticky3 && again3 == refused, "the returning proposal does not revive a refused code (cycle 3)");
+        var (plan4, again4, sticky4) = AddOnlyRules.Settle("ABC123", again3, new[] { a }, new[] { a }, unused);
+        Check(plan4 == null && sticky4 && again4.Verdict == AddOnlyRules.VerdictRefused, "shown and current again, a refused code is still not accepted (cycle 4)");
+        Check(AddOnlyRules.Approve("ABC123", new[] { a }, new[] { a }, unused, out _) == "plan-a", "control: without the sticky refusal the same inputs would approve");
+
+        // Clearing the field ends the refusal; typing the shown code then approves exactly that plan, once.
+        var (planClear, cleared, _) = AddOnlyRules.Settle("  ", again4, new[] { a }, new[] { a }, unused);
+        Check(planClear == null && cleared.Verdict == AddOnlyRules.VerdictNone, "a cleared field records no verdict and approves nothing");
+        var (planNew, accepted, _) = AddOnlyRules.Settle("ABC123", cleared, new[] { a }, new[] { a }, unused);
+        Check(planNew == "plan-a" && accepted.Verdict == AddOnlyRules.VerdictAccepted && accepted.PlanId == "plan-a", "after clearing, the current shown code approves exactly its plan");
+        var (planReplay, used, _) = AddOnlyRules.Settle("ABC123", accepted, new[] { a }, new[] { a }, new[] { "ABC123" });
+        Check(planReplay == null && used.Verdict == AddOnlyRules.VerdictAlreadyUsed, "an accepted code is consumed: the next cycle reports it as already used");
+
+        // A DIFFERENT code is evaluated on its own merits (a typo, then the right code).
+        var (typo, typoVerdict, _) = AddOnlyRules.Settle("ZZZ999", null, new[] { a }, new[] { a }, unused);
+        Check(typo == null && typoVerdict.Verdict == AddOnlyRules.VerdictRefused, "a code no proposal has is refused");
+        Check(AddOnlyRules.Settle("ABC123", typoVerdict, new[] { a }, new[] { a }, unused).PlanId == "plan-a", "a refusal of one code never blocks a different, current code");
+
+        // An unreadable earlier verdict ("*") refuses whatever is typed until the field is cleared.
+        var unreadable = new ApprovalVerdict("*", AddOnlyRules.VerdictRefused, "the previous approval status could not be read", null);
+        var (planBad, _, stickyBad) = AddOnlyRules.Settle("ABC123", unreadable, new[] { a }, new[] { a }, unused);
+        Check(planBad == null && stickyBad, "an unreadable approval status never lets a code through");
     }
 }

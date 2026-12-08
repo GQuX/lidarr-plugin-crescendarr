@@ -29,6 +29,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public List<ImportDecision<LocalTrack>> Decisions = new List<ImportDecision<LocalTrack>>();
         public Dictionary<string, ImportDecision<LocalTrack>> ByCandidate = new Dictionary<string, ImportDecision<LocalTrack>>(StringComparer.Ordinal);
         public Dictionary<string, string> IncomingSha = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The download's SOURCE identity: every audio file stock found in the observed folder with its SHA-256, recorded
+        /// once by <see cref="HostAdapter.Observe"/> and never narrowed. <see cref="IncomingSha"/> may later hold only the
+        /// files selected for import (selective Add-only), which depends on the planner's verdict, not on the download.
+        /// </summary>
+        public Dictionary<string, string> SourceSha = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        /// <summary>Diagnostics only: the stock identification evidence behind the executability verdict (e.g. AcoustID participation).</summary>
+        public string StockEvidence;
         public Artist Artist;
         public Album Album;
         public AlbumRelease MonitoredRelease;
@@ -199,6 +209,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 o.ByCandidate[key] = decision;
                 o.IncomingSha[key] = Disk.Sha(decision.Item.Path);
             }
+
+            o.SourceSha = new Dictionary<string, string>(o.IncomingSha, StringComparer.Ordinal);
 
             // M22: a client may report "Completed" for a job with a missing article (real SABnzbd without par2 does). Every
             // incoming MP3 must be an unbroken MPEG frame chain, or the whole download is refused with the reason.

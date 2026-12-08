@@ -149,6 +149,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var staged = exec.Where(d => !d.Item.ExistingFile && keys.Contains(Path.GetFileName(d.Item.Path))).ToList();
             bool OnTarget(LocalTrack l) => l.Tracks?.Count == 1 && l.Release?.Id == o.MonitoredRelease.Id && l.Tracks[0].TrackFileId == 0 &&
                 (targets == null || (targets.TryGetValue(Path.GetFileName(l.Path), out var t) && t == l.Tracks[0].Id));
+            o.StockEvidence = AcoustIdEvidence(exec.Select(d => d.Item));
             if (staged.Count == keys.Count && staged.All(d => d.Approved && OnTarget(d.Item)))
             {
                 why = null;
@@ -166,7 +167,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             var release = releases[0];
             release.NewDownload = true;   // exactly as ImportDecisionMaker before its album specifications
-            var rejecting = _albumSpecifications.Where(s => !s.IsSatisfiedBy(release, null).Accepted).Select(s => s.GetType().Name).ToList();
+            o.StockEvidence = AcoustIdEvidence(release.LocalTracks.Concat(release.ExistingTracks ?? new List<LocalTrack>()));
+            var albumVerdicts = _albumSpecifications.Select(s => (Name: s.GetType().Name, Verdict: s.IsSatisfiedBy(release, null))).Where(v => !v.Verdict.Accepted).ToList();
+            var rejecting = albumVerdicts.Select(v => v.Name).ToList();
             var missingCatalog = release.TrackMapping?.MBExtra?.Count ?? -1;
             var unmatchedFiles = release.TrackMapping?.LocalExtra?.Count ?? -1;
             var stillMissing = o.AlbumTracks.Count(t => t.TrackFileId == 0) - keys.Count;
@@ -175,7 +178,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var locals = release.LocalTracks.Where(l => stagedPaths.Contains(l.Path)).ToList();
             var trackRejecting = locals.SelectMany(l => _trackSpecifications.Where(s => !s.IsSatisfiedBy(l, null).Accepted).Select(s => s.GetType().Name + "@" + Path.GetFileName(l.Path))).ToList();
             var problems = new List<string>();
-            problems.AddRange(rejecting.Where(r => r != "NoMissingOrUnmatchedTracksSpecification").Select(r => "album:" + r));
+            // Stock's own rejection text (component names and percentages only) and whether AcoustID results took part:
+            // stock fingerprints NEW downloads through a web service, so this verdict can differ between cycles on unchanged bytes.
+            problems.AddRange(albumVerdicts.Where(v => v.Name != "NoMissingOrUnmatchedTracksSpecification")
+                .Select(v => "album:" + v.Name + (v.Name == "CloseAlbumMatchSpecification" ? $"[{v.Verdict.Reason}; {o.StockEvidence}]" : string.Empty)));
             if (rejecting.Contains("NoMissingOrUnmatchedTracksSpecification") && !(unmatchedFiles == 0 && missingCatalog > 0 && missingCatalog == stillMissing))
                 problems.Add($"album:NoMissingOrUnmatchedTracksSpecification(missing={missingCatalog},unmatched={unmatchedFiles},expectedMissing={stillMissing})");
             problems.AddRange(trackRejecting.Select(r => "track:" + r));
@@ -189,6 +195,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             partial = true;
             why = null;
             return locals.Select(l => new ImportDecision<LocalTrack>(l)).ToList();
+        }
+
+        /// <summary>How many of the files stock matched carried AcoustID results (stock's fingerprint lookup); diagnostics only.</summary>
+        private static string AcoustIdEvidence(IEnumerable<LocalTrack> tracks)
+        {
+            var all = tracks.Where(t => t != null).GroupBy(t => t.Path, StringComparer.Ordinal).Select(g => g.First()).ToList();
+            return $"acoustid={all.Count(t => t.AcoustIdResults != null)}/{all.Count}";
         }
 
         /// <summary>Every owned track of the monitored release: one row, its file present at that path with the row's size, unshared.</summary>
