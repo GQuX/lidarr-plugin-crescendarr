@@ -1435,7 +1435,9 @@ def lane_addonly_stranded_staging(lane: Lane) -> None:
         check(staging_state(lane) == {} and not ops_present(lane), "no staging copies, no claim, no operation remain")
         check(files_state(library) == before, "the library is byte-identical")
 
-        # (2) Crash at the same point.
+        # (2) Crash at the same point. The fault hook consumes its arm file but not the release file: remove it, or the
+        # second pause would end immediately.
+        (lane.faults / "release-after-staging-copies").unlink()
         (lane.faults / "pause-after-staging-copies").write_text("armed\n")
         start = len(host.text())
         host.push(addonly_body(plan))
