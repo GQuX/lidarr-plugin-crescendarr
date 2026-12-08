@@ -27,7 +27,7 @@ from run_disposable_m17 import Failure, check, files_state, note, sha, status  #
 from run_disposable_m18 import Lane, addonly_settings, prepare, recover, release_configure  # noqa: E402
 
 ALBUM = "Crescendarr Identity Album"
-LANES = ("add", "partial", "partial-interrupt", "cross-edition", "interrupt", "integrity", "race", "config", "stale-download")
+LANES = ("add", "partial", "partial-fingerprint-gap", "partial-interrupt", "cross-edition", "interrupt", "integrity", "race", "config", "stale-download")
 
 
 def db(lane: Lane, query: str, params: tuple = ()) -> list:
@@ -136,6 +136,31 @@ def lane_partial(lane: Lane) -> None:
         check(all(tracks[n][1] > 0 for n in (6, 7, 8)) and tracks[9][1] == 0 and tracks[10][1] == 0, "6-8 added; 9-10 stay missing (completeness is never faked)")
         verify_preserved(lane, before, "partial set", {6, 7, 8})
         check({p.name: sha(p) for p in (lane.watch / f"{ALBUM} [incomplete]").iterdir()} == source, "the source download is unchanged")
+    finally:
+        host.stop()
+
+
+def lane_partial_fingerprint_gap(lane: Lane) -> None:
+    """The production setting (Allow Fingerprinting = All Files). A partial set (9-10 stay missing) makes stock ask for
+    acoustic evidence; the AcoustID web service has no entry for synthetic audio (or is unreachable), so stock's lookup
+    yields nothing. Crescendarr never treats that as identity evidence: not executable, nothing imported, with the reason.
+    Control: the SAME bytes and library with fingerprinting off (stock asks for no evidence) are executable."""
+    host = boot(lane)
+    try:
+        folder = f"{ALBUM} [incomplete]"
+        before = snapshot(lane)
+        blocked = selective_plan(lane, host, folder)
+        note(f"FINGERPRINT_GAP executable={blocked.get('executable')} blocked={blocked.get('blocked', '')[:500]}")
+        check(blocked["executable"] == "False", "allFiles: the partial set is not executable without acoustic evidence")
+        check("fingerprint:EVIDENCE_UNAVAILABLE" in blocked["blocked"] or "CloseAlbumMatchSpecification" in blocked["blocked"],
+              "the refusal names the missing fingerprint evidence (or stock's own rejection if AcoustID answered)")
+        check(snapshot(lane) == before and all(identity_tracks(lane)[n][1] == 0 for n in (6, 7, 8)), "nothing imported; library unchanged")
+        media = host.api("GET", "config/mediamanagement")
+        media["allowFingerprinting"] = "never"
+        host.api("PUT", f"config/mediamanagement/{media['id']}", media)
+        control = selective_plan(lane, host, folder)
+        check(control["executable"] == "True" and control["partial"] == "True", "control: fingerprinting off, the same set is executable (typed partial-set exception)")
+        check(snapshot(lane) == before, "planning changed nothing")
     finally:
         host.stop()
 
@@ -322,8 +347,8 @@ def main() -> int:
     runner = Path(os.environ["RUNNER_TEMP"]).resolve()
     base = Path(tempfile.mkdtemp(prefix=f"crescendarr-selective-{name}-", dir=runner)).resolve()
     try:
-        lane = prepare(bin_dir, plugin, seeder, base, "identity")
-        {"add": lane_add, "partial": lane_partial, "partial-interrupt": lane_partial_interrupt, "cross-edition": lane_cross_edition, "interrupt": lane_interrupt, "integrity": lane_integrity,
+        lane = prepare(bin_dir, plugin, seeder, base, "identity", "allFiles" if name == "partial-fingerprint-gap" else "never")
+        {"add": lane_add, "partial": lane_partial, "partial-fingerprint-gap": lane_partial_fingerprint_gap, "partial-interrupt": lane_partial_interrupt, "cross-edition": lane_cross_edition, "interrupt": lane_interrupt, "integrity": lane_integrity,
          "race": lane_race, "config": lane_config, "stale-download": lane_stale_download}[name](lane)
         note(f"SELECTIVE_LANE_COMPLETE {name}")
         return 0

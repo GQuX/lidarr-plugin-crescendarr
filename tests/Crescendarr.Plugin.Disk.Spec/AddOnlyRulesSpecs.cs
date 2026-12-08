@@ -1,3 +1,4 @@
+using System.Text.Json;
 using NzbDrone.Core.Plugins.Crescendarr;
 
 // Guarded manual Add-only: the pure rules. The multi-recording case uses SYNTHETIC decisions: no practical stock fixture
@@ -8,6 +9,10 @@ internal static class AddOnlyRulesSpecs
     {
         ("Add-only: a multi-recording or zero-track candidate, or a track that already has a file, is refused (synthetic decisions)", Candidates),
         ("Add-only approval codes: ambiguous, stale, colliding and consumed codes approve nothing; only the shown plan is approved", Codes),
+        ("Add-only approval lifecycle: every typed code ends in one explicit verdict; a refusal is sticky (never accepted later on its own) until the field is cleared", Lifecycle),
+        ("Add-only recovery codes: the same sticky lifecycle; a stale recovery code never becomes actionable later; a code shared by a proposal and a recovery is ambiguous", Recovery),
+        ("Add-only approval state: missing, empty, malformed, unknown-valued, inconsistent and unreadable records fail closed (refuse any code until cleared)", VerdictRecords),
+        ("Add-only approval state lifecycle: a first installation needs no files; once history exists, a lost or unreadable status or used-code list fails closed across restarts until an explicit owner action", StateLifecycle),
     };
 
     private static void Check(bool condition, string message)
@@ -39,5 +44,201 @@ internal static class AddOnlyRulesSpecs
             "a code matching two current proposals approves nothing (ambiguous)");
         Check(AddOnlyRules.Approve("ABC123", Array.Empty<ShownCode>(), new[] { a }, none, out _) == null, "a code never shown before approves nothing");
         Check(AddOnlyRules.Code("plan-a") == AddOnlyRules.Code("plan-a") && AddOnlyRules.Code("plan-a").Length == 6, "codes are deterministic, 6 characters");
+    }
+
+    // The reported production shape: a Ready proposal is shown, the operator types its code, the next cycle
+    // finds the download Blocked, and later cycles find the SAME proposal Ready again.
+    private static void Lifecycle()
+    {
+        var a = new ShownCode("ABC123", "plan:plan-a");
+        var none = Array.Empty<ShownCode>();
+        var unused = Array.Empty<string>();
+
+        // Cycle 2 (the proposal vanished): an explicit, recorded refusal.
+        var (plan, refused, sticky) = AddOnlyRules.Settle("abc123", null, new[] { a }, none, unused);
+        Check(plan == null && refused.Verdict == AddOnlyRules.VerdictRefused && refused.Code == "ABC123" && !sticky && refused.Reason.Contains("no current proposal", StringComparison.Ordinal),
+            "a code whose proposal changed before the next cycle is refused explicitly");
+
+        // Cycle 3 (Ready again, but not shown in cycle 2) and cycle 4 (shown in 3 and current in 4): the old code would have
+        // been ACCEPTED in cycle 4. The refusal is sticky instead: the operator never sees a code silently come back to life.
+        var (plan3, again3, sticky3) = AddOnlyRules.Settle("ABC123", refused, none, new[] { a }, unused);
+        Check(plan3 == null && sticky3 && again3 == refused, "the returning proposal does not revive a refused code (cycle 3)");
+        var (plan4, again4, sticky4) = AddOnlyRules.Settle("ABC123", again3, new[] { a }, new[] { a }, unused);
+        Check(plan4 == null && sticky4 && again4.Verdict == AddOnlyRules.VerdictRefused, "shown and current again, a refused code is still not accepted (cycle 4)");
+        Check(AddOnlyRules.Approve("ABC123", new[] { a }, new[] { a }, unused, out _) == "plan:plan-a", "control: without the sticky refusal the same inputs would approve");
+
+        // Clearing the field ends the refusal; typing the shown code then approves exactly that plan, once.
+        var (planClear, cleared, _) = AddOnlyRules.Settle("  ", again4, new[] { a }, new[] { a }, unused);
+        Check(planClear == null && cleared.Verdict == AddOnlyRules.VerdictNone, "a cleared field records no verdict and approves nothing");
+        var (planNew, accepted, _) = AddOnlyRules.Settle("ABC123", cleared, new[] { a }, new[] { a }, unused);
+        Check(planNew == "plan:plan-a" && accepted.Verdict == AddOnlyRules.VerdictAccepted && accepted.Target == "plan:plan-a", "after clearing, the current shown code approves exactly its plan");
+        var (planReplay, used, _) = AddOnlyRules.Settle("ABC123", accepted, new[] { a }, new[] { a }, new[] { "ABC123" });
+        Check(planReplay == null && used.Verdict == AddOnlyRules.VerdictAlreadyUsed, "an accepted code is consumed: the next cycle reports it as already used");
+
+        // A DIFFERENT code is evaluated on its own merits (a typo, then the right code).
+        var (typo, typoVerdict, _) = AddOnlyRules.Settle("ZZZ999", null, new[] { a }, new[] { a }, unused);
+        Check(typo == null && typoVerdict.Verdict == AddOnlyRules.VerdictRefused, "a code no proposal has is refused");
+        Check(AddOnlyRules.Settle("ABC123", typoVerdict, new[] { a }, new[] { a }, unused).Target == "plan:plan-a", "a refusal of one code never blocks a different, current code");
+
+        // Every verdict Settle writes is a valid record (it round-trips through the strict reader).
+        foreach (var v in new[] { refused, cleared, accepted, used, typoVerdict })
+            Check(AddOnlyRules.ParseVerdict(true, System.Text.Json.JsonSerializer.Serialize(v)) == v, $"a written {v.Verdict} verdict reads back unchanged");
+
+        // An unreadable earlier verdict ("*") refuses whatever is typed until the field is cleared.
+        var unreadable = new ApprovalVerdict("*", AddOnlyRules.VerdictRefused, "the previous approval status could not be read", null);
+        var (planBad, _, stickyBad) = AddOnlyRules.Settle("ABC123", unreadable, new[] { a }, new[] { a }, unused);
+        Check(planBad == null && stickyBad, "an unreadable approval status never lets a code through");
+    }
+
+    private static void Recovery()
+    {
+        var unused = Array.Empty<string>();
+        var recovery = new ShownCode("REC123", AddOnlyRules.RecoveryTarget + "op-1");
+        var none = Array.Empty<ShownCode>();
+
+        // A recovery code typed while the recovery is shown, but the operation is resolved or changed before the next cycle.
+        var (t1, refused, _) = AddOnlyRules.Settle("REC123", null, new[] { recovery }, none, unused);
+        Check(t1 == null && refused.Verdict == AddOnlyRules.VerdictRefused, "a recovery code whose recovery vanished is refused explicitly");
+        var (t2, _, sticky2) = AddOnlyRules.Settle("REC123", refused, none, new[] { recovery }, unused);
+        var (t3, _, sticky3) = AddOnlyRules.Settle("REC123", refused, new[] { recovery }, new[] { recovery }, unused);
+        Check(t2 == null && t3 == null && sticky2 && sticky3, "the same recovery reappearing never makes the refused code actionable later");
+
+        var (t4, accepted, _) = AddOnlyRules.Settle("REC123", null, new[] { recovery }, new[] { recovery }, unused);
+        Check(t4 == AddOnlyRules.RecoveryTarget + "op-1" && accepted.Verdict == AddOnlyRules.VerdictAccepted, "a shown, current recovery code approves exactly that recovery");
+        Check(AddOnlyRules.Settle("REC123", accepted, new[] { recovery }, new[] { recovery }, new[] { "REC123" }).Verdict.Verdict == AddOnlyRules.VerdictAlreadyUsed, "a recovery code works once");
+
+        var proposal = new ShownCode("REC123", AddOnlyRules.PlanTarget + "plan-x");
+        var (t5, ambiguous, _) = AddOnlyRules.Settle("REC123", null, new[] { recovery, proposal }, new[] { recovery, proposal }, unused);
+        Check(t5 == null && ambiguous.Reason.Contains("ambiguous", StringComparison.Ordinal), "a code shared by a proposal and a recovery approves nothing");
+    }
+
+    private static void VerdictRecords()
+    {
+        bool RefusesAny(ApprovalVerdict? v) => v is { Verdict: AddOnlyRules.VerdictRefused, Code: AddOnlyRules.AnyCode } &&
+            AddOnlyRules.Settle("ABC123", v, new[] { new ShownCode("ABC123", "plan:p") }, new[] { new ShownCode("ABC123", "plan:p") }, Array.Empty<string>()).Target == null;
+
+        Check(AddOnlyRules.ParseVerdict(false, null) == null, "no status file: no previous verdict");
+        var bad = new (string Json, string Why)[]
+        {
+            ("", "empty file"),
+            ("{", "truncated JSON"),
+            ("null", "JSON null"),
+            ("[]", "an array"),
+            ("{}", "missing fields"),
+            ("{\"Code\":\"ABC123\",\"Verdict\":\"Approved\",\"Reason\":\"\",\"Target\":\"plan:p\"}", "unknown verdict value"),
+            ("{\"Code\":\"ABC123\",\"Verdict\":\"accepted\",\"Reason\":\"\",\"Target\":\"plan:p\"}", "wrong-case verdict value"),
+            ("{\"Code\":\"ABC123\",\"Verdict\":\"Accepted\",\"Reason\":\"\",\"Target\":null}", "Accepted without a target"),
+            ("{\"Code\":\"ABC123\",\"Verdict\":\"Accepted\",\"Reason\":\"\",\"Target\":\"p\"}", "Accepted with an untyped target"),
+            ("{\"Code\":\"*\",\"Verdict\":\"Accepted\",\"Reason\":\"\",\"Target\":\"plan:p\"}", "Accepted wildcard"),
+            ("{\"Code\":\"abc123\",\"Verdict\":\"Accepted\",\"Reason\":\"\",\"Target\":\"plan:p\"}", "non-normalized code"),
+            ("{\"Code\":\"ABC123\",\"Verdict\":\"Refused\",\"Reason\":\"\",\"Target\":null}", "Refused without a reason"),
+            ("{\"Code\":\"ABC123\",\"Verdict\":\"Refused\",\"Reason\":\"x\",\"Target\":\"plan:p\"}", "Refused with a target"),
+            ("{\"Code\":\"ABC123\",\"Verdict\":\"None\",\"Reason\":\"\",\"Target\":null}", "None with a code"),
+            ("{\"Code\":\"\",\"Verdict\":\"Refused\",\"Reason\":\"x\",\"Target\":null}", "Refused with an empty code"),
+            ("{\"Code\":\"ABC123\",\"Verdict\":\"AlreadyUsed\",\"Reason\":\"\",\"Target\":null}", "AlreadyUsed without a reason"),
+            ("{\"Code\":\"ABC123\",\"Verdict\":\"Accepted\",\"Reason\":\"\",\"Target\":\"plan:p\",\"Extra\":1}", "an unknown field"),
+            ("{\"Code\":7,\"Verdict\":\"Refused\",\"Reason\":\"x\",\"Target\":null}", "a wrong field type"),
+        };
+        foreach (var (json, why) in bad)
+            Check(RefusesAny(AddOnlyRules.ParseVerdict(true, json)), $"{why}: fails closed (any code refused until the field is cleared)");
+        Check(RefusesAny(AddOnlyRules.ParseVerdict(true, null, "IOException")), "an unreadable file fails closed");
+
+        var invalid = AddOnlyRules.ParseVerdict(true, "{");
+        Check(AddOnlyRules.Settle("", invalid, Array.Empty<ShownCode>(), Array.Empty<ShownCode>(), Array.Empty<string>()).Verdict.Verdict == AddOnlyRules.VerdictNone,
+            "clearing the field replaces an invalid record with a valid None");
+        var good = new ApprovalVerdict("ABC123", AddOnlyRules.VerdictRefused, "stale", null);
+        Check(AddOnlyRules.ParseVerdict(true, System.Text.Json.JsonSerializer.Serialize(good)) == good, "a valid refusal reads back exactly");
+    }
+
+    /// <summary>The approval files as the host keeps them; every cycle loads them afresh (a cycle after a restart is identical).</summary>
+    private sealed class Store
+    {
+        public string? LedgerAppData, LedgerRoot, Status, Consumed;
+        public bool StatusUnreadable, ConsumedUnreadable;
+
+        public AddOnlyRules.ApprovalState Load() => AddOnlyRules.LoadState(LedgerAppData != null || LedgerRoot != null,
+            Status == null ? new AddOnlyRules.StateFile(false) : StatusUnreadable ? new AddOnlyRules.StateFile(true, null, "IOException") : new AddOnlyRules.StateFile(true, Status),
+            Consumed == null ? new AddOnlyRules.StateFile(false) : ConsumedUnreadable ? new AddOnlyRules.StateFile(true, null, "IOException") : new AddOnlyRules.StateFile(true, Consumed));
+
+        /// <summary>One cycle, applied in the host's order: ledger (both copies), status, used codes.</summary>
+        public AddOnlyRules.ApprovalStep Cycle(string code, ShownCode[] shown)
+        {
+            var step = AddOnlyRules.Step(code, Load(), shown, shown);
+            if (step.WriteLedger) { LedgerAppData ??= "{}"; LedgerRoot ??= "{}"; }
+            if (step.WriteStatus) { Status = JsonSerializer.Serialize(step.Verdict); StatusUnreadable = false; }
+            if (step.WriteConsumed != null) { Consumed = JsonSerializer.Serialize(step.WriteConsumed); ConsumedUnreadable = false; }
+            return step;
+        }
+
+        public bool Empty => LedgerAppData == null && LedgerRoot == null && Status == null && Consumed == null;
+    }
+
+    private static void StateLifecycle()
+    {
+        var a = new ShownCode("ABC123", "plan:plan-a");
+        var shown = new[] { a };
+        var none = Array.Empty<ShownCode>();
+
+        // First installation, approval field empty: works with no files and creates none (any number of cycles/restarts).
+        var fresh = new Store();
+        for (var i = 0; i < 3; i++) Check(fresh.Cycle("", shown).Target == null && fresh.Empty, "first installation, empty field: nothing required, nothing written");
+        Check(!fresh.Load().Established && fresh.Load().ConsumedProblem == null && fresh.Load().Previous == null, "first installation is not 'established'");
+
+        // First installation, first code: the ledger is established (both copies) before anything else; the code is accepted.
+        var s = new Store();
+        var first = s.Cycle("abc123", shown);
+        Check(first.Target == "plan:plan-a" && s.LedgerAppData != null && s.LedgerRoot != null && s.Consumed!.Contains("ABC123"), "the first code is accepted on a clean installation and establishes the ledger");
+
+        // Missing used-code list after a successful approval: the consumed code must not become usable again, across restarts.
+        s.Consumed = null;
+        for (var i = 0; i < 3; i++)
+        {
+            var again = s.Cycle("ABC123", shown);
+            Check(again.Target == null && again.Verdict!.Verdict == AddOnlyRules.VerdictRefused && again.Verdict.Reason.Contains("missing", StringComparison.Ordinal),
+                $"restart {i}: a lost used-code list never makes the consumed code actionable");
+        }
+
+        Check(s.Cycle("DEF456", new[] { new ShownCode("DEF456", "plan:plan-b") }).Target == null, "with the list lost, every other code is refused too");
+        Check(!s.Cycle(AddOnlyRules.ResetUsedCodes, shown).Reset, "the reset phrase typed WITHOUT an observed empty field does nothing (a value left in the field can never reset)");
+        Check(s.Cycle("", shown).Verdict!.Verdict == AddOnlyRules.VerdictNone, "clearing the field is observed");
+        Check(s.Cycle("ABC123", shown).Target == null, "clearing alone does not restore the lost list: the consumed code is still refused");
+        s.Cycle("", shown);
+        var reset = s.Cycle(AddOnlyRules.ResetUsedCodes, shown);
+        Check(reset.Reset && reset.Target == null && s.Consumed != null, "explicit owner action: clear, one cycle, type the reset phrase: the list is re-established");
+        Check(s.Cycle(AddOnlyRules.ResetUsedCodes, shown).Target == null && !s.Cycle(AddOnlyRules.ResetUsedCodes, shown).Reset, "the reset is one-shot while the phrase stays in the field");
+        s.Consumed = null;
+        Check(!s.Cycle(AddOnlyRules.ResetUsedCodes, shown).Reset, "losing the list again with the phrase still typed never resets it again on its own");
+
+        // Missing status after a sticky refusal: the refused code must not become actionable when its proposal returns.
+        var r = new Store();
+        var refused = r.Cycle("ABC123", none);   // typed, but the proposal is gone
+        Check(refused.Verdict!.Verdict == AddOnlyRules.VerdictRefused && r.LedgerRoot != null, "a refusal is recorded and the ledger is established");
+        Check(r.Load().ConsumedProblem == null && r.Consumed == "[]", "establishing the ledger creates the empty used-code list: no spurious 'missing' state after a refusal alone");
+        r.Status = null;
+        for (var i = 0; i < 3; i++)
+            Check(r.Cycle("ABC123", shown).Target == null && r.Load().Previous!.Code == AddOnlyRules.AnyCode, $"restart {i}: a lost status after a refusal refuses ANY code (the proposal is back, still nothing)");
+        Check(r.Cycle("", shown).Verdict!.Verdict == AddOnlyRules.VerdictNone && r.Cycle("ABC123", shown).Target == "plan:plan-a",
+            "only clearing the field (explicit owner action) and typing the shown code approves");
+
+        // Unreadable state during restarts.
+        var u = new Store();
+        u.Cycle("ABC123", shown);
+        u.ConsumedUnreadable = true;
+        Check(u.Cycle("ABC123", shown).Target == null && u.Load().ConsumedProblem!.Contains("could not be read", StringComparison.Ordinal), "an unreadable used-code list refuses every code");
+        u.ConsumedUnreadable = false;
+        u.StatusUnreadable = true;
+        Check(u.Cycle("XYZ789", new[] { new ShownCode("XYZ789", "plan:plan-x") }).Target == null, "an unreadable status refuses any code");
+
+        // Losing the whole AppData approval folder (status, list and its ledger copy): the data-root ledger copy still says
+        // history exists, so nothing is treated as a first installation; the AppData copy is restored on the next cycle.
+        var l = new Store();
+        l.Cycle("ABC123", shown);
+        l.LedgerAppData = null; l.Status = null; l.Consumed = null;
+        Check(l.Load().Established && l.Load().ConsumedProblem != null, "one surviving ledger copy keeps the state established");
+        Check(l.Cycle("ABC123", shown).Target == null && l.LedgerAppData != null, "the consumed code stays refused; the missing ledger copy is mirrored back");
+        var m = new Store();
+        m.Cycle("ABC123", shown);
+        m.LedgerRoot = null; m.Consumed = null;
+        Check(m.Cycle("ABC123", shown).Target == null && m.LedgerRoot != null, "the same with the data-root copy lost (e.g. a replaced data root)");
     }
 }

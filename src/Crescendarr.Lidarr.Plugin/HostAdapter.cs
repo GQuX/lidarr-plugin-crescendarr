@@ -29,6 +29,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public List<ImportDecision<LocalTrack>> Decisions = new List<ImportDecision<LocalTrack>>();
         public Dictionary<string, ImportDecision<LocalTrack>> ByCandidate = new Dictionary<string, ImportDecision<LocalTrack>>(StringComparer.Ordinal);
         public Dictionary<string, string> IncomingSha = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The download's SOURCE identity: every audio file stock found in the observed folder with its SHA-256, recorded
+        /// once by <see cref="HostAdapter.Observe"/> and never narrowed. <see cref="IncomingSha"/> may later hold only the
+        /// files selected for import (selective Add-only), which depends on the planner's verdict, not on the download.
+        /// </summary>
+        public Dictionary<string, string> SourceSha = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        /// <summary>Diagnostics only: the stock identification evidence behind the executability verdict (e.g. AcoustID participation).</summary>
+        public string StockEvidence;
         public Artist Artist;
         public Album Album;
         public AlbumRelease MonitoredRelease;
@@ -98,6 +108,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         private readonly IEnumerable<IImportDecisionEngineSpecification<LocalTrack>> _trackSpecifications;
         private readonly IEnumerable<IImportDecisionEngineSpecification<LocalAlbumRelease>> _albumSpecifications;
         private readonly NzbDrone.Core.MediaFiles.TrackImport.Identification.IIdentificationService _identification;
+
+        /// <summary>Read only: whether stock may fingerprint new downloads (AllowFingerprinting) and whether fpcalc is set up.</summary>
+        private readonly NzbDrone.Core.Configuration.IConfigService _config;
+        private readonly NzbDrone.Core.Parser.IFingerprintingService _fingerprinting;
 #endif
 
         public HostAdapter(IDownloadClientFactory clients, IDiskScanService diskScan, IMakeImportDecision decisions, IAlbumService albums,
@@ -106,11 +120,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 #if !CRESCENDARR_AUDIT_BUILD
             , IEnumerable<IImportDecisionEngineSpecification<LocalTrack>> trackSpecifications,
             IEnumerable<IImportDecisionEngineSpecification<LocalAlbumRelease>> albumSpecifications,
-            NzbDrone.Core.MediaFiles.TrackImport.Identification.IIdentificationService identification
+            NzbDrone.Core.MediaFiles.TrackImport.Identification.IIdentificationService identification,
+            NzbDrone.Core.Configuration.IConfigService config, NzbDrone.Core.Parser.IFingerprintingService fingerprinting
 #endif
             )
         {
 #if !CRESCENDARR_AUDIT_BUILD
+            _config = config;
+            _fingerprinting = fingerprinting;
             _trackSpecifications = trackSpecifications;
             _albumSpecifications = albumSpecifications;
             _identification = identification;
@@ -133,9 +150,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// ALWAYS NewDownload=true: stock ImportDecisionMaker sets ExistingFile = !NewDownload, and an
         /// "existing" decision is imported IN PLACE wherever the file lives (observed on the real daemon).
         /// </remarks>
-        public List<ImportDecision<LocalTrack>> Decide(string folder, DownloadClientItem item)
+        public List<ImportDecision<LocalTrack>> Decide(string folder, DownloadClientItem item) => DecideFiles(_diskScan.GetAudioFiles(folder).ToList(), item);
+
+        private List<ImportDecision<LocalTrack>> DecideFiles(List<System.IO.Abstractions.IFileInfo> files, DownloadClientItem item)
         {
-            var files = _diskScan.GetAudioFiles(folder).ToList();
             return _decisions.GetImportDecisions(files, null, new ImportDecisionMakerInfo { DownloadClientItem = item },
                 new ImportDecisionMakerConfig
                 {
@@ -191,13 +209,26 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public Observation Observe(DownloadClientItem item, int clientId, string watchFolder, string decisionFolder = null)
         {
             var o = new Observation { Item = item, ClientDefinitionId = clientId, WatchFolder = watchFolder, Folder = Path.GetFullPath(item.OutputPath.FullPath).TrimEnd('/') };
-            o.Decisions = Decide(decisionFolder ?? o.Folder, item);
+            var folder = decisionFolder ?? o.Folder;
+
+            // The SOURCE inventory comes from the disk listing (stock's audio-file definition, all subfolders), BEFORE and
+            // independent of any stock decision: rejected, unparsable or unmatched audio counts exactly like importable audio.
+            var audio = _diskScan.GetAudioFiles(folder).ToList();
+            var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var file in audio)
+            {
+                var sha = Disk.Sha(file.FullName);
+                hashes[file.FullName] = sha;
+                o.SourceSha[Path.GetRelativePath(folder, file.FullName).Replace(Path.DirectorySeparatorChar, '/')] = sha;
+            }
+
+            o.Decisions = DecideFiles(audio, item);
             foreach (var decision in o.Decisions)
             {
                 var key = Path.GetFileName(decision.Item.Path);
                 if (o.ByCandidate.ContainsKey(key)) { o.Blocked = "duplicate candidate file name"; continue; }
                 o.ByCandidate[key] = decision;
-                o.IncomingSha[key] = Disk.Sha(decision.Item.Path);
+                o.IncomingSha[key] = hashes.TryGetValue(decision.Item.Path, out var known) ? known : Disk.Sha(decision.Item.Path);
             }
 
             // M22: a client may report "Completed" for a job with a missing article (real SABnzbd without par2 does). Every

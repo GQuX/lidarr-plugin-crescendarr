@@ -315,6 +315,30 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public override NzbDrone.Core.HealthCheck.HealthCheck Check()
         {
+            var result = CheckCore();
+#if ADDONLY_BUILD
+            // An explicit refusal of the typed approval code stays visible until the field is cleared, whatever else is shown:
+            // it is prefixed to the message that takes priority (an error stays an error), or shown on its own.
+            var approval = CrescendarrImportExecutor.LoadApprovalState(_appFolder.AppDataFolder, CrescendarrGuard.TryRoot(out var approvalRoot, out _) ? approvalRoot : null);
+            var refusal = approval.Previous is { Verdict: AddOnlyRules.VerdictRefused } r
+                ? $"Crescendarr Add-only: approval code {(r.Code == AddOnlyRules.AnyCode ? "(any)" : r.Code)} was NOT accepted ({r.Reason}); nothing was imported or recovered. " +
+                  "A refused code is never acted on later on its own: clear \"Approve Add-only (code)\", wait for the next cycle, then type the code currently shown."
+                : null;
+            if (approval.ConsumedProblem != null)
+                refusal = (refusal == null ? string.Empty : refusal + " ") + $"Crescendarr Add-only: {approval.ConsumedProblem}; no approval code is accepted. " +
+                    $"To re-establish it: clear the field, wait for the next cycle, then type {AddOnlyRules.ResetUsedCodes}.";
+            if (refusal != null)
+            {
+                return result.Type == HealthCheckResult.Ok
+                    ? new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Warning, HealthCheckReason.ServerNotification, refusal)
+                    : new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), result.Type, result.Reason, refusal + " | " + result.Message);
+            }
+#endif
+            return result;
+        }
+
+        private NzbDrone.Core.HealthCheck.HealthCheck CheckCore()
+        {
             if (!CrescendarrGuard.TryRoot(out var root, out _))
             {
 #if ADDONLY_BUILD
@@ -365,7 +389,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         "unreadable record or several clients reporting one folder). Nothing is imported for them until an operator removes the record.");
 #if ADDONLY_BUILD
                 var proposalsPath = CrescendarrImportExecutor.ProposalsPath(_appFolder.AppDataFolder);
-                if (File.Exists(proposalsPath) && JsonSerializer.Deserialize<List<CrescendarrImportExecutor.AddOnlyProposalRecord>>(File.ReadAllText(proposalsPath)) is { Count: > 0 } proposals)
+                var proposals = File.Exists(proposalsPath) ? JsonSerializer.Deserialize<List<CrescendarrImportExecutor.AddOnlyProposalRecord>>(File.ReadAllText(proposalsPath)) : null;
+                if (proposals is { Count: > 0 })
                     return new NzbDrone.Core.HealthCheck.HealthCheck(GetType(), HealthCheckResult.Warning, HealthCheckReason.ServerNotification,
                         "Crescendarr Add-only: " + string.Join(" | ", proposals.Take(3).Select(p =>
                             $"\"{p.Album}\" can ADD {string.Join(", ", p.Add)}; untouched: {(p.Untouched.Count == 0 ? "none" : string.Join(", ", p.Untouched))}; " +
@@ -555,7 +580,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 #else
                     var observation = _adapter.Observe(item, clientId, watch);
 #endif
-                    var current = new SourceIdentity(clientId, item.DownloadId, folder, ContentDigest(observation.IncomingSha));
+                    // The source identity is the download's COMPLETE inventory, never the planner's selection: a changed verdict
+                    // on unchanged bytes is a re-evaluation, not "the download source changed".
+                    var current = new SourceIdentity(clientId, item.DownloadId, folder, ContentDigest(observation.SourceSha));
                     var disposition = observation.Blocked != null ? "Blocked" : observation.Plan?.Disposition.ToString() ?? "Blocked";
                     var evaluation = DownloadRegistryPolicy.Evaluation(disposition, observation.Plan?.PlanId, observation.Blocked);
                     var (evidence, evidenceOperation) = Evidence(root, raw, current);
@@ -652,7 +679,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     if (changed)
                     {
                         CrescendarrGuard.Emit(_logger, $"CYCLE_DOWNLOAD download=\"{item.DownloadId}\" disposition={disposition} state={state} plan={observation.Plan?.PlanId} " +
-                            $"previous={previousRecord?.State ?? "none"} reason=\"{observation.Blocked ?? decision.Reason}\"");
+                            $"previous={previousRecord?.State ?? "none"} reason=\"{observation.Blocked ?? decision.Reason}\"" +
+                            (observation.StockEvidence == null ? string.Empty : $" stockEvidence=\"{observation.StockEvidence}\""));
                     }
                 }
                 catch (Exception error) when (error is not OutOfMemoryException)
@@ -663,7 +691,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
 #if ADDONLY_BUILD
-            WriteProposalsAndApprove(proposals, recoveries, settings.ApproveCode);   // the Add-only operator surface only
+            WriteProposalsAndApprove(proposals, recoveries, settings.ApproveCode, root);   // the Add-only operator surface only
 #endif
             WriteCycleStatus(root, mode, null, counters);
             CrescendarrGuard.Emit(_logger, "CYCLE_SUMMARY " + string.Join(" ", counters.Select(c => c.Key + "=" + c.Value)));
@@ -744,9 +772,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             try
             {
                 var op = JsonDocument.Parse(File.ReadAllText(path)).RootElement;
-                var candidates = op.GetProperty("candidates").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString() ?? string.Empty, StringComparer.Ordinal);
+                // The operation's recorded source digest (complete download inventory). Operations written before it existed
+                // bound only their candidates: identical for full imports; for a selective one it differs and fails closed
+                // (CompletedForOtherSource -> IdentityConflict review), never a silent match.
+                var digest = op.TryGetProperty("sourceDigest", out var recorded) && recorded.ValueKind == JsonValueKind.String
+                    ? recorded.GetString()
+                    : ContentDigest(op.GetProperty("candidates").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString() ?? string.Empty, StringComparer.Ordinal));
                 return op.GetProperty("clientId").GetInt32() == current.ClientId && op.GetProperty("downloadId").GetString() == current.DownloadId &&
-                    Path.GetFullPath(op.GetProperty("downloadFolder").GetString()).TrimEnd('/') == current.Folder && ContentDigest(candidates) == current.ContentDigest;
+                    Path.GetFullPath(op.GetProperty("downloadFolder").GetString()).TrimEnd('/') == current.Folder && digest == current.ContentDigest;
             }
             catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException)
             {
@@ -852,7 +885,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// typed a CURRENT code that was not used before, queues exactly that plan's Add-only import (it re-validates
         /// everything). Each code is consumed once; a stale code is reported, never acted upon.
         /// </summary>
-        private void WriteProposalsAndApprove(List<AddOnlyProposalRecord> proposals, List<ShownCode> recoveries, string approveCode)
+        private void WriteProposalsAndApprove(List<AddOnlyProposalRecord> proposals, List<ShownCode> recoveries, string approveCode, string root)
         {
             var folder = Path.Combine(_appFolder.AppDataFolder, JournalRoot.MarkerFolder);
             Directory.CreateDirectory(folder);
@@ -875,37 +908,89 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             Disk.WriteDurable(Path.Combine(folder, "proposals.md"), md.ToString(), replace: true);
 
             var code = (approveCode ?? string.Empty).Trim().ToUpperInvariant();
+            var state = LoadApprovalState(_appFolder.AppDataFolder, root);
+            var shownBefore = shownProposals.Select(p => new ShownCode(p.Code, AddOnlyRules.PlanTarget + p.PlanId))
+                .Concat(shownRecoveries.Select(r => new ShownCode(r.Code, AddOnlyRules.RecoveryTarget + r.PlanId))).ToList();
+            var current = proposals.Select(p => new ShownCode(p.Code, AddOnlyRules.PlanTarget + p.PlanId))
+                .Concat(recoveries.Select(r => new ShownCode(r.Code, AddOnlyRules.RecoveryTarget + r.PlanId))).ToList();
+
+            // Proposals and recoveries go through ONE lifecycle (AddOnlyRules.Step): a code approves only what was shown under it in
+            // the previous cycle and is current now, once; any refusal is explicit, recorded and sticky; lost approval state after
+            // history exists fails closed. Applied in order: ledger, status, used codes, then the action.
+            var step = AddOnlyRules.Step(code, state, shownBefore, current);
+            if (step.WriteLedger)
+            {
+                foreach (var ledger in LedgerPaths(_appFolder.AppDataFolder, root).Where(l => !Disk.Occupied(l)))
+                    Disk.WriteDurable(ledger, JsonSerializer.Serialize(new { schema = 1, establishedUtc = DateTime.UtcNow }), replace: false);
+            }
+
+            if (step.WriteStatus) Disk.WriteDurable(ApprovalStatusPath(_appFolder.AppDataFolder), JsonSerializer.Serialize(step.Verdict), replace: true);
+            if (step.WriteConsumed != null) Disk.WriteDurable(ConsumedPath(_appFolder.AppDataFolder), JsonSerializer.Serialize(step.WriteConsumed), replace: true);
             if (code.Length == 0) return;
-            var consumedPath = Path.Combine(folder, "approvals.json");
-            var consumed = ReadList<string>(consumedPath);
-
-            // A recovery code queues the explicit recovery command (an operator task); it never imports anything new.
-            if (AddOnlyRules.Approve(code, shownRecoveries, recoveries, consumed, out _) is { } operationId)
+            if (step.Reset)
             {
-                consumed.Add(code);
-                Disk.WriteDurable(consumedPath, JsonSerializer.Serialize(consumed), replace: true);
+                CrescendarrGuard.Emit(_logger, $"APPROVAL_LEDGER_RESET code={code} reason=\"{step.Verdict.Reason}\" (clear the field before typing a code)");
+                return;
+            }
+
+            var target = step.Target;
+            if (target == null)
+            {
+                var verdict = step.Verdict;
+                var reason = step.Sticky
+                    ? $"refused in an earlier cycle ({verdict.Reason}); a refused code is never accepted later on its own: clear the code, wait for the next cycle, then type the code currently shown"
+                    : verdict.Reason;
+                CrescendarrGuard.Emit(_logger, (verdict.Verdict == AddOnlyRules.VerdictAlreadyUsed ? "APPROVAL_CODE_ALREADY_USED" : "APPROVAL_CODE_STALE") + $" code={code} reason=\"{reason}\"");
+                return;
+            }
+
+            if (target.StartsWith(AddOnlyRules.RecoveryTarget, StringComparison.Ordinal))
+            {
+                // A recovery code queues the explicit recovery command (an operator task); it never imports anything new.
                 _commandQueue.Push(new CrescendarrRecoverCommand());
-                CrescendarrGuard.Emit(_logger, $"RECOVERY_APPROVED code={code} op={operationId} recovery=queued");
+                CrescendarrGuard.Emit(_logger, $"RECOVERY_APPROVED code={code} op={target[AddOnlyRules.RecoveryTarget.Length..]} recovery=queued");
                 return;
             }
 
-            var current = proposals.Select(p => new ShownCode(p.Code, p.PlanId)).ToList();
-            var planId = AddOnlyRules.Approve(code, shownProposals, current, consumed, out var why);
-            if (planId == null)
-            {
-                CrescendarrGuard.Emit(_logger, (why.Contains("already used", StringComparison.Ordinal) ? "APPROVAL_CODE_ALREADY_USED" : "APPROVAL_CODE_STALE") + $" code={code} reason=\"{why}\"");
-                return;
-            }
-
+            var planId = target[AddOnlyRules.PlanTarget.Length..];
             var match = proposals.Single(p => p.PlanId == planId);
-            consumed.Add(code);
-            Disk.WriteDurable(consumedPath, JsonSerializer.Serialize(consumed), replace: true);
 #if ADDONLY_BUILD
             _commandQueue.Push(new CrescendarrImportCommand { DownloadId = match.DownloadId, PlanId = match.PlanId, Selective = true });
 #else
             _commandQueue.Push(new CrescendarrImportCommand { DownloadId = match.DownloadId, PlanId = match.PlanId, AddOnly = true });
 #endif
             CrescendarrGuard.Emit(_logger, $"APPROVAL_ACCEPTED code={code} album=\"{match.Album}\" add=[{string.Join("; ", match.Add)}] import=queued");
+        }
+
+        public static string ApprovalStatusPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "approval-status.json");
+
+        public static string ConsumedPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "approvals.json");
+
+        /// <summary>The durable "approval history exists" marker, in AppData AND (when configured) the data root: losing one place
+        /// (a reset AppData folder, a replaced data root) never makes the state look like a first installation.</summary>
+        public static IEnumerable<string> LedgerPaths(string appData, string root)
+        {
+            yield return Path.Combine(appData, JournalRoot.MarkerFolder, "approval-ledger.json");
+            if (!string.IsNullOrEmpty(root)) yield return Path.Combine(root, "crescendarr", "approval-ledger.json");
+        }
+
+        /// <summary>The approval state as on disk (see AddOnlyRules.LoadState); any existing ledger copy, in any form, counts.</summary>
+        public static AddOnlyRules.ApprovalState LoadApprovalState(string appData, string root)
+        {
+            static AddOnlyRules.StateFile Read(string path)
+            {
+                if (!Disk.Occupied(path)) return new AddOnlyRules.StateFile(false);
+                try
+                {
+                    return new AddOnlyRules.StateFile(true, File.ReadAllText(path));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    return new AddOnlyRules.StateFile(true, null, error.GetType().Name);
+                }
+            }
+
+            return AddOnlyRules.LoadState(LedgerPaths(appData, root).Any(Disk.Occupied), Read(ApprovalStatusPath(appData)), Read(ConsumedPath(appData)));
         }
 
         private static List<T> ReadList<T>(string path)

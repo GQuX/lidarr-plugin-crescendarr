@@ -41,7 +41,7 @@ from run_disposable_m17 import (Failure, Host, check, configure_and_seed, db_sta
 
 LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan", "three-alias", "three-lyric-negatives",
          "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced", "three-journal-admission", "three-addonly", "three-addonly-history-ambiguous", "three-addonly-config-change",
-         "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval", "three-addonly-stranded-staging",
+         "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval", "three-addonly-stale-approval", "three-addonly-stranded-staging",
          "three-addonly-foreign-journal", "three-addonly-tamper", "three-addonly-ui", "three-addonly-sibling-root",
          "three-addonly-identity-boundary", "three-addonly-identity-duration")
 GOOD = "Crescendarr Synthetic Album [good]"
@@ -126,7 +126,11 @@ class Lane:
         note(f"TEST_SQL {statement} {params}")
 
 
-def prepare(bin_dir: Path, plugin: Path, seeder: Path, base: Path, fixture: str) -> Lane:
+def prepare(bin_dir: Path, plugin: Path, seeder: Path, base: Path, fixture: str, fingerprinting: str = "never") -> Lane:
+    """fingerprinting: stock's Allow Fingerprinting ("never", "newFiles", "allFiles"). The runtime bundles fpcalc, so with
+    fingerprinting allowed stock calls the AcoustID web service, which has no entry for synthetic audio: stock then never has
+    acoustic evidence, and Crescendarr (correctly) refuses every set for which stock asks for it. Lanes that test other
+    properties pin "never" (deterministic, no network); lanes that test that refusal pass the production value."""
     data, home = base / "config", base / "home"
     library = m17.library_dir(base)
     for d in (data, home, library, m17.downloads_dir(base) / "nzb", m17.downloads_dir(base) / "watch", base / "recycle", base / "faults"):
@@ -137,6 +141,11 @@ def prepare(bin_dir: Path, plugin: Path, seeder: Path, base: Path, fixture: str)
     boot0.start("")
     try:
         seed = configure_and_seed(boot0, base, fixture)
+        media = boot0.api("GET", "config/mediamanagement")
+        media["allowFingerprinting"] = fingerprinting
+        boot0.api("PUT", f"config/mediamanagement/{media['id']}", media)
+        check(boot0.api("GET", "config/mediamanagement")["allowFingerprinting"] == fingerprinting, f"Allow Fingerprinting is {fingerprinting}")
+        note(f"ALLOW_FINGERPRINTING {fingerprinting}")
     finally:
         boot0.stop()
     shutil.rmtree(seeder_dir)
@@ -1391,6 +1400,162 @@ def lane_addonly_sibling_root(lane: Lane) -> None:
         host.stop()
 
 
+AUDIO = {".mp2", ".mp3", ".m4a", ".m4b", ".m4p", ".ogg", ".oga", ".opus", ".wma", ".wav", ".wv", ".flac", ".ape", ".aif", ".aiff", ".aifc"}
+
+
+def source_digest(folder: Path) -> str:
+    """The registry's source identity, recomputed independently: EVERY audio file in the download (stock's audio
+    extensions, all subfolders) by relative path and SHA-256, whether or not stock can parse, match or import it."""
+    import hashlib
+    rows = sorted((p.relative_to(folder).as_posix(), sha(p)) for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO)
+    return hashlib.sha256(chr(10).join(f"{k}:{v}" for k, v in rows).encode("utf-8")).hexdigest()
+
+
+def registry_record(lane: Lane) -> dict:
+    records = sorted((lane.root / "crescendarr" / "downloads").glob("*.json"))
+    check(len(records) == 1, f"exactly one download registry record ({len(records)})")
+    return json.loads(records[0].read_text())
+
+
+def lane_addonly_stale_approval(lane: Lane) -> None:
+    """A selective Ready proposal that turns Blocked and back with UNCHANGED download bytes (the reported production shape;
+    here the Blocked cycle is induced by moving one owned library file aside for exactly one cycle). (1) The registry's
+    source identity is the download's complete inventory, independent of the planner's selection: a changed verdict is a
+    re-evaluation, never "the download source changed". (2) A code typed for the shown proposal, refused because the
+    proposal is gone at the next cycle, is refused explicitly (log and System > Status) and is NOT accepted later on its
+    own when the same proposal returns. (3) After clearing the field, the shown code approves exactly that plan, and the
+    next cycle records the completed import for the same source (Imported, not an identity conflict)."""
+    host = lane.boot()
+    try:
+        check("WRITER_BUILD_READY flavor=\"guarded manual Add-only\"" in host.text(), "the daemon runs the Add-only BUILD")
+        ready_plan(lane, host)
+        addonly_settings(host)
+        writer_connect(host, 1)
+        library = lane.library
+        before = files_state(library)
+        writer_state = lane.data / "crescendarr-writer"
+
+        def cycle(reason: str) -> str:
+            start = len(host.text())
+            host.command({"name": "CrescendarrCycle", "reason": reason})
+            return host.text()[start:]
+
+        def health() -> list[str]:
+            host.command({"name": "CheckHealth"})
+            return [h.get("message", "") for h in host.api("GET", "health")]
+
+        cycle("stale-1-ready")
+        proposals = json.loads((writer_state / "proposals.json").read_text())
+        check(len(proposals) == 1, "cycle 1: one Ready proposal is shown")
+        code = proposals[0]["Code"]
+        first = registry_record(lane)
+        check(first["state"] == "AwaitingApproval" and first["inventoryDigest"], "cycle 1: AwaitingApproval, with a source digest")
+        download = lane.watch / GOOD
+        check(first["inventoryDigest"] == source_digest(download), "the source digest covers every audio file of the download (recomputed independently)")
+        incoming = sorted(lane.incoming)
+        note(f"STALE_CYCLE1 state={first['state']} digest={first['inventoryDigest'][:12]} files={len(incoming)} code={code}")
+
+        # The operator types the shown code; before the next cycle the proposal stops being executable.
+        writer_connect(host, 1, code)
+        track2 = Path(lane.track(2)["path"])
+        aside = lane.base / "aside-owned-track"
+        os.replace(track2, aside)
+        try:
+            text = cycle("stale-2-blocked")
+        finally:
+            os.replace(aside, track2)
+        blocked = registry_record(lane)
+        note(f"STALE_CYCLE2 state={blocked['state']} reason={blocked['reason']!r} blocked={str(blocked['blocked'])[:160]!r}")
+        check(blocked["state"] == "Blocked", "cycle 2: Blocked")
+        check(blocked["inventoryDigest"] == first["inventoryDigest"], "cycle 2: the source digest is unchanged (complete inventory, not the selection)")
+        check("source changed" not in blocked["reason"], "cycle 2: not reported as a changed download source")
+        check(f"APPROVAL_CODE_STALE code={code}" in text and "APPROVAL_ACCEPTED" not in text, "cycle 2: the typed code is refused explicitly")
+        verdict = json.loads((writer_state / "approval-status.json").read_text())
+        check(verdict["Verdict"] == "Refused" and verdict["Code"] == code, "cycle 2: the refusal is recorded durably")
+        messages = health()
+        note(f"STALE_HEALTH {[m[:300] for m in messages if 'Crescendarr' in m]}")
+        check(any(f"approval code {code} was NOT accepted" in m for m in messages), "System > Status shows the refusal, not only the log")
+
+        # The same proposal returns for two cycles. Before this fix, cycle 4 (shown in 3, current in 4) ACCEPTED the code.
+        for n in (3, 4):
+            text = cycle(f"stale-{n}-ready-again")
+            record = registry_record(lane)
+            again = json.loads((writer_state / "proposals.json").read_text())
+            check(record["state"] == "AwaitingApproval" and len(again) == 1 and again[0]["Code"] == code, f"cycle {n}: the same proposal (same code) is Ready again")
+            check(record["inventoryDigest"] == first["inventoryDigest"] and "source changed" not in record["reason"], f"cycle {n}: same source; a re-evaluation, not a source change")
+            check("APPROVAL_ACCEPTED" not in text and f"APPROVAL_CODE_STALE code={code}" in text and "refused in an earlier cycle" in text,
+                  f"cycle {n}: the refused code stays refused (never accepted later on its own)")
+            check("NATIVE_IMPORT" not in text and "OPERATION_PUBLISHED" not in text, f"cycle {n}: nothing imported")
+        check(files_state(library) == before, "the library is byte-identical after the refused approval")
+        check(not (lane.root / "crescendarr" / "ops").exists() or not any((lane.root / "crescendarr" / "ops").iterdir()), "no writer operation was created")
+
+        # Clear, one cycle, type the current code: exactly that plan is approved and imported.
+        writer_connect(host, 1, "")
+        cycle("stale-5-cleared")
+        check(json.loads((writer_state / "approval-status.json").read_text())["Verdict"] == "None", "clearing the field ends the refusal")
+        check(not any("was NOT accepted" in m for m in health()), "System > Status no longer shows the refusal")
+        writer_connect(host, 1, code)
+        start = len(host.text())
+        text = cycle("stale-6-approve")
+        check(f"APPROVAL_ACCEPTED code={code}" in text, "after clearing, the shown code is accepted")
+        outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=300).group(0)
+        note("STALE_APPROVED " + outcome[:240])
+        check("outcome=Completed" in outcome, "the approved Add-only import completed")
+        album_untouched(lane, "stale-approved")
+        check(lane.view("stale-approved")[3]["trackFileId"] > 0, "track 3 was added")
+        op = json.loads((lane.op_root() / "operation.json").read_text())
+        check(len(op["candidates"]) < len(incoming) and op["sourceDigest"] == first["inventoryDigest"],
+              "the operation binds the staged subset AND the download's complete-inventory source digest")
+
+        text = cycle("stale-7-after-import")
+        done = registry_record(lane)
+        note(f"STALE_AFTER_IMPORT state={done['state']} reason={done['reason']!r}")
+        check(done["state"] == "Imported" and done["inventoryDigest"] == first["inventoryDigest"], "the completed import is recorded for the same source (Imported)")
+        check(not any("need review in the download registry" in m for m in health()), "no identity-conflict review after a selective import")
+
+        # Source completeness: an audio file stock cannot parse or match still changes the source identity.
+        (download / "99 - unparsable.flac").write_bytes(b"not audio " * 4096)
+        # Stock blackhole reports a changed folder as still downloading for its grace period: cycle until it is completed again.
+        limit = time.monotonic() + 180
+        while True:
+            cycle("stale-8-unparsable-added")
+            changed = registry_record(lane)
+            if changed["inventoryDigest"] != first["inventoryDigest"] or time.monotonic() > limit:
+                break
+            time.sleep(10)
+        note(f"STALE_UNPARSABLE state={changed['state']} reason={changed['reason']!r} digest={changed['inventoryDigest'][:12]}")
+        check(changed["inventoryDigest"] == source_digest(download) and changed["inventoryDigest"] != first["inventoryDigest"],
+              "an unparsable, unmatched audio file is part of the source digest")
+        check(changed["state"] == "IdentityConflict", "an imported download whose audio changed goes to review (never re-planned silently)")
+
+        # A refusal stays visible when another warning (the registry review) takes priority.
+        writer_connect(host, 1, "ABCDEF" if code != "ABCDEF" else "123456")
+        text = cycle("stale-9-refused-under-review")
+        check("APPROVAL_CODE_STALE" in text, "the stale code is refused explicitly")
+        messages = [m for m in health() if "Crescendarr" in m]
+        note(f"STALE_PRIORITY {[m[:400] for m in messages]}")
+        check(any("was NOT accepted" in m and "need review in the download registry" in m for m in messages),
+              "the refusal is shown together with the higher-priority registry review warning")
+    finally:
+        host.stop()
+
+    # Established approval state lost: the used-code list disappears after a successful approval; after a RESTART the
+    # consumed code must not become usable again, and System > Status says why (both ledger copies exist).
+    check((writer_state / "approval-ledger.json").exists() and (lane.root / "crescendarr" / "approval-ledger.json").exists(), "the approval ledger exists in AppData and the data root")
+    (writer_state / "approvals.json").unlink()
+    host = lane.boot()
+    try:
+        writer_connect(host, 1, code)
+        text = cycle("stale-10-used-list-lost")
+        note("STALE_LIST_LOST " + " | ".join(re.findall(r"APPROVAL_[A-Z_]+[^\n]*", text))[:400])
+        check(f"APPROVAL_CODE_STALE code={code}" in text and "missing although approval history exists" in text and "APPROVAL_ACCEPTED" not in text,
+              "after a restart with the used-code list lost, the consumed code is refused")
+        check(any("no approval code is accepted" in m and "RESET-USED-CODES" in m for m in health()), "System > Status explains the lost list and the explicit reset")
+        note("ADDONLY_STALE_APPROVAL_LANE_COMPLETE")
+    finally:
+        host.stop()
+
+
 def staging_state(lane: Lane) -> dict[str, str]:
     """Every staging folder and claim under the data root: path -> SHA-256 (files) or "dir"."""
     staging = lane.root / "crescendarr" / "staging"
@@ -1499,6 +1664,7 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "three-addonly-recovery": lambda: lane_addonly_recovery(lane),
         "three-addonly-never-upgrade": lambda: lane_addonly_never_upgrade(lane),
         "three-addonly-approval": lambda: lane_addonly_approval(lane),
+        "three-addonly-stale-approval": lambda: lane_addonly_stale_approval(lane),
         "three-addonly-stranded-staging": lambda: lane_addonly_stranded_staging(lane),
         "three-addonly-foreign-journal": lambda: lane_addonly_foreign_journal(lane),
         "three-addonly-tamper": lambda: lane_addonly_tamper(lane),

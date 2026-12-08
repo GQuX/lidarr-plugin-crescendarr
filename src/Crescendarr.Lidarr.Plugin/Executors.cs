@@ -401,6 +401,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     operationId, planId = plan.PlanId, downloadId = item.DownloadId, clientId, staging, downloadFolder = observed.Folder,
                     mode = selective ? "add-only-selective" : addOnly ? "add-only" : "full",
                     candidates = observed.IncomingSha,
+                    sourceDigest = ContentDigest(observed.SourceSha),   // the registry's source identity (complete download inventory)
                     artistId = staged.Artist.Id, albumId = staged.Album.Id, artistMbid = staged.Artist.Metadata.Value.ForeignArtistId,
                     storage = new { library = Disk.MountIdentity(artistRoot), operations = Disk.MountIdentity(opRoot) },
                     additions = additions.Select(a => new { a.TrackId, a.DestinationPath }).ToList(),
