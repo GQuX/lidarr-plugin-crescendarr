@@ -80,6 +80,7 @@ The baseline row (`three-addonly`) shows the format for each lane's evidence.
 | `three-addonly-foreign-journal` | An interrupted **full-writer** operation is not recovered, registered or linked by the Add-only build |
 | `three-addonly-tamper` | A linked row whose file has the wrong bytes is **not** reported Completed (an addition counts only when proven by path and bytes, after final verification) |
 | `three-addonly-approval` | The proposal lists what is added, untouched and excluded. A code approves exactly the shown plan, once; stale codes do nothing; `GuardedAuto` is rejected; injected salvage and upgrade commands replace nothing |
+| `three-addonly-stranded-staging` | Staging copies stranded before any operation exists. A failure after the copies releases exactly the claimed, verified copies, and the retry is possible. After a crash at the same point, a tampered staging folder (an unclaimed file) is refused and left untouched. Once it holds only the claimed copies, the retry releases them and the import completes. Cleanup is journal-aware and idempotent, with no blind deletion |
 | `three-addonly-ui` | Approval **and recovery** through the actual Lidarr web UI (headless Chromium): System > Status shows the code; it is typed into Settings > Connect > Crescendarr; after an interrupted add, the recovery code is typed the same way and recovery completes |
 
 **Also required** (shared writer foundations, #92, #93, #97):

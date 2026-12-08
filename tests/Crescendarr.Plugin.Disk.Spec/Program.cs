@@ -40,7 +40,7 @@ internal static class Program
             ("M31b-1.1: a file changed, grown, retouched or deleted WHILE being read keeps no evidence and is not cached", InspectChangedDuringRead),
             ("M31b-1.1 (review fix): only a CONFIRMED absence is Missing; unreachable, empty or erroring folders are unknown storage", InspectMissingVersusUnknown),
             ("M31b inspector (review fix): the run's total deadline bounds every wait; a budget cut is not 'storage unavailable' and queues nothing", InspectTotalDeadline),
-        }.Concat(FpcalcSpecs.All).Concat(JournalRootSpecs.All).Concat(StorageGateSpecs.All).Concat(WriterReservationSpecs.All).Concat(AddOnlyRulesSpecs.All).ToArray();
+        }.Concat(FpcalcSpecs.All).Concat(JournalRootSpecs.All).Concat(StorageGateSpecs.All).Concat(WriterReservationSpecs.All).Concat(AddOnlyRulesSpecs.All).Concat(StagingOwnershipSpecs.All).ToArray();
         var failed = 0;
         foreach (var (name, test) in specs)
         {
