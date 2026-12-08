@@ -1400,8 +1400,9 @@ def staging_state(lane: Lane) -> dict[str, str]:
 
 
 def ops_present(lane: Lane) -> bool:
+    # Operation DIRECTORIES only: the journal identity file lives in the ops folder from the first MarkInUse on.
     ops = lane.root / "crescendarr" / "ops"
-    return ops.exists() and any(ops.iterdir())
+    return ops.exists() and any(p.is_dir() for p in ops.iterdir())
 
 
 def lane_addonly_stranded_staging(lane: Lane) -> None:
