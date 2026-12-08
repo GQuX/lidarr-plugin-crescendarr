@@ -41,7 +41,7 @@ from run_disposable_m17 import (Failure, Host, check, configure_and_seed, db_sta
 
 LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan", "three-alias", "three-lyric-negatives",
          "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced", "three-journal-admission", "three-addonly", "three-addonly-history-ambiguous", "three-addonly-config-change",
-         "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval",
+         "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval", "three-addonly-stranded-staging",
          "three-addonly-foreign-journal", "three-addonly-tamper", "three-addonly-ui", "three-addonly-sibling-root",
          "three-addonly-identity-boundary", "three-addonly-identity-duration")
 GOOD = "Crescendarr Synthetic Album [good]"
@@ -1391,6 +1391,92 @@ def lane_addonly_sibling_root(lane: Lane) -> None:
         host.stop()
 
 
+def staging_state(lane: Lane) -> dict[str, str]:
+    """Every staging folder and claim under the data root: path -> SHA-256 (files) or "dir"."""
+    staging = lane.root / "crescendarr" / "staging"
+    if not staging.exists():
+        return {}
+    return {str(p.relative_to(staging)): ("dir" if p.is_dir() else sha(p)) for p in sorted(staging.rglob("*"))}
+
+
+def ops_present(lane: Lane) -> bool:
+    # Operation DIRECTORIES only: the journal identity file lives in the ops folder from the first MarkInUse on.
+    ops = lane.root / "crescendarr" / "ops"
+    return ops.exists() and any(p.is_dir() for p in ops.iterdir())
+
+
+def lane_addonly_stranded_staging(lane: Lane) -> None:
+    """Staging copies stranded BEFORE any operation exists (follow-up to #115). (1) A failure after the copies (the staged
+    re-observation no longer reproduces the plan) releases exactly the claimed, verified copies; the retry is possible.
+    (2) A crash at the same point leaves copies and their claim; a tampered staging folder (an unclaimed file) is refused and
+    left untouched; once it holds only the claimed copies, the retry releases them and the import completes."""
+    host = lane.boot()
+    try:
+        plan = ready_plan(lane, host)
+        addonly_settings(host)
+        library = lane.library
+        before = files_state(library)
+
+        # (1) In-process failure before the operation exists.
+        (lane.faults / "pause-after-staging-copies").write_text("armed\n")
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        host.wait_log(r"FAULT_PAUSED after-staging-copies", deadline=240, start=start)
+        claimed = staging_state(lane)
+        check(any(k.endswith(".staging.json") for k in claimed) and not ops_present(lane), "copies and their claim exist; no operation yet")
+        track2 = Path(lane.track(2)["path"])
+        aside = lane.base / "aside-owned-track"
+        os.replace(track2, aside)   # the staged re-observation will no longer reproduce the approved plan
+        (lane.faults / "release-after-staging-copies").write_text("go\n")
+        line = host.wait_log(r"STAGING_(?:RELEASED|KEPT)[^\n]*", deadline=240, start=start).group(0)
+        os.replace(aside, track2)
+        note("STRANDED_FAILURE " + line[:300])
+        check("STAGING_RELEASED" in line and "when=failed-before-operation" in line and "outcome=Released" in line, "the failed attempt released its own verified copies")
+        check(staging_state(lane) == {} and not ops_present(lane), "no staging copies, no claim, no operation remain")
+        check(files_state(library) == before, "the library is byte-identical")
+
+        # (2) Crash at the same point. The fault hook consumes its arm file but not the release file: remove it, or the
+        # second pause would end immediately.
+        (lane.faults / "release-after-staging-copies").unlink()
+        (lane.faults / "pause-after-staging-copies").write_text("armed\n")
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        host.wait_log(r"FAULT_PAUSED after-staging-copies", deadline=240, start=start)
+        host.kill()
+    except BaseException:
+        host.stop()
+        raise
+    stranded = staging_state(lane)
+    check(any(k.endswith(".staging.json") for k in stranded) and len(stranded) >= 3 and not ops_present(lane), "after the crash: copies and claim, no operation")
+    folder = next(lane.root / "crescendarr" / "staging" / k for k, v in stranded.items() if v == "dir")
+    (folder / "operator-note.txt").write_text("not a claimed copy\n")
+    tampered = staging_state(lane)
+    host = lane.boot()
+    try:
+        plan = plan_until_completed(host, GOOD)
+        start = len(host.text())
+        host.command(addonly_body(plan))
+        text = host.text()[start:]
+        note("STRANDED_TAMPERED " + " | ".join(re.findall(r"(?:STAGING_[A-Z]+|IMPORT_REFUSED)[^\n]*", text))[:500])
+        check("STAGING_KEPT" in text and "not one of the claimed copies" in text and "IMPORT_REFUSED" in text, "an unclaimed file: nothing released, the import is refused")
+        check(staging_state(lane) == tampered and not ops_present(lane) and files_state(library) == before, "everything left exactly in place")
+
+        (folder / "operator-note.txt").unlink()   # the operator removed what they added
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=300).group(0)
+        text = host.text()[start:]
+        note("STRANDED_RETRY " + " | ".join(re.findall(r"STAGING_[A-Z]+[^\n]*", text))[:300] + " | " + outcome[:200])
+        check("STAGING_RELEASED" in text and "when=earlier-attempt" in text, "the stranded, proven copies were released")
+        check("outcome=Completed" in outcome, "the retried import completed")
+        album_untouched(lane, "stranded-retry")
+        check(lane.view("stranded-retry")[3]["trackFileId"] > 0, "track 3 was added")
+        check(not any(k.endswith(".staging.json") for k in staging_state(lane)), "no claim remains once the operation was published")
+        note("ADDONLY_STRANDED_STAGING_LANE_COMPLETE")
+    finally:
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> None:
     fixture = "twelve" if name.startswith("twelve") else "three-second-album" if name in ("three-addonly-partial", "three-addonly-recovery") else "three"
     lane = prepare(bin_dir, plugin, seeder, base, fixture)
@@ -1413,6 +1499,7 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "three-addonly-recovery": lambda: lane_addonly_recovery(lane),
         "three-addonly-never-upgrade": lambda: lane_addonly_never_upgrade(lane),
         "three-addonly-approval": lambda: lane_addonly_approval(lane),
+        "three-addonly-stranded-staging": lambda: lane_addonly_stranded_staging(lane),
         "three-addonly-foreign-journal": lambda: lane_addonly_foreign_journal(lane),
         "three-addonly-tamper": lambda: lane_addonly_tamper(lane),
         "three-addonly-ui": lambda: lane_addonly_ui(lane),

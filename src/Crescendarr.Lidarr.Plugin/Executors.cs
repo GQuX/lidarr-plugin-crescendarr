@@ -272,9 +272,18 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return Refuse(downloadId, "Add-only: " + addOnlyProblem, observed);
             }
 
-            if (Disk.Occupied(opRoot) || Disk.Occupied(staging))
+            if (Disk.Occupied(opRoot))
             {
                 return Refuse(downloadId, "operation already exists; only the recovery command may continue it", observed);
+            }
+
+            // Staging copies (or a claim) left by an earlier attempt that failed BEFORE any operation existed: released only when
+            // their ownership and state are proven (StagingOwnership); otherwise kept, and this import is refused.
+            if (Disk.Occupied(staging) || Disk.Occupied(StagingOwnership.ClaimPath(staging)))
+            {
+                var (released, detail) = ReleaseStaging(root, opRoot, staging, operationId, "earlier-attempt");
+                if (released != StagingOwnership.ReleaseOutcome.Released)
+                    return Refuse(downloadId, $"staging copies from an earlier attempt were kept ({detail}); an operator must review them", observed);
             }
 
             // M18 P1: canonical confinement and link checks (dangling links included) for EVERY path, before any write.
@@ -290,138 +299,166 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (!JournalRoot.MarkInUse(root, _appFolder.AppDataFolder))
                 return Refuse(downloadId, "the journal store could not be initialized or reopened; no operation is started", observed);
 
-            // 1. Operation-owned staged copies of every candidate (the completed download itself is never touched).
-            foreach (var (key, sha) in observed.IncomingSha)
-            {
-                Disk.CopyVerified(observed.ByCandidate[key].Item.Path, Path.Combine(staging, key), sha);
-            }
-
-            // 2. Identical stock decisions on identical bytes, now pointing at the staged copies.
-#if SELECTIVE_IMPORT
-            var staged = selective ? _adapter.ObserveSelective(item, clientId, watch, staging, observed.Album) : _adapter.Observe(item, clientId, watch, staging);
-#else
-            var staged = _adapter.Observe(item, clientId, watch, staging);
-#endif
-            if (staged.Blocked != null || staged.Plan?.PlanId != plan.PlanId)
-                throw new CommandFailedException($"Staged copies did not reproduce the approved plan ({staged.Blocked}).");
-
-            var selected = staged.Plan.Decisions.Where(d => addOnly ? d.Action == MergeAction.AddMissing : d.Action is MergeAction.Upgrade or MergeAction.AddMissing).ToList();
-            if (addOnly)
-            {
-                var skipped = staged.Plan.Decisions.Where(d => d.Action == MergeAction.Upgrade).Select(d => d.CandidateKey).ToList();
-                CrescendarrGuard.Emit(_logger, $"ADD_ONLY selected=[{string.Join(",", selected.Select(d => d.CandidateKey))}] upgradesSkipped=[{string.Join(",", skipped)}] replaced=0 recycled=0");
-            }
-            var selectedStock = selected.Select(d => staged.ByCandidate[d.CandidateKey]).ToList();
-
-            // 3. Read-only stock edition gate (M14 preflight) over the exact decisions to be imported.
-            var preflight = new NzbDrone.Core.MediaFiles.TrackImport.CrescendarrEditionPreflight(_albumRepository, _releases, _trackRepository, _config)
-                .Check(staged.Album.Id, staged.Album.ForeignAlbumId, staged.MonitoredRelease.ForeignReleaseId, selectedStock);
-            if (!preflight.EditionMatches) throw new CommandFailedException("Edition preflight refused: " + preflight.Reason);
-
-            var context = new OperationContext
-            {
-                Root = root, OperationId = operationId, OperationRoot = opRoot, Artist = staged.Artist, Album = staged.Album,
-                ArtistMbid = staged.Artist.Metadata.Value.ForeignArtistId, Staging = staging, LibraryIdentity = Disk.MountIdentity(staged.Artist.Path),
-                AddOnly = addOnly, Selective = selective, DownloadId = item.DownloadId
-            };
-            var artistRoot = staged.Artist.Path.TrimEnd('/');
-            var upgrades = new List<TrackBinding>();
-            var additions = new List<AdditionBinding>();
-            foreach (var decision in selected)
-            {
-                var stock = staged.ByCandidate[decision.CandidateKey];
-                var track = stock.Item.Tracks.Single();
-                var destination = Destination(stock, staged.Artist, staged.Album);
-                context.StagedDecisionByTrack[track.Id] = stock;
-                if (decision.Action == MergeAction.AddMissing)
-                {
-                    additions.Add(new AdditionBinding(track.Id, track.ForeignRecordingId, destination, stock.Item.Path, Content(stock.Item.Path)));
-                    continue;
-                }
-
-                var original = staged.TrackFiles[track.TrackFileId];
-                var lyricRows = staged.AlbumLyrics.Where(l => l.TrackFileId == original.Id).ToList();
-                if (lyricRows.Count > 1) throw new CommandFailedException("More than one lyric row is linked to an upgraded track file.");
-                LyricBinding lyric = null;
-                if (lyricRows.Count == 1)
-                {
-                    var lyricPath = Path.Combine(artistRoot, lyricRows[0].RelativePath);
-                    lyric = new LyricBinding(lyricRows[0].Id, lyricRows[0].RelativePath, lyricPath, Content(lyricPath),
-                        Path.Combine(opRoot, "track-lyrics", track.Id + ".lrc"));
-                }
-
-                upgrades.Add(new TrackBinding(track.Id, track.ForeignRecordingId, original.Id, original.Path, destination, stock.Item.Path,
-                    Content(original.Path), Content(stock.Item.Path), Path.Combine(opRoot, "audio", track.Id + Path.GetExtension(original.Path)), lyric));
-            }
-
-            // Every other owned album track is PROTECTED: its bytes and its link to a row at its path must survive.
-            var upgraded = upgrades.Select(u => u.TrackId).ToHashSet();
-            var kept = new List<KeptTrackBinding>();
-            foreach (var track in staged.AlbumTracks.Where(t => t.TrackFileId > 0 && !upgraded.Contains(t.Id)).OrderBy(t => t.Id))
-            {
-                if (!staged.TrackFiles.TryGetValue(track.TrackFileId, out var file)) throw new CommandFailedException($"Kept track {track.Id} has no readable track-file row.");
-                kept.Add(new KeptTrackBinding(track.Id, track.ForeignRecordingId, file.Id, file.Path, Content(file.Path)));
-            }
-
-            // 4. Album-wide lyric backups BEFORE any destructive step, including unselected (superior) tracks.
-            var albumLyrics = new List<AlbumLyricBinding>();
-            var albumLyricEvidence = new List<object>();
-            foreach (var row in staged.AlbumLyrics.OrderBy(l => l.Id))
-            {
-                var path = Path.Combine(artistRoot, row.RelativePath);
-                var owner = staged.AlbumTracks.FirstOrDefault(t => t.TrackFileId == (row.TrackFileId ?? 0) && t.TrackFileId > 0);
-                if (owner == null) throw new CommandFailedException($"Album lyric {row.RelativePath} is not linked to a monitored-release track.");
-                var sha = Disk.Sha(path);
-                var backup = Path.Combine(opRoot, "album-lyrics", row.Id + ".lrc");
-                Disk.CopyVerified(path, backup, sha);
-                albumLyrics.Add(new AlbumLyricBinding(row.Id, owner.Id, row.RelativePath, path, new ContentId(sha, new FileInfo(path).Length), backup));
-                albumLyricEvidence.Add(new { row.Id, row.TrackFileId, trackId = owner.Id, row.RelativePath, sha, backup });
-            }
-
-            Disk.WriteDurable(Path.Combine(opRoot, "album-lyrics.json"), JsonSerializer.Serialize(albumLyricEvidence), replace: false);
-            Disk.WriteDurable(Path.Combine(opRoot, "operation.json"), JsonSerializer.Serialize(new
-            {
-                operationId, planId = plan.PlanId, downloadId = item.DownloadId, clientId, staging, downloadFolder = observed.Folder,
-                mode = selective ? "add-only-selective" : addOnly ? "add-only" : "full",
-                candidates = observed.IncomingSha,
-                artistId = staged.Artist.Id, albumId = staged.Album.Id, artistMbid = staged.Artist.Metadata.Value.ForeignArtistId,
-                storage = new { library = Disk.MountIdentity(artistRoot), operations = Disk.MountIdentity(opRoot) },
-                additions = additions.Select(a => new { a.TrackId, a.DestinationPath }).ToList(),
-                kept = kept.Select(k => new { k.TrackId, k.TrackFileId, k.Path }).ToList()
-            }), replace: false);
-
-            // 5. ONE write-ahead journal for the whole operation, published before any destructive step.
-            var binding = new OperationBinding(operationId,
-                InventoryText.IsValidDownloadId(item.DownloadId) ? new DownloadBinding(clientId, item.DownloadId, null) : null,
-                staged.Album.Id, staged.Album.ForeignAlbumId, staged.MonitoredRelease.Id, staged.MonitoredRelease.ForeignReleaseId,
-                PathStyle.Posix, Path.GetFullPath(_rootFolders.GetBestRootFolder(staged.Artist.Path).Path).TrimEnd('/'), staging, opRoot,
-                upgrades.ToImmutableArray(), artistRoot)
-            {
-                Additions = additions.ToImmutableArray(),
-                Kept = kept.ToImmutableArray(),
-                AlbumLyrics = albumLyrics.ToImmutableArray(),
-            };
-            var manifest = JournalEngine.Begin(binding);
-            Save(opRoot, manifest);
-            // W1: index the published operation in the journal marker BEFORE the first destructive step, so that a later
-            // loss of this operation folder alone is detected (Lost) instead of silently forgetting the album.
-            if (!JournalRoot.RecordOperation(root, _appFolder.AppDataFolder, operationId))
-                throw new CommandFailedException("The operation could not be recorded in the journal index; no destructive step was taken (recovery will review it).");
-            context.Manifest = manifest;
-            CrescendarrGuard.Emit(_logger, $"OPERATION_PUBLISHED op={operationId} upgrades={upgrades.Count} additions={additions.Count} kept={kept.Count} albumLyricBackups={albumLyrics.Count}");
-
-            string outcome;
+            // Ownership of the staging copies is recorded BEFORE the first copy, so copies stranded by a failure (or a crash)
+            // before the operation exists can later be released without guessing.
+            StagingOwnership.Write(root, staging, new StagingOwnership.Claim(StagingOwnership.Schema, operationId, plan.PlanId, item.DownloadId,
+                new Dictionary<string, string>(observed.IncomingSha, StringComparer.Ordinal)));
             try
             {
-                outcome = RunJournal(context);
-            }
-            catch (Exception error) when (error is not OutOfMemoryException)
-            {
-                outcome = FailClosed(context, error);
-            }
+                // 1. Operation-owned staged copies of every candidate (the completed download itself is never touched).
+                foreach (var (key, sha) in observed.IncomingSha)
+                {
+                    Disk.CopyVerified(observed.ByCandidate[key].Item.Path, Path.Combine(staging, key), sha);
+                }
 
-            Finish(context, outcome);
-            return OperationState(opRoot);
+                Faults.Point(_logger, root, "after-staging-copies");   // disposable hosts only: a failure or crash before any operation exists
+
+                // 2. Identical stock decisions on identical bytes, now pointing at the staged copies.
+#if SELECTIVE_IMPORT
+                var staged = selective ? _adapter.ObserveSelective(item, clientId, watch, staging, observed.Album) : _adapter.Observe(item, clientId, watch, staging);
+#else
+                var staged = _adapter.Observe(item, clientId, watch, staging);
+#endif
+                if (staged.Blocked != null || staged.Plan?.PlanId != plan.PlanId)
+                    throw new CommandFailedException($"Staged copies did not reproduce the approved plan ({staged.Blocked}).");
+
+                var selected = staged.Plan.Decisions.Where(d => addOnly ? d.Action == MergeAction.AddMissing : d.Action is MergeAction.Upgrade or MergeAction.AddMissing).ToList();
+                if (addOnly)
+                {
+                    var skipped = staged.Plan.Decisions.Where(d => d.Action == MergeAction.Upgrade).Select(d => d.CandidateKey).ToList();
+                    CrescendarrGuard.Emit(_logger, $"ADD_ONLY selected=[{string.Join(",", selected.Select(d => d.CandidateKey))}] upgradesSkipped=[{string.Join(",", skipped)}] replaced=0 recycled=0");
+                }
+                var selectedStock = selected.Select(d => staged.ByCandidate[d.CandidateKey]).ToList();
+
+                // 3. Read-only stock edition gate (M14 preflight) over the exact decisions to be imported.
+                var preflight = new NzbDrone.Core.MediaFiles.TrackImport.CrescendarrEditionPreflight(_albumRepository, _releases, _trackRepository, _config)
+                    .Check(staged.Album.Id, staged.Album.ForeignAlbumId, staged.MonitoredRelease.ForeignReleaseId, selectedStock);
+                if (!preflight.EditionMatches) throw new CommandFailedException("Edition preflight refused: " + preflight.Reason);
+
+                var context = new OperationContext
+                {
+                    Root = root, OperationId = operationId, OperationRoot = opRoot, Artist = staged.Artist, Album = staged.Album,
+                    ArtistMbid = staged.Artist.Metadata.Value.ForeignArtistId, Staging = staging, LibraryIdentity = Disk.MountIdentity(staged.Artist.Path),
+                    AddOnly = addOnly, Selective = selective, DownloadId = item.DownloadId
+                };
+                var artistRoot = staged.Artist.Path.TrimEnd('/');
+                var upgrades = new List<TrackBinding>();
+                var additions = new List<AdditionBinding>();
+                foreach (var decision in selected)
+                {
+                    var stock = staged.ByCandidate[decision.CandidateKey];
+                    var track = stock.Item.Tracks.Single();
+                    var destination = Destination(stock, staged.Artist, staged.Album);
+                    context.StagedDecisionByTrack[track.Id] = stock;
+                    if (decision.Action == MergeAction.AddMissing)
+                    {
+                        additions.Add(new AdditionBinding(track.Id, track.ForeignRecordingId, destination, stock.Item.Path, Content(stock.Item.Path)));
+                        continue;
+                    }
+
+                    var original = staged.TrackFiles[track.TrackFileId];
+                    var lyricRows = staged.AlbumLyrics.Where(l => l.TrackFileId == original.Id).ToList();
+                    if (lyricRows.Count > 1) throw new CommandFailedException("More than one lyric row is linked to an upgraded track file.");
+                    LyricBinding lyric = null;
+                    if (lyricRows.Count == 1)
+                    {
+                        var lyricPath = Path.Combine(artistRoot, lyricRows[0].RelativePath);
+                        lyric = new LyricBinding(lyricRows[0].Id, lyricRows[0].RelativePath, lyricPath, Content(lyricPath),
+                            Path.Combine(opRoot, "track-lyrics", track.Id + ".lrc"));
+                    }
+
+                    upgrades.Add(new TrackBinding(track.Id, track.ForeignRecordingId, original.Id, original.Path, destination, stock.Item.Path,
+                        Content(original.Path), Content(stock.Item.Path), Path.Combine(opRoot, "audio", track.Id + Path.GetExtension(original.Path)), lyric));
+                }
+
+                // Every other owned album track is PROTECTED: its bytes and its link to a row at its path must survive.
+                var upgraded = upgrades.Select(u => u.TrackId).ToHashSet();
+                var kept = new List<KeptTrackBinding>();
+                foreach (var track in staged.AlbumTracks.Where(t => t.TrackFileId > 0 && !upgraded.Contains(t.Id)).OrderBy(t => t.Id))
+                {
+                    if (!staged.TrackFiles.TryGetValue(track.TrackFileId, out var file)) throw new CommandFailedException($"Kept track {track.Id} has no readable track-file row.");
+                    kept.Add(new KeptTrackBinding(track.Id, track.ForeignRecordingId, file.Id, file.Path, Content(file.Path)));
+                }
+
+                // 4. Album-wide lyric backups BEFORE any destructive step, including unselected (superior) tracks.
+                var albumLyrics = new List<AlbumLyricBinding>();
+                var albumLyricEvidence = new List<object>();
+                foreach (var row in staged.AlbumLyrics.OrderBy(l => l.Id))
+                {
+                    var path = Path.Combine(artistRoot, row.RelativePath);
+                    var owner = staged.AlbumTracks.FirstOrDefault(t => t.TrackFileId == (row.TrackFileId ?? 0) && t.TrackFileId > 0);
+                    if (owner == null) throw new CommandFailedException($"Album lyric {row.RelativePath} is not linked to a monitored-release track.");
+                    var sha = Disk.Sha(path);
+                    var backup = Path.Combine(opRoot, "album-lyrics", row.Id + ".lrc");
+                    Disk.CopyVerified(path, backup, sha);
+                    albumLyrics.Add(new AlbumLyricBinding(row.Id, owner.Id, row.RelativePath, path, new ContentId(sha, new FileInfo(path).Length), backup));
+                    albumLyricEvidence.Add(new { row.Id, row.TrackFileId, trackId = owner.Id, row.RelativePath, sha, backup });
+                }
+
+                Disk.WriteDurable(Path.Combine(opRoot, "album-lyrics.json"), JsonSerializer.Serialize(albumLyricEvidence), replace: false);
+                Disk.WriteDurable(Path.Combine(opRoot, "operation.json"), JsonSerializer.Serialize(new
+                {
+                    operationId, planId = plan.PlanId, downloadId = item.DownloadId, clientId, staging, downloadFolder = observed.Folder,
+                    mode = selective ? "add-only-selective" : addOnly ? "add-only" : "full",
+                    candidates = observed.IncomingSha,
+                    artistId = staged.Artist.Id, albumId = staged.Album.Id, artistMbid = staged.Artist.Metadata.Value.ForeignArtistId,
+                    storage = new { library = Disk.MountIdentity(artistRoot), operations = Disk.MountIdentity(opRoot) },
+                    additions = additions.Select(a => new { a.TrackId, a.DestinationPath }).ToList(),
+                    kept = kept.Select(k => new { k.TrackId, k.TrackFileId, k.Path }).ToList()
+                }), replace: false);
+
+                // 5. ONE write-ahead journal for the whole operation, published before any destructive step.
+                var binding = new OperationBinding(operationId,
+                    InventoryText.IsValidDownloadId(item.DownloadId) ? new DownloadBinding(clientId, item.DownloadId, null) : null,
+                    staged.Album.Id, staged.Album.ForeignAlbumId, staged.MonitoredRelease.Id, staged.MonitoredRelease.ForeignReleaseId,
+                    PathStyle.Posix, Path.GetFullPath(_rootFolders.GetBestRootFolder(staged.Artist.Path).Path).TrimEnd('/'), staging, opRoot,
+                    upgrades.ToImmutableArray(), artistRoot)
+                {
+                    Additions = additions.ToImmutableArray(),
+                    Kept = kept.ToImmutableArray(),
+                    AlbumLyrics = albumLyrics.ToImmutableArray(),
+                };
+                var manifest = JournalEngine.Begin(binding);
+                Save(opRoot, manifest);
+                // W1: index the published operation in the journal marker BEFORE the first destructive step, so that a later
+                // loss of this operation folder alone is detected (Lost) instead of silently forgetting the album.
+                if (!JournalRoot.RecordOperation(root, _appFolder.AppDataFolder, operationId))
+                    throw new CommandFailedException("The operation could not be recorded in the journal index; no destructive step was taken (recovery will review it).");
+                StagingOwnership.Retire(root, staging);   // the published operation's journal owns the staging copies from here on
+                context.Manifest = manifest;
+                CrescendarrGuard.Emit(_logger, $"OPERATION_PUBLISHED op={operationId} upgrades={upgrades.Count} additions={additions.Count} kept={kept.Count} albumLyricBackups={albumLyrics.Count}");
+
+                string outcome;
+                try
+                {
+                    outcome = RunJournal(context);
+                }
+                catch (Exception error) when (error is not OutOfMemoryException)
+                {
+                    outcome = FailClosed(context, error);
+                }
+
+                Finish(context, outcome);
+                return OperationState(opRoot);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException && !Disk.Occupied(opRoot))
+            {
+                // Failed before any operation folder existed: nothing was journaled and nothing in the library or the download
+                // was touched. Release exactly the proven staging copies (or keep them, with the reason), then fail as before.
+                ReleaseStaging(root, opRoot, staging, operationId, "failed-before-operation");
+                throw;
+            }
+        }
+
+        /// <summary>Journal-aware release of staging copies that no operation owns (see StagingOwnership); always logged.</summary>
+        private (StagingOwnership.ReleaseOutcome Outcome, string Detail) ReleaseStaging(string root, string opRoot, string staging, string operationId, string why)
+        {
+            var store = JournalRoot.Read(root, _appFolder.AppDataFolder);
+            var listed = store.Blocks ? null : store.Operations.Select(Path.GetFileName).ToList();
+            var (outcome, detail) = StagingOwnership.Release(root, opRoot, staging, operationId, listed);
+            CrescendarrGuard.Emit(_logger, (outcome == StagingOwnership.ReleaseOutcome.Refused ? "STAGING_KEPT" : "STAGING_RELEASED") +
+                $" op={operationId} when={why} outcome={outcome} detail=\"{detail}\"");
+            return (outcome, detail);
         }
 
         // ------------------------------------------------------------------ recovery after restart
