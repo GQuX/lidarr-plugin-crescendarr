@@ -125,6 +125,83 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
         private static ApprovalVerdict Invalid(string reason) => new ApprovalVerdict(AnyCode, VerdictRefused, reason, null);
+
+        // ---------------------------------------------------------------- approval state lifecycle (first use vs. established)
+
+        /// <summary>The explicit owner action that re-establishes a missing or unreadable list of used codes.</summary>
+        public const string ResetUsedCodes = "RESET-USED-CODES";
+
+        /// <summary>One approval-state file as read from disk: absent, present (text), or present but unreadable (error).</summary>
+        public readonly record struct StateFile(bool Exists, string? Text = null, string? Error = null);
+
+        /// <summary>
+        /// The approval state a cycle starts from. ESTABLISHED once approval history exists: the durable ledger marker (kept in
+        /// two places: AppData and the data root), the status file or the used-code list. Only a state with NONE of them is a
+        /// first installation, where a missing status means "no previous verdict" and a missing list means "nothing used".
+        /// Once established, a missing status reads as a refusal of any code, and a missing used-code list refuses every code
+        /// until the owner re-establishes it; neither ever silently makes an old refused or used code actionable again.
+        /// </summary>
+        public sealed record ApprovalState(bool Established, ApprovalVerdict? Previous, List<string> Consumed, string? ConsumedProblem);
+
+        public static ApprovalState LoadState(bool ledger, StateFile status, StateFile consumed)
+        {
+            var established = ledger || status.Exists || consumed.Exists;
+            var previous = status.Exists ? ParseVerdict(true, status.Text, status.Error)
+                : established ? Invalid("the approval status is missing although approval history exists") : null;
+            if (!consumed.Exists)
+                return new ApprovalState(established, previous, new List<string>(),
+                    established ? "the list of used approval codes is missing although approval history exists" : null);
+            if (consumed.Error == null)
+            {
+                try
+                {
+                    if (System.Text.Json.JsonSerializer.Deserialize<List<string>>(consumed.Text ?? string.Empty) is { } list && list.All(c => c != null))
+                        return new ApprovalState(true, previous, list, null);
+                }
+                catch (System.Text.Json.JsonException)
+                {
+                }
+            }
+
+            return new ApprovalState(true, previous, new List<string>(), "the list of used approval codes could not be read");
+        }
+
+        /// <summary>What one cycle does with the typed code; the host applies it in order (ledger, status, used codes, then the action).</summary>
+        public sealed record ApprovalStep(string? Target, ApprovalVerdict? Verdict, bool WriteStatus, List<string>? WriteConsumed, bool WriteLedger, bool Sticky, bool Reset);
+
+        /// <summary>
+        /// One cycle. Empty field: nothing on a first installation; once established, an earlier refusal (or a lost status) is
+        /// replaced by None. A typed code establishes the ledger first. A missing or unreadable used-code list refuses every
+        /// code; it is re-established only by <see cref="ResetUsedCodes"/> typed into a field a cycle observed EMPTY (status
+        /// None), so a value left in the field can never reset it again later. Otherwise <see cref="Settle"/> decides.
+        /// </summary>
+        public static ApprovalStep Step(string code, ApprovalState state, IReadOnlyCollection<ShownCode> shownBefore, IReadOnlyCollection<ShownCode> current)
+        {
+            code = (code ?? string.Empty).Trim().ToUpperInvariant();
+            if (code.Length == 0)
+            {
+                if (!state.Established) return new ApprovalStep(null, null, false, null, false, false, false);   // first installation: nothing written
+                var none = new ApprovalVerdict(string.Empty, VerdictNone, string.Empty, null);
+                return new ApprovalStep(null, none, state.Previous != none, null, true, false, false);
+            }
+
+            if (state.ConsumedProblem != null)
+            {
+                if (code == ResetUsedCodes && state.Previous is { Verdict: VerdictNone })
+                {
+                    var reset = new ApprovalVerdict(code, VerdictAlreadyUsed, "the owner re-established the list of used approval codes", null);
+                    return new ApprovalStep(null, reset, true, new List<string> { ResetUsedCodes }, true, false, true);
+                }
+
+                var refused = new ApprovalVerdict(code, VerdictRefused, state.ConsumedProblem + "; no code is accepted. To re-establish it: clear the field, wait for the next cycle, then type " + ResetUsedCodes, null);
+                return new ApprovalStep(null, refused, refused != state.Previous, null, true, false, false);
+            }
+
+            var (target, verdict, sticky) = Settle(code, state.Previous, shownBefore, current, state.Consumed);
+            // Establishing the ledger also creates the (empty) used-code list, so from now on a MISSING list always means a lost one.
+            var consumed = target != null ? state.Consumed.Append(code).ToList() : state.Established ? null : new List<string>();
+            return new ApprovalStep(target, verdict, verdict != state.Previous || !state.Established, consumed, true, sticky, false);
+        }
     }
 
     /// <summary>The durable verdict on the code currently typed in the settings (shown in System &gt; Status when refused).</summary>

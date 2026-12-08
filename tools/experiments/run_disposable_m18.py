@@ -1536,6 +1536,21 @@ def lane_addonly_stale_approval(lane: Lane) -> None:
         note(f"STALE_PRIORITY {[m[:400] for m in messages]}")
         check(any("was NOT accepted" in m and "need review in the download registry" in m for m in messages),
               "the refusal is shown together with the higher-priority registry review warning")
+    finally:
+        host.stop()
+
+    # Established approval state lost: the used-code list disappears after a successful approval; after a RESTART the
+    # consumed code must not become usable again, and System > Status says why (both ledger copies exist).
+    check((writer_state / "approval-ledger.json").exists() and (lane.root / "crescendarr" / "approval-ledger.json").exists(), "the approval ledger exists in AppData and the data root")
+    (writer_state / "approvals.json").unlink()
+    host = lane.boot()
+    try:
+        writer_connect(host, 1, code)
+        text = cycle("stale-10-used-list-lost")
+        note("STALE_LIST_LOST " + " | ".join(re.findall(r"APPROVAL_[A-Z_]+[^\n]*", text))[:400])
+        check(f"APPROVAL_CODE_STALE code={code}" in text and "missing although approval history exists" in text and "APPROVAL_ACCEPTED" not in text,
+              "after a restart with the used-code list lost, the consumed code is refused")
+        check(any("no approval code is accepted" in m and "RESET-USED-CODES" in m for m in health()), "System > Status explains the lost list and the explicit reset")
         note("ADDONLY_STALE_APPROVAL_LANE_COMPLETE")
     finally:
         host.stop()

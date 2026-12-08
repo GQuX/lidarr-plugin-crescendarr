@@ -319,10 +319,14 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 #if ADDONLY_BUILD
             // An explicit refusal of the typed approval code stays visible until the field is cleared, whatever else is shown:
             // it is prefixed to the message that takes priority (an error stays an error), or shown on its own.
-            var refusal = CrescendarrImportExecutor.ReadVerdict(CrescendarrImportExecutor.ApprovalStatusPath(_appFolder.AppDataFolder)) is { Verdict: AddOnlyRules.VerdictRefused } r
+            var approval = CrescendarrImportExecutor.LoadApprovalState(_appFolder.AppDataFolder, CrescendarrGuard.TryRoot(out var approvalRoot, out _) ? approvalRoot : null);
+            var refusal = approval.Previous is { Verdict: AddOnlyRules.VerdictRefused } r
                 ? $"Crescendarr Add-only: approval code {(r.Code == AddOnlyRules.AnyCode ? "(any)" : r.Code)} was NOT accepted ({r.Reason}); nothing was imported or recovered. " +
                   "A refused code is never acted on later on its own: clear \"Approve Add-only (code)\", wait for the next cycle, then type the code currently shown."
                 : null;
+            if (approval.ConsumedProblem != null)
+                refusal = (refusal == null ? string.Empty : refusal + " ") + $"Crescendarr Add-only: {approval.ConsumedProblem}; no approval code is accepted. " +
+                    $"To re-establish it: clear the field, wait for the next cycle, then type {AddOnlyRules.ResetUsedCodes}.";
             if (refusal != null)
             {
                 return result.Type == HealthCheckResult.Ok
@@ -687,7 +691,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
 #if ADDONLY_BUILD
-            WriteProposalsAndApprove(proposals, recoveries, settings.ApproveCode);   // the Add-only operator surface only
+            WriteProposalsAndApprove(proposals, recoveries, settings.ApproveCode, root);   // the Add-only operator surface only
 #endif
             WriteCycleStatus(root, mode, null, counters);
             CrescendarrGuard.Emit(_logger, "CYCLE_SUMMARY " + string.Join(" ", counters.Select(c => c.Key + "=" + c.Value)));
@@ -881,7 +885,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// typed a CURRENT code that was not used before, queues exactly that plan's Add-only import (it re-validates
         /// everything). Each code is consumed once; a stale code is reported, never acted upon.
         /// </summary>
-        private void WriteProposalsAndApprove(List<AddOnlyProposalRecord> proposals, List<ShownCode> recoveries, string approveCode)
+        private void WriteProposalsAndApprove(List<AddOnlyProposalRecord> proposals, List<ShownCode> recoveries, string approveCode, string root)
         {
             var folder = Path.Combine(_appFolder.AppDataFolder, JournalRoot.MarkerFolder);
             Directory.CreateDirectory(folder);
@@ -904,40 +908,42 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             Disk.WriteDurable(Path.Combine(folder, "proposals.md"), md.ToString(), replace: true);
 
             var code = (approveCode ?? string.Empty).Trim().ToUpperInvariant();
-            var statusPath = ApprovalStatusPath(_appFolder.AppDataFolder);
-            var previousVerdict = ReadVerdict(statusPath);
-            if (code.Length == 0)
-            {
-                // A cleared field forgets an earlier (sticky) refusal; nothing else happens.
-                if (previousVerdict is { } p && p.Verdict != AddOnlyRules.VerdictNone)
-                    Disk.WriteDurable(statusPath, JsonSerializer.Serialize(new ApprovalVerdict(string.Empty, AddOnlyRules.VerdictNone, string.Empty, null)), replace: true);
-                return;
-            }
-
-            var consumedPath = Path.Combine(folder, "approvals.json");
-            var consumed = ReadConsumed(consumedPath, out var consumedProblem);
-
-            // Proposals and recoveries go through ONE lifecycle: a code approves only what was shown under it in the previous
-            // cycle and is current now, once; any refusal is explicit, recorded and sticky (never acted on later on its own).
+            var state = LoadApprovalState(_appFolder.AppDataFolder, root);
             var shownBefore = shownProposals.Select(p => new ShownCode(p.Code, AddOnlyRules.PlanTarget + p.PlanId))
                 .Concat(shownRecoveries.Select(r => new ShownCode(r.Code, AddOnlyRules.RecoveryTarget + r.PlanId))).ToList();
             var current = proposals.Select(p => new ShownCode(p.Code, AddOnlyRules.PlanTarget + p.PlanId))
                 .Concat(recoveries.Select(r => new ShownCode(r.Code, AddOnlyRules.RecoveryTarget + r.PlanId))).ToList();
-            var (target, verdict, sticky) = consumedProblem == null
-                ? AddOnlyRules.Settle(code, previousVerdict, shownBefore, current, consumed)
-                : (null, new ApprovalVerdict(code, AddOnlyRules.VerdictRefused, consumedProblem, null), false);
-            if (verdict != previousVerdict) Disk.WriteDurable(statusPath, JsonSerializer.Serialize(verdict), replace: true);
+
+            // Proposals and recoveries go through ONE lifecycle (AddOnlyRules.Step): a code approves only what was shown under it in
+            // the previous cycle and is current now, once; any refusal is explicit, recorded and sticky; lost approval state after
+            // history exists fails closed. Applied in order: ledger, status, used codes, then the action.
+            var step = AddOnlyRules.Step(code, state, shownBefore, current);
+            if (step.WriteLedger)
+            {
+                foreach (var ledger in LedgerPaths(_appFolder.AppDataFolder, root).Where(l => !Disk.Occupied(l)))
+                    Disk.WriteDurable(ledger, JsonSerializer.Serialize(new { schema = 1, establishedUtc = DateTime.UtcNow }), replace: false);
+            }
+
+            if (step.WriteStatus) Disk.WriteDurable(ApprovalStatusPath(_appFolder.AppDataFolder), JsonSerializer.Serialize(step.Verdict), replace: true);
+            if (step.WriteConsumed != null) Disk.WriteDurable(ConsumedPath(_appFolder.AppDataFolder), JsonSerializer.Serialize(step.WriteConsumed), replace: true);
+            if (code.Length == 0) return;
+            if (step.Reset)
+            {
+                CrescendarrGuard.Emit(_logger, $"APPROVAL_LEDGER_RESET code={code} reason=\"{step.Verdict.Reason}\" (clear the field before typing a code)");
+                return;
+            }
+
+            var target = step.Target;
             if (target == null)
             {
-                var reason = sticky
+                var verdict = step.Verdict;
+                var reason = step.Sticky
                     ? $"refused in an earlier cycle ({verdict.Reason}); a refused code is never accepted later on its own: clear the code, wait for the next cycle, then type the code currently shown"
                     : verdict.Reason;
                 CrescendarrGuard.Emit(_logger, (verdict.Verdict == AddOnlyRules.VerdictAlreadyUsed ? "APPROVAL_CODE_ALREADY_USED" : "APPROVAL_CODE_STALE") + $" code={code} reason=\"{reason}\"");
                 return;
             }
 
-            consumed.Add(code);
-            Disk.WriteDurable(consumedPath, JsonSerializer.Serialize(consumed), replace: true);
             if (target.StartsWith(AddOnlyRules.RecoveryTarget, StringComparison.Ordinal))
             {
                 // A recovery code queues the explicit recovery command (an operator task); it never imports anything new.
@@ -958,35 +964,33 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         public static string ApprovalStatusPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "approval-status.json");
 
-        /// <summary>The previous cycle's verdict (strictly validated; anything unusable fails closed, see AddOnlyRules.ParseVerdict).</summary>
-        public static ApprovalVerdict ReadVerdict(string path)
+        public static string ConsumedPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "approvals.json");
+
+        /// <summary>The durable "approval history exists" marker, in AppData AND (when configured) the data root: losing one place
+        /// (a reset AppData folder, a replaced data root) never makes the state look like a first installation.</summary>
+        public static IEnumerable<string> LedgerPaths(string appData, string root)
         {
-            if (!File.Exists(path) && !Directory.Exists(path)) return null;
-            try
-            {
-                return AddOnlyRules.ParseVerdict(true, File.ReadAllText(path));
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                return AddOnlyRules.ParseVerdict(true, null, error.GetType().Name);
-            }
+            yield return Path.Combine(appData, JournalRoot.MarkerFolder, "approval-ledger.json");
+            if (!string.IsNullOrEmpty(root)) yield return Path.Combine(root, "crescendarr", "approval-ledger.json");
         }
 
-        /// <summary>Consumed codes; an unreadable list refuses every code (a used code must never look unused).</summary>
-        private static List<string> ReadConsumed(string path, out string problem)
+        /// <summary>The approval state as on disk (see AddOnlyRules.LoadState); any existing ledger copy, in any form, counts.</summary>
+        public static AddOnlyRules.ApprovalState LoadApprovalState(string appData, string root)
         {
-            problem = null;
-            if (!File.Exists(path)) return new List<string>();
-            try
+            static AddOnlyRules.StateFile Read(string path)
             {
-                if (JsonSerializer.Deserialize<List<string>>(File.ReadAllText(path)) is { } list && list.All(c => c != null)) return list;
-            }
-            catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException)
-            {
+                if (!Disk.Occupied(path)) return new AddOnlyRules.StateFile(false);
+                try
+                {
+                    return new AddOnlyRules.StateFile(true, File.ReadAllText(path));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    return new AddOnlyRules.StateFile(true, null, error.GetType().Name);
+                }
             }
 
-            problem = "the list of used approval codes could not be read; no code is accepted until it is repaired";
-            return new List<string>();
+            return AddOnlyRules.LoadState(LedgerPaths(appData, root).Any(Disk.Occupied), Read(ApprovalStatusPath(appData)), Read(ConsumedPath(appData)));
         }
 
         private static List<T> ReadList<T>(string path)
