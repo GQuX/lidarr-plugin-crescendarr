@@ -1659,8 +1659,9 @@ def edition_rows(lane: Lane) -> dict:
     """The album's edition state as stored: every release row (id, MBID, monitored) and the album's Monitored/AnyReleaseOk."""
     connection = sqlite3.connect(f"file:{lane.data / 'lidarr.db'}?mode=ro", uri=True, timeout=30)
     try:
-        return {"releases": connection.execute('SELECT "Id","ForeignReleaseId","Monitored" FROM "AlbumReleases" ORDER BY "Id"').fetchall(),
-                "albums": connection.execute('SELECT "Id","Monitored","AnyReleaseOk" FROM "Albums" ORDER BY "Id"').fetchall()}
+        album = lane.seed["albumId"]   # the fixture database holds other albums too; only the seeded album is the subject
+        return {"releases": connection.execute('SELECT "Id","ForeignReleaseId","Monitored" FROM "AlbumReleases" WHERE "AlbumId" = ? ORDER BY "Id"', (album,)).fetchall(),
+                "albums": connection.execute('SELECT "Id","Monitored","AnyReleaseOk" FROM "Albums" WHERE "Id" = ?', (album,)).fetchall()}
     finally:
         connection.close()
 
@@ -1689,7 +1690,7 @@ def lane_addonly_any_edition(lane: Lane) -> None:
     before any change is used up, reported in System > Status, never acts again, and the plan is offered a NEW code.
     (3) The new code adds exactly the missing track: the monitored edition and AnyReleaseOk are unchanged, every original file,
     row, link and lyric is unchanged, nothing is recycled, the download is intact, and the operation records the preference."""
-    lane.sql('UPDATE "Albums" SET "AnyReleaseOk" = 1')
+    lane.sql('UPDATE "Albums" SET "AnyReleaseOk" = 1 WHERE "Id" = ?', (lane.seed["albumId"],))
     host = lane.boot()
     try:
         cycle, health, proposals = addonly_cycle_tools(lane, host)
@@ -1705,7 +1706,7 @@ def lane_addonly_any_edition(lane: Lane) -> None:
               "two editions of the album, exactly one monitored, AnyReleaseOk on")
 
         # (1) Not eligible: no code, the edition blocker named, re-evaluated when the album changes.
-        lane.sql('UPDATE "Albums" SET "Monitored" = 0')
+        lane.sql('UPDATE "Albums" SET "Monitored" = 0 WHERE "Id" = ?', (lane.seed["albumId"],))
         cycle("any-edition-1-unmonitored")
         record = registry_record(lane)
         md = (writer_state / "proposals.md").read_text()
@@ -1713,7 +1714,7 @@ def lane_addonly_any_edition(lane: Lane) -> None:
         check(record["state"] == "Blocked" and "EDITION_BLOCKED:AlbumUnmonitored" in json.dumps(record), "an ineligible proposal is Blocked with the edition blocker")
         check(proposals() == [], "no approval code is offered for an import already known to be refused")
         check("Not importable now" in md and "EDITION_BLOCKED:AlbumUnmonitored" in md and "(code " not in md, "proposals.md lists it with the blocker and no code")
-        lane.sql('UPDATE "Albums" SET "Monitored" = 1')
+        lane.sql('UPDATE "Albums" SET "Monitored" = 1 WHERE "Id" = ?', (lane.seed["albumId"],))
         text = cycle("any-edition-2-eligible")
         record = registry_record(lane)
         shown = proposals()
@@ -1787,7 +1788,7 @@ def lane_addonly_edition_change(lane: Lane) -> None:
     """AnyReleaseOk on. (1) The monitored edition changes after the proposal was shown: the shown code approves nothing.
     (2) The owner changes the album's edition preference AFTER approval, while the operation is paused immediately before its
     native add: the operation stops for review before adding anything; Crescendarr does not revert the owner's change."""
-    lane.sql('UPDATE "Albums" SET "AnyReleaseOk" = 1')
+    lane.sql('UPDATE "Albums" SET "AnyReleaseOk" = 1 WHERE "Id" = ?', (lane.seed["albumId"],))
     host = lane.boot()
     try:
         cycle, health, proposals = addonly_cycle_tools(lane, host)
@@ -1803,14 +1804,14 @@ def lane_addonly_edition_change(lane: Lane) -> None:
         code = proposals()[0]["Code"]
 
         # (1) Edition switched after the proposal (as a metadata refresh or an owner edit would).
-        lane.sql('UPDATE "AlbumReleases" SET "Monitored" = CASE WHEN "Id" = ? THEN 1 ELSE 0 END', (alternate,))
+        lane.sql('UPDATE "AlbumReleases" SET "Monitored" = CASE WHEN "Id" = ? THEN 1 ELSE 0 END WHERE "AlbumId" = ?', (alternate, lane.seed["albumId"]))
         writer_connect(host, 1, code)
         text = cycle("change-2-edition-switched")
         note("CHANGE_SWITCHED " + " | ".join(re.findall(r"APPROVAL_[A-Z_]+[^\n]*", text))[:300])
         check(f"APPROVAL_ACCEPTED code={code}" not in text and "NATIVE_IMPORT" not in text and "OPERATION_PUBLISHED" not in text,
               "a code shown for the previous edition approves nothing")
         check(files_state(library) == before and not ops_present(lane), "nothing changed")
-        lane.sql('UPDATE "AlbumReleases" SET "Monitored" = CASE WHEN "Id" = ? THEN 1 ELSE 0 END', (monitored,))
+        lane.sql('UPDATE "AlbumReleases" SET "Monitored" = CASE WHEN "Id" = ? THEN 1 ELSE 0 END WHERE "AlbumId" = ?', (monitored, lane.seed["albumId"]))
         check(edition_rows(lane) == editions, "edition restored by the test")
         writer_connect(host, 1, "")
         cycle("change-3-cleared")
@@ -1824,7 +1825,7 @@ def lane_addonly_edition_change(lane: Lane) -> None:
         text = cycle("change-4-approve")
         check(f"APPROVAL_ACCEPTED code={code}" in text, "the current code is accepted")
         host.wait_log(r"FAULT_PAUSED before-native-1", deadline=240, start=start)
-        lane.sql('UPDATE "Albums" SET "AnyReleaseOk" = 0')
+        lane.sql('UPDATE "Albums" SET "AnyReleaseOk" = 0 WHERE "Id" = ?', (lane.seed["albumId"],))
         (lane.faults / "release-before-native-1").write_text("go\n")
         outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=240).group(0)
         host.wait_log(r"APPROVAL_OUTCOME code=" + code + r"[^\n]*", start=start, deadline=120)
