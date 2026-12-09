@@ -380,7 +380,11 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             foreach (var t in host.Tracks.OrderBy(t => t.TrackId)) text.Append("t:").Append(t.TrackId).Append(':').Append(t.RecordingMbid).Append(':').Append(t.TrackFileId).Append(';');
             foreach (var f in host.TrackFiles.OrderBy(f => f.TrackFileId)) text.Append("f:").Append(f.TrackFileId).Append(':').Append(f.Path).Append(';');
             foreach (var l in host.Lyrics.OrderBy(l => l.LyricFileId)) text.Append("l:").Append(l.LyricFileId).Append(':').Append(l.TrackFileId).Append(':').Append(l.RelativePath).Append(';');
-            foreach (var (path, o) in fs.Files.OrderBy(k => k.Key, StringComparer.Ordinal)) text.Append("p:").Append(path).Append(':').Append(o.Exists).Append(':').Append(o.Sha256).Append(':').Append(o.Escapes).Append(';');
+            foreach (var (path, o) in fs.Files.OrderBy(k => k.Key, StringComparer.Ordinal))
+                text.Append("p:").Append(path).Append(':').Append(o.Exists).Append(':').Append(o.Sha256).Append(':').Append(o.Escapes).Append(':').Append(o.Payload).Append(';');
+            // M32: the evidence a metadata-aware decision rests on (incoming payload identity and its source, the recorded native result).
+            foreach (var (track, e) in fs.Additions.OrderBy(k => k.Key))
+                text.Append("e:").Append(track).Append(':').Append(e.IncomingPayload).Append(':').Append(e.Source).Append(':').Append(e.NativeResultSha256).Append(';');
             text.Append("host=").Append(host.Obtained).Append(";fs=").Append(fs.Available);
             return Disk.Sha(Encoding.UTF8.GetBytes(text.ToString()));
         }
