@@ -42,6 +42,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public string DownloadId { get; set; } = string.Empty;
         public string PlanId { get; set; } = string.Empty;
 
+        /// <summary>The approval code that queued this import (empty for a direct command); its outcome is recorded.</summary>
+        public string ApprovalCode { get; set; } = string.Empty;
+
 #if !ADDONLY_BUILD
         /// <summary>
         /// Guarded manual Add-only (design docs/architecture/writer-guarded-manual-addonly.md): import ONLY the missing tracks

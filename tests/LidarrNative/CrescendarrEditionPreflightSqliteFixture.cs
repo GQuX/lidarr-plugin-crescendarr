@@ -230,5 +230,87 @@ namespace NzbDrone.Core.Test.MediaFiles
             Assert.That(result.EditionMatches, Is.False);
             ConfirmNoReleaseMutation();
         }
+
+        // ------------------------------------------------ Add-only policy: preserve the CURRENT monitored edition
+
+        private CrescendarrEditionPreflightResult CheckPreserve(params ImportDecision<LocalTrack>[] decisions) =>
+            _gate.Check(_album.Id, GroupId, SelectedId, decisions, CrescendarrEditionPolicy.PreserveMonitoredEdition);
+
+        private void AllowAnyEdition()
+        {
+            _album.AnyReleaseOk = true;
+            _albums.Update(_album);
+            Assert.That(_albums.Get(_album.Id).AnyReleaseOk, Is.True);
+        }
+
+        [Test]
+        public void locked_policy_still_refuses_an_album_that_allows_any_edition()
+        {
+            AllowAnyEdition();
+            var result = Check(Decision());
+            Assert.That(result.Reason, Is.EqualTo(CrescendarrEditionPreflightReason.AlbumAllowsAnyEdition));
+            Assert.That(result.AlbumAnyReleaseOk, Is.True);
+            ConfirmNoReleaseMutation();
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void preserve_policy_confirms_the_exact_monitored_edition_whatever_any_release_ok(bool anyReleaseOk)
+        {
+            if (anyReleaseOk) AllowAnyEdition();
+            var result = CheckPreserve(Decision());
+            Assert.That(result.Reason, Is.EqualTo(CrescendarrEditionPreflightReason.ExactEditionConfirmed));
+            Assert.That(result.Policy, Is.EqualTo(CrescendarrEditionPolicy.PreserveMonitoredEdition));
+            Assert.That(result.AlbumAnyReleaseOk, Is.EqualTo(anyReleaseOk));
+            Assert.That(result.SelectedReleaseRowId, Is.EqualTo(_selected.Id));
+            ConfirmNoReleaseMutation();
+            Assert.That(_albums.Get(_album.Id).AnyReleaseOk, Is.EqualTo(anyReleaseOk), "the preflight never writes the preference");
+        }
+
+        [Test]
+        public void preserve_policy_with_any_release_ok_still_refuses_an_alternate_edition_candidate()
+        {
+            // With AnyReleaseOk on, stock's ReleaseWantedSpecification ACCEPTS a candidate on another edition; importing it would
+            // switch the monitored release (ImportApprovedTracks.SetMonitored). The edition gate must refuse it regardless.
+            AllowAnyEdition();
+            var alternateTrack = Builder<Track>.CreateNew()
+                .With(x => x.Id = 0)
+                .With(x => x.ArtistMetadataId = _track.ArtistMetadataId)
+                .With(x => x.AlbumReleaseId = _alternate.Id)
+                .With(x => x.ForeignTrackId = "0e5c3c63-6d8c-4c38-9d7d-2b0b6f2f8a11")
+                .With(x => x.ForeignRecordingId = RecordingId)
+                .With(x => x.TrackFileId = 0)
+                .Build();
+            Db.Insert(alternateTrack);
+            Assert.That(CheckPreserve(Decision(_alternate, alternateTrack)).Reason, Is.EqualTo(CrescendarrEditionPreflightReason.CandidateEditionMismatch));
+            Assert.That(CheckPreserve(Decision(), Decision(_alternate, alternateTrack)).Reason, Is.EqualTo(CrescendarrEditionPreflightReason.CandidateEditionMismatch),
+                "one alternate candidate holds the whole batch");
+            ConfirmNoReleaseMutation();
+        }
+
+        [Test]
+        public void preserve_policy_refuses_when_the_monitored_edition_changed_after_the_proposal()
+        {
+            AllowAnyEdition();
+            _releases.SetMonitored(_alternate);
+            Assert.That(CheckPreserve(Decision()).Reason, Is.EqualTo(CrescendarrEditionPreflightReason.SelectedEditionChanged));
+        }
+
+        [Test]
+        public void preserve_policy_refuses_an_unmonitored_album_and_a_track_that_gained_a_file()
+        {
+            AllowAnyEdition();
+            _album.Monitored = false;
+            _albums.Update(_album);
+            Assert.That(CheckPreserve(Decision()).Reason, Is.EqualTo(CrescendarrEditionPreflightReason.AlbumUnmonitored));
+            _album.Monitored = true;
+            _albums.Update(_album);
+            var stale = Decision();
+            var gained = _tracks.Get(_track.Id);
+            gained.TrackFileId = 4242;
+            _tracks.Update(gained);
+            Assert.That(CheckPreserve(stale).Reason, Is.EqualTo(CrescendarrEditionPreflightReason.TrackIdentityMismatch),
+                "a track that gained a file after the decision is never imported into");
+        }
     }
 }

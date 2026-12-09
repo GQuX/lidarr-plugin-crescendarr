@@ -27,6 +27,26 @@ namespace NzbDrone.Core.MediaFiles.TrackImport
     }
 
     /// <summary>
+    /// What "the album's edition" means for one import.
+    /// RequireLockedEdition (default; every writer path that can replace files): the album must be locked to its monitored
+    /// release (AnyReleaseOk off).
+    /// PreserveMonitoredEdition (Add-only, missing tracks only): every candidate must target exactly the album's CURRENT
+    /// monitored release row, read fresh here, whatever the album's AnyReleaseOk preference. Source-pinned basis (3.1.6.5079):
+    /// ImportApprovedTracks never reads or writes Album.AnyReleaseOk; it calls ReleaseService.SetMonitored(decision.Release),
+    /// and ReleaseRepository.SetMonitored sets Monitored = (Id == that release) on every release row of the album, so a
+    /// decision bound to the monitored row rewrites identical flags. It then publishes AlbumEditedEvent(album, album), for
+    /// which AlbumEditedService (unlink every track file and rescan, only when the monitored set changed or AnyReleaseOk turned
+    /// on) compares the album with itself and does nothing. AnyReleaseOk is consulted only by identification and search
+    /// (ReleaseWantedSpecification, DownloadDecisionComparer, AcceptableSizeSpecification, AlbumYearMatcher), which is why a
+    /// candidate stock identified on ANOTHER edition (which AnyReleaseOk lets stock accept) is still refused exactly as before.
+    /// </summary>
+    public enum CrescendarrEditionPolicy
+    {
+        RequireLockedEdition,
+        PreserveMonitoredEdition
+    }
+
+    /// <summary>
     /// An exact-match READ-ONLY proof, never import permission. An executor must still
     /// require a valid plan, durable journal, unchanged bytes/lyrics, a host lock
     /// and another authoritative recheck immediately before each native mutation.
@@ -37,6 +57,11 @@ namespace NzbDrone.Core.MediaFiles.TrackImport
         int SelectedReleaseRowId)
     {
         public bool EditionMatches => Reason == CrescendarrEditionPreflightReason.ExactEditionConfirmed;
+
+        /// <summary>The album's AnyReleaseOk as read (null when the album was not read). Evidence only; never written.</summary>
+        public bool? AlbumAnyReleaseOk { get; init; }
+
+        public CrescendarrEditionPolicy Policy { get; init; }
     }
 
     /// <summary>
@@ -66,10 +91,15 @@ namespace NzbDrone.Core.MediaFiles.TrackImport
             int expectedAlbumId,
             string expectedMusicBrainzAlbumGroupId,
             string expectedMusicBrainzReleaseId,
-            IReadOnlyList<ImportDecision<LocalTrack>> decisions)
+            IReadOnlyList<ImportDecision<LocalTrack>> decisions,
+            CrescendarrEditionPolicy policy = CrescendarrEditionPolicy.RequireLockedEdition)
         {
+            bool? anyReleaseOk = null;
             CrescendarrEditionPreflightResult Block(CrescendarrEditionPreflightReason reason) =>
-                new(reason, expectedAlbumId, 0);
+                new(reason, expectedAlbumId, 0) { AlbumAnyReleaseOk = anyReleaseOk, Policy = policy };
+
+            if (policy != CrescendarrEditionPolicy.RequireLockedEdition && policy != CrescendarrEditionPolicy.PreserveMonitoredEdition)
+                return Block(CrescendarrEditionPreflightReason.InvalidExpectedIdentity);
 
             if (expectedAlbumId <= 0 ||
                 !ValidId(expectedMusicBrainzAlbumGroupId, out _) ||
@@ -96,7 +126,8 @@ namespace NzbDrone.Core.MediaFiles.TrackImport
                     return Block(CrescendarrEditionPreflightReason.AlbumIdentityChanged);
                 if (!album.Monitored)
                     return Block(CrescendarrEditionPreflightReason.AlbumUnmonitored);
-                if (album.AnyReleaseOk)
+                anyReleaseOk = album.AnyReleaseOk;
+                if (album.AnyReleaseOk && policy == CrescendarrEditionPolicy.RequireLockedEdition)
                     return Block(CrescendarrEditionPreflightReason.AlbumAllowsAnyEdition);
 
                 // This reads actual current DB rows, never the detached AlbumReleases
@@ -164,7 +195,7 @@ namespace NzbDrone.Core.MediaFiles.TrackImport
 
                 return new CrescendarrEditionPreflightResult(
                     CrescendarrEditionPreflightReason.ExactEditionConfirmed,
-                    expectedAlbumId, selected.Id);
+                    expectedAlbumId, selected.Id) { AlbumAnyReleaseOk = anyReleaseOk, Policy = policy };
             }
             catch (Exception)
             {

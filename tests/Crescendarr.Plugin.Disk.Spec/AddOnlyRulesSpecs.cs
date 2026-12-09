@@ -13,6 +13,11 @@ internal static class AddOnlyRulesSpecs
         ("Add-only recovery codes: the same sticky lifecycle; a stale recovery code never becomes actionable later; a code shared by a proposal and a recovery is ambiguous", Recovery),
         ("Add-only approval state: missing, empty, malformed, unknown-valued, inconsistent and unreadable records fail closed (refuse any code until cleared)", VerdictRecords),
         ("Add-only approval state lifecycle: a first installation needs no files; once history exists, a lost or unreadable status or used-code list fails closed across restarts until an explicit owner action", StateLifecycle),
+        ("Add-only approval outcomes: an accepted code whose import was refused before any change is used up and never acts again; the plan is offered a NEW code that must be shown and typed; lost outcome records fall back to the used code", Outcomes),
+        ("Add-only approval outcome messages claim only what each outcome proves (Unknown never says nothing changed; only RefusedBeforeChange promises a new code)", OutcomeMessages),
+        ("Add-only approval outcome retention: refused-before-change records are never pruned, so an old refused plan never falls back to its used code", OutcomeRetention),
+        ("Add-only revocation: a cleared, changed or disabled approval never authorizes a queued import or a cycle decision taken on stale settings", Revocation),
+        ("Add-only concurrent refresh: a stock metadata refresh covering the album that overlaps the add window is detected from the command list, not from final release equality", RefreshOverlap),
     };
 
     private static void Check(bool condition, string message)
@@ -259,5 +264,146 @@ internal static class AddOnlyRulesSpecs
         Check(m.Cycle("ABC123", shown).Target != null, "accepted");
         m.LedgerRoot = null; m.Consumed = null;
         Check(m.Cycle("ABC123", shown).Target == null && m.LedgerRoot != null, "the same with the data-root copy lost (e.g. a replaced data root)");
+    }
+
+    private static void Outcomes()
+    {
+        const string plan = "5ca1ab1e0000000000000000000000000000000000000000000000000000beef";
+        var consumed = new List<string>();
+        var original = ApprovalOutcomes.ProposalCode(plan, 0, consumed);
+        Check(original == AddOnlyRules.Code(plan), "with no recorded refusal the code is the original one (unchanged for existing proposals)");
+
+        Check(ApprovalOutcomes.Classify("Completed", true, false) == ApprovalOutcomes.Completed, "completed");
+        Check(ApprovalOutcomes.Classify("Refused", false, false) == ApprovalOutcomes.RefusedBeforeChange, "refused before this command could write anything: refused before any change");
+        Check(ApprovalOutcomes.Classify(null, false, false) == ApprovalOutcomes.RefusedBeforeChange, "an exception before the operation point is too");
+        Check(ApprovalOutcomes.Classify("RequiresReview", true, false) == ApprovalOutcomes.OperationCreated, "past the operation point: the journal owns it (no new code)");
+        Check(ApprovalOutcomes.Classify(null, true, false) == ApprovalOutcomes.OperationCreated, "an exception after the operation point is never 'before any change'");
+        Check(ApprovalOutcomes.Classify("Refused", false, true) == ApprovalOutcomes.OperationExists, "refused because the plan's own operation exists: no new code");
+        Check(ApprovalOutcomes.Classify("Completed", false, false, known: false) == ApprovalOutcomes.Unknown, "an unclassifiable end is Unknown");
+
+        // The production sequence: accepted, import refused before any change (edition preflight), code left in the field.
+        var store = new Store();
+        store.Cycle("", Array.Empty<ShownCode>());
+        var shown0 = new[] { new ShownCode(original, AddOnlyRules.PlanTarget + plan) };
+        Check(store.Cycle(original, shown0).Target == AddOnlyRules.PlanTarget + plan, "the shown code is accepted (one import queued)");
+        var outcomes = new List<ApprovalOutcome> { new ApprovalOutcome(original, plan, ApprovalOutcomes.Classify("Refused", false, false), "Edition preflight refused", DateTime.UtcNow) };
+        var used = store.Load().Consumed;
+        Check(used.Contains(original), "the accepted code is used up");
+
+        // Re-enabling, restarting or the album becoming eligible never acts on it: the same code in the field approves nothing.
+        var next = ApprovalOutcomes.ProposalCode(plan, ApprovalOutcomes.RefusedAttempts(outcomes, plan), used);
+        Check(next != original && !used.Contains(next), "the plan is offered a NEW code after a proven pre-change refusal");
+        var shown1 = new[] { new ShownCode(next, AddOnlyRules.PlanTarget + plan) };
+        for (var i = 0; i < 3; i++)
+            Check(store.Cycle(original, shown1).Target == null, "the used code left in the field never acts again (eligible album, restart or re-enable)");
+        Check(store.Load().Previous!.Verdict == AddOnlyRules.VerdictAlreadyUsed, "recorded as already used");
+
+        // Only an explicit act approves the plan again: clear, one cycle, type the NEW code that was shown.
+        Check(store.Cycle("", shown1).Target == null, "cleared: nothing approved");
+        Check(store.Cycle(next, shown1).Target == AddOnlyRules.PlanTarget + plan, "the new, shown code approves the plan once");
+        Check(store.Cycle(next, shown1).Target == null, "and only once");
+
+        // Never a used code: the attempt code skips any code already consumed.
+        var attempt1 = ApprovalOutcomes.ProposalCode(plan, 1, Array.Empty<string>());
+        var skipped = ApprovalOutcomes.ProposalCode(plan, 1, new[] { attempt1 });
+        Check(skipped != attempt1 && skipped == ApprovalOutcomes.ProposalCode(plan, 2, Array.Empty<string>()), "a consumed attempt code is skipped");
+
+        // A lost or unreadable outcome record: attempts read as zero, so the plan shows its ORIGINAL (used) code: refused.
+        Check(ApprovalOutcomes.RefusedAttempts(new List<ApprovalOutcome>(), plan) == 0 && ApprovalOutcomes.ProposalCode(plan, 0, used) == original,
+            "a lost outcome record falls back to the used code (fail closed, never a revived code)");
+        Check(ApprovalOutcomes.Parse("not json") == null && ApprovalOutcomes.Parse("[{\"Code\":null}]") == null && ApprovalOutcomes.Parse("null") == null,
+            "malformed outcome records are unreadable");
+        var roundTrip = ApprovalOutcomes.Parse(JsonSerializer.Serialize(outcomes));
+        Check(roundTrip != null && roundTrip.Single().Outcome == ApprovalOutcomes.RefusedBeforeChange, "a written record reads back");
+        Check(ApprovalOutcomes.RefusedAttempts(new[] { outcomes[0] with { Outcome = ApprovalOutcomes.OperationCreated } }, plan) == 0 &&
+              ApprovalOutcomes.RefusedAttempts(new[] { outcomes[0] with { Outcome = ApprovalOutcomes.Unknown } }, plan) == 0,
+            "only a PROVEN pre-change refusal earns a new code");
+    }
+
+    private static ApprovalOutcome Outcome(string kind, string code = "C0DE01", string reason = "why") => new ApprovalOutcome(code, "plan-x", kind, reason, DateTime.UtcNow);
+
+    private static void OutcomeMessages()
+    {
+        Check(ApprovalOutcomes.StatusMessage(Outcome(ApprovalOutcomes.Completed)) == null, "Completed: nothing to report");
+        var refused = ApprovalOutcomes.StatusMessage(Outcome(ApprovalOutcomes.RefusedBeforeChange))!;
+        Check(refused.Contains("changed nothing", StringComparison.Ordinal) && refused.Contains("shown with a new code", StringComparison.Ordinal), "RefusedBeforeChange: no change, a new code later");
+        foreach (var kind in new[] { ApprovalOutcomes.Unknown, ApprovalOutcomes.OperationCreated, ApprovalOutcomes.OperationExists })
+        {
+            var text = ApprovalOutcomes.StatusMessage(Outcome(kind))!;
+            Check(!text.Contains("changed nothing", StringComparison.Ordinal) && !text.Contains("Nothing was imported", StringComparison.Ordinal),
+                kind + ": never claims that nothing changed");
+            Check(!text.Contains("shown with a new code", StringComparison.Ordinal) && text.Contains("no new code is offered", StringComparison.Ordinal),
+                kind + ": never promises a new code");
+            Check(text.Contains("System > Status", StringComparison.Ordinal), kind + ": names where to review or recover");
+        }
+
+        Check(ApprovalOutcomes.StatusMessage(Outcome(ApprovalOutcomes.Unknown))!.Contains("could not be verified", StringComparison.Ordinal) &&
+              ApprovalOutcomes.StatusMessage(Outcome(ApprovalOutcomes.Unknown))!.Contains("Do not assume nothing changed", StringComparison.Ordinal), "Unknown: says the result is unverified");
+        Check(ApprovalOutcomes.StatusMessage(Outcome("SomethingNew"))!.Contains("could not be verified", StringComparison.Ordinal), "an unrecognized outcome reads as Unknown");
+    }
+
+    private static void OutcomeRetention()
+    {
+        var old = new ApprovalOutcome("OLD001", "plan-old", ApprovalOutcomes.RefusedBeforeChange, "refused", DateTime.UtcNow.AddYears(-1));
+        var list = new List<ApprovalOutcome> { old };
+        for (var i = 0; i < 500; i++) list.Add(new ApprovalOutcome($"C{i:D5}", "plan-" + i, ApprovalOutcomes.Completed, string.Empty, DateTime.UtcNow));
+        var kept = ApprovalOutcomes.Retain(list);
+        Check(kept.Contains(old) && kept.Count == 201, "the refusal survives 500 later outcomes; other outcomes are bounded to the latest 200");
+        Check(ApprovalOutcomes.RefusedAttempts(kept, "plan-old") == 1 &&
+              ApprovalOutcomes.ProposalCode("plan-old", ApprovalOutcomes.RefusedAttempts(kept, "plan-old"), new[] { AddOnlyRules.Code("plan-old") }) != AddOnlyRules.Code("plan-old"),
+            "the old refused plan still gets its new code (never falls back to the used one)");
+        Check(kept.Last().Code == "C00499" && kept[1].Code == "C00300", "the latest 200 others are the ones kept, in order");
+    }
+
+    private static void Revocation()
+    {
+        // Command admission (fresh settings immediately before an approved import starts).
+        Check(ApprovalOutcomes.AdmissionProblem(true, true, true, "ABC123", "ABC123") == null, "the approving code still in the field: admitted");
+        Check(ApprovalOutcomes.AdmissionProblem(true, true, true, " abc123 ", "ABC123") == null, "normalized like the cycle");
+        Check(ApprovalOutcomes.AdmissionProblem(true, true, true, "", "ABC123")!.Contains("revoked", StringComparison.Ordinal), "field cleared before execution: revoked");
+        Check(ApprovalOutcomes.AdmissionProblem(true, true, true, "XYZ789", "ABC123") != null, "field changed before execution: revoked");
+        Check(ApprovalOutcomes.AdmissionProblem(true, true, false, "ABC123", "ABC123") != null, "Add-only disabled before execution: revoked");
+        Check(ApprovalOutcomes.AdmissionProblem(true, false, true, "ABC123", "ABC123") != null, "Crescendarr disabled before execution: revoked");
+        Check(ApprovalOutcomes.AdmissionProblem(false, false, false, null, "ABC123") != null, "Crescendarr removed or misconfigured: revoked");
+        Check(ApprovalOutcomes.AdmissionProblem(true, true, true, "", "") == null, "a direct (API) command carries no approval: not governed by the field");
+        Check(ApprovalOutcomes.Classify("Refused", false, false) == ApprovalOutcomes.RefusedBeforeChange, "a revoked import changed nothing (and the plan is offered a new code)");
+
+        // The cycle's decision uses settings captured at its start: re-read immediately before acting.
+        Check(ApprovalOutcomes.CycleProblem(true, true, true, "ABC123", "ABC123").Problem == null, "unchanged: the cycle decides");
+        var cleared = ApprovalOutcomes.CycleProblem(true, true, true, "", "ABC123");
+        Check(cleared.Problem != null && !cleared.RefuseCaptured, "cleared during the cycle: nothing decided; the next cycle sees the empty field");
+        var addOnlyOff = ApprovalOutcomes.CycleProblem(true, true, false, "ABC123", "ABC123");
+        Check(addOnlyOff.Problem != null && addOnlyOff.RefuseCaptured, "Add-only disabled during the cycle: the captured code is refused (sticky)");
+        var off = ApprovalOutcomes.CycleProblem(true, false, true, "ABC123", "ABC123");
+        Check(off.Problem != null && off.RefuseCaptured, "Crescendarr disabled during the cycle: refused (sticky)");
+        Check(!ApprovalOutcomes.CycleProblem(true, false, true, "", "").RefuseCaptured, "nothing typed: nothing to refuse");
+
+        // The sticky refusal written for a disabled cycle keeps the code inert after re-enabling until the field is cleared.
+        var verdict = new ApprovalVerdict("ABC123", AddOnlyRules.VerdictRefused, addOnlyOff.Problem!, null);
+        Check(AddOnlyRules.IsValid(verdict), "the deferred refusal is a valid status record");
+        var shown = new[] { new ShownCode("ABC123", AddOnlyRules.PlanTarget + "plan-a") };
+        var step = AddOnlyRules.Step("ABC123", new AddOnlyRules.ApprovalState(true, verdict, new List<string>(), null), shown, shown);
+        Check(step.Target == null && step.Sticky, "re-enabled with the code still in the field: never accepted on its own");
+    }
+
+    private static void RefreshOverlap()
+    {
+        var t0 = new DateTime(2026, 12, 9, 12, 0, 0, DateTimeKind.Utc);
+        var t1 = t0.AddSeconds(3);
+        CommandWindow W(string name, int? album, int[] artists, double startOffset, double? endOffset) =>
+            new CommandWindow(name, album, artists, t0.AddSeconds(startOffset), endOffset is { } e ? t0.AddSeconds(e) : null);
+
+        Check(ConcurrentRefresh.Overlap(new[] { W("RefreshAlbum", 7, Array.Empty<int>(), 1, 2) }, 3, 7, t0, t1) != null, "a refresh of this album inside the window");
+        Check(ConcurrentRefresh.Overlap(new[] { W("RefreshAlbum", null, Array.Empty<int>(), -10, 1) }, 3, 7, t0, t1) != null, "a refresh of all albums spanning the window start");
+        Check(ConcurrentRefresh.Overlap(new[] { W("RefreshArtist", null, new[] { 3 }, 2, null) }, 3, 7, t0, t1) != null, "a refresh of this artist still running");
+        Check(ConcurrentRefresh.Overlap(new[] { W("RefreshArtist", null, Array.Empty<int>(), -60, 10) }, 3, 7, t0, t1) != null, "a refresh of ALL artists (scheduled) covering the window");
+        Check(ConcurrentRefresh.Overlap(new[] { W("BulkRefreshArtist", null, new[] { 1, 3 }, 0, 1) }, 3, 7, t0, t1) != null, "a bulk refresh including this artist");
+        Check(ConcurrentRefresh.Overlap(new[] { W("RefreshAlbum", 8, Array.Empty<int>(), 1, 2) }, 3, 7, t0, t1) == null, "another album: no");
+        Check(ConcurrentRefresh.Overlap(new[] { W("RefreshArtist", null, new[] { 4 }, 1, 2) }, 3, 7, t0, t1) == null, "another artist: no");
+        Check(ConcurrentRefresh.Overlap(new[] { W("RefreshAlbum", 7, Array.Empty<int>(), -20, -1) }, 3, 7, t0, t1) == null, "ended before the window: no");
+        Check(ConcurrentRefresh.Overlap(new[] { W("RefreshAlbum", 7, Array.Empty<int>(), 5, 6) }, 3, 7, t0, t1) == null, "started after the window: no");
+        Check(ConcurrentRefresh.Overlap(new[] { new CommandWindow("RefreshAlbum", 7, Array.Empty<int>(), null, null) }, 3, 7, t0, t1) == null,
+            "queued, not started: no overlap yet (the post-add check sees it if it starts inside the window)");
+        Check(ConcurrentRefresh.Overlap(new[] { W("RescanFolders", null, Array.Empty<int>(), 1, 2) }, 3, 7, t0, t1) == null, "not a metadata refresh: no");
     }
 }
