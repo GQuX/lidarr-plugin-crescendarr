@@ -12,6 +12,7 @@
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/Disk.cs" Link="Plugin/Disk.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/JournalRoot.cs" Link="Plugin/JournalRoot.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/OperationRecords.cs" Link="Plugin/OperationRecords.cs" />
+    <Compile Include="../../src/Crescendarr.Lidarr.Plugin/NativeCheckpoint.cs" Link="Plugin/NativeCheckpoint.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/StorageGate.cs" Link="Plugin/StorageGate.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/WriterReservation.cs" Link="Plugin/WriterReservation.cs" />
     <Compile Include="../../src/Crescendarr.Lidarr.Plugin/AddOnlyRules.cs" Link="Plugin/AddOnlyRules.cs" />

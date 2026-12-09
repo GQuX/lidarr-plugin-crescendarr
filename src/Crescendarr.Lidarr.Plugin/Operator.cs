@@ -384,7 +384,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 text.Append("p:").Append(path).Append(':').Append(o.Exists).Append(':').Append(o.Sha256).Append(':').Append(o.Escapes).Append(':').Append(o.Payload).Append(';');
             // M32: the evidence a metadata-aware decision rests on (incoming payload identity and its source, the recorded native result).
             foreach (var (track, e) in fs.Additions.OrderBy(k => k.Key))
-                text.Append("e:").Append(track).Append(':').Append(e.IncomingPayload).Append(':').Append(e.Source).Append(':').Append(e.NativeResultSha256).Append(';');
+                text.Append("e:").Append(track).Append(':').Append(e.IncomingPayload).Append(':').Append(e.Source).Append(':').Append(e.NativeResultSha256).Append(':').Append(e.NativeResultProblem).Append(';');
             text.Append("host=").Append(host.Obtained).Append(";fs=").Append(fs.Available);
             return Disk.Sha(Encoding.UTF8.GetBytes(text.ToString()));
         }

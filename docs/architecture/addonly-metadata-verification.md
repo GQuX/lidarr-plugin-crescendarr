@@ -75,7 +75,7 @@ review, as before.
 
 These keep their **exact whole-file** checks:
 - existing library audio (kept tracks), including a retag of an existing file, which goes to review;
-- existing lyrics, including a missing track's pre-existing physical lyric, which is never registered or touched;
+- existing **registered** lyrics (backed up and bound in the journal);
 - original downloads and verified staging copies (`CopyVerified`, the staged decision hash, recovery refill);
 - album-lyric backups.
 
@@ -106,7 +106,7 @@ Everything else is `Unverified` and reviewed, with no partial credit:
 | Evidence | Where | When |
 |---|---|---|
 | **Incoming payload identity** | `addition-evidence.json` in the operation folder, bound to the staged copy's whole-file hash and the destination's container | Written **before the journal is published**, so it is write-ahead evidence |
-| **Native result** | `boundary-<track>.json` (`placedSha`), written on the importing thread after stock's tag write and before the row insert | Present since M18, including beta.3 |
+| **Native result** | `boundary-<track>.json` (`placedSha`), written on the importing thread after stock's tag write and before the row insert | Present since M18, including beta.3. Read with three states (`NativeCheckpoint`), see below |
 | **Legacy incoming payload** (operations recorded before the evidence file existed) | Derived from a file whose **whole-file hash and length equal the bound incoming content right now**: the staged copy, else the untouched completed download named in `operation.json` | Hashed again after measuring. If no such copy exists, there is no evidence and the operation stays reviewed |
 
 ### Payload identity per container (`src/Crescendarr.Core/Domain/AudioPayload.cs`)
@@ -158,6 +158,33 @@ The boundaries Crescendarr observes:
 Faulty transfers followed by stock's tag write (truncated, corrupted, or a valid but different stream) **never** carry the
 incoming payload, for both MP3 and FLAC. Stock reported the truncated MP3 import as `Imported`; only the payload check refuses it.
 
+### Native checkpoint states
+
+`NativeCheckpoint.Read` distinguishes three cases:
+
+| State | When | Effect on a tagged (metadata-only) addition |
+|---|---|---|
+| **Absent** | No file at `boundary-<track>.json` | The supported crash window (after stock's tag write, before the record): payload-only verification is allowed |
+| **Valid** | A regular, readable, well-formed record of **this** addition: `kind` add, its track ID, its destination path, `placed` true, a 64-hex SHA-256 | The destination's whole-file hash must equal it; a different file is reviewed |
+| **Invalid** | Present but not usable: not a regular file, unreadable or over the size bound, malformed or truncated JSON, or contradicting the addition (another kind, track or destination; no placed file; no valid hash) | **Never** treated as absent. The addition is not verified by payload: reconciliation, `register-placed`, `link-placed-row` and `reverify` all stop for review |
+
+A destination that is exactly the incoming bytes needs no checkpoint (no tag write happened), so it is verified whatever the
+checkpoint says.
+
+### Physical lyric files that are not registered in Lidarr
+
+A lyric file can exist in the album folder without being registered in Lidarr. Production had one for the missing track.
+
+- **How it is preserved:** by avoiding mutations, not by journal evidence. Add-only stages only audio files, so stock's
+  extra-file import finds no sidecar to move. Crescendarr never writes, moves, registers or deletes such a file, and neither do
+  recovery and `reverify`.
+- **What it is not:** it is **not** part of the journal's lyric evidence, which binds only lyrics **registered** in Lidarr
+  (backed up and checked byte for byte). Nothing in an operation proves its bytes unchanged.
+- **Where it is checked:** the native fixture, the daemon lanes and the `beta3-review` reproduction each assert it explicitly.
+- **In production:** a recovery should verify such files independently against the owner's own baseline.
+
+This change does not redesign the lyric inventory.
+
 ### Fail-closed edges (documented, not bugs)
 
 These go to review:
@@ -204,6 +231,19 @@ token-bound `CrescendarrPropose` / `CrescendarrApprove` commands.
 **What it never does.** It writes nothing else: no file, row, lyric, edition, setting or download. There is no import and no
 rescan.
 
+**Interruption during the approval is retryable.** The approval writes, in this order:
+1. the completed journal;
+2. the approval outcome (appended only while that code's latest outcome is still `OperationCreated`, so it is never duplicated);
+3. `reverified.json`.
+
+If Lidarr stops after (1) or (2):
+- the operation is still `RequiresReview`, because `outcome.json` still says so and no `reverified.json` exists;
+- `Reconciler.Reverify` accepts the **completed** journal unchanged, after the same fresh checks;
+- proposing and approving `reverify` again writes the missing record(s) and nothing else.
+
+Journal spec `N05` covers re-verification of the already-completed journal. Every state on the way is one that review and status
+already handle.
+
 **Steps.** No JSON, journal, ledger or operation folder is edited by hand.
 1. Install the fixed build (a separate, owner-approved deployment).
 2. Keep **"Approve Add-only (code)" empty**. Enable Crescendarr and Add-only: the operator commands need the release
@@ -241,6 +281,7 @@ album block without claiming import completion.
 | 9 | Between placement, row creation and linking | Journal `N04` (`row` → `link-placed-row`); native row-boundary snapshot; existing M19 lanes |
 | 10 | Recovery of the production-shaped review | Journal `N02`, `N05`–`N07`; record specs; LSIO `beta3-review` (published beta.3 → candidate → `reverify`) |
 | 11 | Preservation of files, rows, editions and downloads | Asserted in every test above |
+| 12 | Native checkpoint absent / valid / contradictory / malformed / unreadable | Journal `N08` (reconciliation, register/link proposals and `reverify`); disk spec "M32 native checkpoint" (real files: each state on disk) |
 
 ## 9. Out of scope
 

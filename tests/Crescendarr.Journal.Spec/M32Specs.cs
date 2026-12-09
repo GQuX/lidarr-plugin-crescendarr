@@ -79,6 +79,9 @@ internal static class M32Specs
         /// <summary>The post-move boundary record (every build since M18 writes it on the importing thread).</summary>
         public readonly Dictionary<int, string> Boundary = new();
 
+        /// <summary>A checkpoint that EXISTS but is invalid (unreadable, malformed, contradictory): the executor's reason.</summary>
+        public readonly Dictionary<int, string> CheckpointProblem = new();
+
         private int _nextRow = 424;
 
         public HostSnapshot Host() => new(true, 7, Releases.ToImmutableArray(), Links.Select(l => new HostTrack(l.Key, Rec(l.Key), l.Value)).ToImmutableArray(),
@@ -92,7 +95,10 @@ internal static class M32Specs
             return new FileObservation(true, f.Content.Length, f.Content.Sha256, false) { Payload = addition is not null && f.Content != addition.Incoming ? f.Payload : null };
         }, StringComparer.Ordinal))
         {
-            Additions = Payloads.ToImmutableDictionary(e => e.Key, e => new AdditionEvidence(e.Value, Boundary.TryGetValue(e.Key, out var native) ? native : null, "spec")),
+            Additions = Payloads.ToImmutableDictionary(e => e.Key, e => new AdditionEvidence(e.Value, Boundary.TryGetValue(e.Key, out var native) ? native : null, "spec")
+            {
+                NativeResultProblem = CheckpointProblem.TryGetValue(e.Key, out var problem) ? problem : null,
+            }),
         };
 
         /// <summary>
@@ -357,6 +363,61 @@ internal static class M32Specs
         True(twoM.AdditionFor(4).Phase == AdditionPhase.Planned && !twoM.AdditionFor(4).InFlight, "the second addition never started");
         Refused("a planned addition never started", twoM, two);
         Untouched(two, "refusals");
+    }
+
+    /// <summary>
+    /// Review finding: only a genuinely ABSENT native checkpoint allows payload-only verification. A VALID checkpoint must equal the
+    /// file; one that exists but is malformed, unreadable or names another track or path is never treated as absent.
+    /// </summary>
+    public static void CheckpointStates()
+    {
+        AdditionContentState State(World w, OperationManifest m) => Reconciler.AdditionContent(m.AdditionBindingFor(3), w.Fs(m.Binding).Files[Dest], w.Fs(m.Binding));
+
+        // Absent: the supported crash window between stock's tag write and the record.
+        var absent = new World();
+        var (m, _) = Drive(Begun(Binding()), absent, Tagged, stop: "tagged");
+        True(!absent.Boundary.ContainsKey(3) && State(absent, m) == AdditionContentState.MetadataOnlyChange, "absent checkpoint: payload-only verification");
+        True(Reconciler.Reconcile(m, absent.Host(), absent.Fs(m.Binding)).Next?.Action == RecoveryAction.InsertFreshTrackFileForIncoming, "absent: register-placed offered");
+
+        // Valid and equal.
+        var valid = new World();
+        (m, var r) = Drive(Begun(Binding()), valid, Tagged);
+        True(r.Verdict == Verdict.Completed && valid.Boundary[3] == TaggedBytes.Sha256, "valid checkpoint equal to the file: completed");
+
+        // Valid but contradictory (the file is not what the native import left).
+        var contradictory = new World();
+        (m, _) = Drive(Begun(Binding()), contradictory, Tagged, stop: "row");
+        contradictory.Boundary[3] = new string('1', 64);
+        True(State(contradictory, m) == AdditionContentState.Unverified, "contradictory checkpoint: unverified");
+        True(Reconciler.Reconcile(m, contradictory.Host(), contradictory.Fs(m.Binding)).Verdict == Verdict.RequiresReview, "contradictory: review");
+
+        // Present but invalid: never downgraded to payload-only, at any point and also for re-verification.
+        foreach (var problem in new[] { "the native checkpoint is malformed or truncated", "the native checkpoint is unreadable: I/O error",
+                                        "the native checkpoint names another destination", "the native checkpoint exists but cannot be examined as a regular file" })
+        {
+            foreach (var stop in new[] { "boundary", "row", null })
+            {
+                var w = new World();
+                (m, r) = Drive(Begun(Binding()), w, Tagged, stop: stop ?? "row");
+                if (stop is null) w.Links[3] = w.Rows.Keys.Max();
+                w.Boundary.Remove(3);
+                w.CheckpointProblem[3] = problem;
+                True(State(w, m) == AdditionContentState.Unverified, $"{problem} ({stop ?? "linked"}): unverified despite an equal payload");
+                True(Reconciler.Reconcile(m, w.Host(), w.Fs(m.Binding)).Verdict == Verdict.RequiresReview, $"{problem} ({stop ?? "linked"}): review, never a register or link proposal");
+                Untouched(w, problem);
+            }
+
+            var (reviewed, rw) = Production();
+            rw.Boundary.Remove(3);
+            rw.CheckpointProblem[3] = problem;
+            True(!Reconciler.Reverify(reviewed, rw.Host(), rw.Fs(reviewed.Binding), null).Allowed, $"{problem}: re-verification refused");
+        }
+
+        // Exact incoming bytes never depend on a checkpoint (no tag write happened): accepted whatever the checkpoint says.
+        var exact = new World();
+        exact.CheckpointProblem[3] = "the native checkpoint is malformed or truncated";
+        (m, r) = Drive(Begun(Binding()), exact, tagged: null);
+        True(r.Verdict == Verdict.Completed, "exact incoming bytes are proven without the checkpoint");
     }
 
     public static void EngineGuards()

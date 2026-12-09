@@ -62,6 +62,7 @@ internal static class Program
             ("N05 M32 operator re-verification completes the production operation in one generation; idempotent; codec round trip", M32Specs.ReverifyProduction),
             ("N06 M32 re-verification refuses other review causes, missing or contrary evidence, any library change, unstarted additions", M32Specs.ReverifyRefusals),
             ("N07 M32 CompleteReverified guards and the exact review-reason whitelist", M32Specs.EngineGuards),
+            ("N08 M32 native checkpoint: absent allows payload-only; valid must equal; contradictory, malformed, unreadable or unexaminable -> review", M32Specs.CheckpointStates),
         };
 
         // Optional local filter (comma-separated name prefixes); CI always runs everything.

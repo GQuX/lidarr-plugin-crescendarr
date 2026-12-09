@@ -83,27 +83,6 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return result;
         }
 
-        /// <summary>The whole-file hash the stock importer left at the destination (post-move boundary record), or null.</summary>
-        public static string NativeResult(string opRoot, AdditionBinding a)
-        {
-            var path = Path.Combine(opRoot, $"boundary-{a.TrackId}.json");
-            if (Disk.Probe(path) != Disk.PathState.File || !JournalRoot.TryReadBounded(path, 64 * 1024, out var text, out _)) return null;
-            try
-            {
-                using var document = JsonDocument.Parse(text!);
-                var root = document.RootElement;
-                if (root.ValueKind != JsonValueKind.Object) return null;
-                bool Is(string name, string value) => root.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String && p.GetString() == value;
-                if (!Is("kind", "add") || !Is("path", a.DestinationPath)) return null;
-                if (!root.TryGetProperty("trackId", out var track) || track.ValueKind != JsonValueKind.Number || track.GetInt32() != a.TrackId) return null;
-                if (!root.TryGetProperty("placed", out var placed) || placed.ValueKind != JsonValueKind.True) return null;
-                return root.TryGetProperty("placedSha", out var sha) && sha.ValueKind == JsonValueKind.String && Hex64.IsMatch(sha.GetString() ?? string.Empty) ? sha.GetString() : null;
-            }
-            catch (JsonException)
-            {
-                return null;
-            }
-        }
     }
 
     internal sealed partial class OperationContext
@@ -138,8 +117,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 // A derived identity costs a full read of the incoming copy: only when a destination differs from the incoming bytes.
                 if (!context.IncomingPayloads.ContainsKey(a.TrackId) && (needed == null || needed(a))) context.IncomingPayloads[a.TrackId] = DerivedPayload(context, a);
                 var (payload, source) = context.IncomingPayloads.TryGetValue(a.TrackId, out var known) ? known : (null, "none");
-                var native = AdditionEvidenceRecord.NativeResult(context.OperationRoot, a);
-                if (payload != null || native != null) evidence[a.TrackId] = new AdditionEvidence(payload, native, source);
+                var checkpoint = NativeCheckpoint.Read(context.OperationRoot, a.TrackId, a.DestinationPath, out var native, out var invalid);
+                if (payload != null || checkpoint != CheckpointState.Absent)
+                    evidence[a.TrackId] = new AdditionEvidence(payload, checkpoint == CheckpointState.Valid ? native : null, source)
+                    {
+                        NativeResultProblem = checkpoint == CheckpointState.Invalid ? invalid : null,
+                    };
             }
 
             return evidence.ToImmutable();
@@ -277,6 +260,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         _ => "a file is present, but it is NOT proven to hold the incoming audio",
                     },
                     incomingPayload = evidence?.IncomingPayload, evidenceSource = evidence?.Source, nativeResultSha = evidence?.NativeResultSha256,
+                    nativeCheckpointProblem = evidence?.NativeResultProblem,
                 };
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -336,6 +320,10 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 context.Manifest = plan.Completed;
             }
 
+            // Crash-safe order: journal Completed, then the approval outcome (appended only while the code's latest outcome is still
+            // OperationCreated, so a retry never duplicates it), then reverified.json. Until that record exists the operation stays
+            // RequiresReview and the SAME re-verification is proposed again on the completed journal (Reconciler.Reverify).
+            RecordReverifiedApprovals(context);
             var additions = plan.Completed.Binding.Additions
                 .Select(a => new { a.TrackId, trackFileId = plan.Rows[a.TrackId], path = a.DestinationPath, content = ContentSummary(context, a) }).ToList();
             Disk.WriteDurable(Path.Combine(context.OperationRoot, OperationRecords.ReverifiedFile), JsonSerializer.Serialize(new
@@ -348,7 +336,6 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                           "lyric, row and the edition are unchanged. Nothing was changed by this re-verification. The download is NOT settled.",
                 additions, utc = DateTime.UtcNow
             }, new JsonSerializerOptions { WriteIndented = true }), replace: false);
-            RecordReverifiedApprovals(context);
             var added = string.Join(",", plan.Rows.Keys);
             CrescendarrGuard.Emit(_logger, $"APPROVAL_APPLIED op={context.OperationId} action=reverify journalGeneration={plan.Completed.Generation} additions=[{added}] mutations=journal-only");
             CrescendarrGuard.Emit(_logger, $"ADD_ONLY_RESULT op={context.OperationId} outcome={Completed} added=[{added}] addedUnverified=[] notAdded=[] replaced=0 state=Completed verifiedAfterReview=true");

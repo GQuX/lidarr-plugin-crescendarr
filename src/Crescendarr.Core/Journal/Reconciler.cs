@@ -36,7 +36,14 @@ public sealed record FilesystemSnapshot(bool Available, ImmutableDictionary<stri
 /// importer left at the destination, recorded on the importing thread after the move and the tag write and before the row
 /// insert (the post-move boundary); null when not recorded. <see cref="Source"/> says where the payload identity came from.
 /// </summary>
-public sealed record AdditionEvidence(AudioPayloadId? IncomingPayload, string? NativeResultSha256, string Source);
+public sealed record AdditionEvidence(AudioPayloadId? IncomingPayload, string? NativeResultSha256, string Source)
+{
+    /// <summary>
+    /// Non-null when a native checkpoint EXISTS but cannot be relied on (unexaminable, unreadable, malformed, or contradicting the
+    /// addition). Distinct from an absent checkpoint (null hash, null problem): the addition is then never verified by its payload.
+    /// </summary>
+    public string? NativeResultProblem { get; init; }
+}
 
 public sealed record HostRelease(int ReleaseId, string ReleaseMbid, bool Monitored);
 
@@ -806,8 +813,8 @@ public static class Reconciler
     /// <item>its bytes ARE the bound incoming content (stock wrote no tags), or</item>
     /// <item>stock changed only its metadata: the destination has a measured audio payload identity (strict MP3 frame chain or
     /// strict FLAC structure, <see cref="AudioPayload"/>) EQUAL to the incoming payload identity in the operation's evidence, of
-    /// the same container; and, when the post-move boundary recorded what the stock importer left at the destination, the file is
-    /// still exactly those bytes (nothing changed it after the native import).</item>
+    /// the same container; and the post-move boundary checkpoint is either ABSENT (the supported crash window) or VALID and equal
+    /// to the file's whole-file hash. A checkpoint that exists but is invalid is never treated as absent.</item>
     /// </list>
     /// A truncated or partial transfer, changed or damaged audio, an unrelated file, an unsupported container and missing
     /// evidence all fail: there is no similarity measure and no fingerprint.
@@ -826,6 +833,8 @@ public static class Reconciler
         if (destination.Is(addition.Incoming)) return AdditionContentState.IncomingBytes;
         if (!fs.Additions.TryGetValue(addition.TrackId, out var evidence) || evidence.IncomingPayload is null || destination.Payload is null)
             return AdditionContentState.Unverified;
+        // A checkpoint that exists but is invalid never downgrades to payload-only verification (only an ABSENT one may).
+        if (evidence.NativeResultProblem is not null) return AdditionContentState.Unverified;
         if (destination.Payload != evidence.IncomingPayload) return AdditionContentState.Unverified;
         if (evidence.NativeResultSha256 is { } native && !string.Equals(native, destination.Sha256, StringComparison.Ordinal))
             return AdditionContentState.Unverified;
