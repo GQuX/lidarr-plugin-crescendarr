@@ -22,6 +22,7 @@ on:
       - 'tools/audit-scan/**'
       - 'tools/package_addonly.py'
       - 'tools/experiments/run_addonly_lifecycle_lsio.py'
+      - 'tools/experiments/run_addonly_beta3_review_lsio.py'
   workflow_dispatch:
     inputs:
       scenario:
@@ -115,12 +116,13 @@ jobs:
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
 
   addonly-lanes:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scenario != 'beta3-review' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.scenario != '' && format('["{0}"]', inputs.scenario) || '["three-addonly","three-addonly-history-ambiguous","three-addonly-config-change","three-addonly-rescan-queued","three-addonly-partial","three-addonly-recovery","three-addonly-never-upgrade","three-addonly-approval","three-addonly-stale-approval","three-addonly-stranded-staging","three-addonly-foreign-journal","three-addonly-tamper","three-addonly-ui","three-addonly-sibling-root","three-addonly-identity-boundary","three-addonly-identity-duration","three-addonly-any-edition","three-addonly-edition-change","three-addonly-revocation","three-addonly-disable-midway","three-addonly-refresh-race"]') }}
+        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.scenario != '' && format('["{0}"]', inputs.scenario) || '["three-addonly","three-addonly-history-ambiguous","three-addonly-config-change","three-addonly-rescan-queued","three-addonly-partial","three-addonly-recovery","three-addonly-never-upgrade","three-addonly-approval","three-addonly-stale-approval","three-addonly-stranded-staging","three-addonly-foreign-journal","three-addonly-tamper","three-addonly-ui","three-addonly-sibling-root","three-addonly-identity-boundary","three-addonly-identity-duration","three-addonly-any-edition","three-addonly-edition-change","three-addonly-revocation","three-addonly-disable-midway","three-addonly-refresh-race","three-addonly-tagging","three-addonly-tagging-crash"]') }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -228,3 +230,58 @@ jobs:
           path: |
             ${{ runner.temp }}/addonly-lifecycle-evidence.txt
             ${{ runner.temp }}/crescendarr-addonly-lifecycle-*/container.log
+
+  addonly-beta3-review:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.scenario == '' || inputs.scenario == 'beta3-review' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      LIDARR_IMAGE: lscr.io/linuxserver/lidarr@sha256:8fb40ada166dd1880cb1b166df5bcbb081107523f20ab60df05c313e2052a467
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Retrieve SHA-256-pinned upstream Lidarr stable runtime (fixture seeding)
+        id: runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/lidarr.tar.gz"
+          curl --fail --location --retry 5 --retry-delay 5 --retry-all-errors --output "$archive" \
+            "https://github.com/Lidarr/Lidarr/releases/download/v3.1.6.5079/Lidarr.master.3.1.6.5079.linux-core-x64.tar.gz"
+          printf '%s  %s\n' 'fed16c58f5de797be955e830a3a93994f020c1d8d60f5a6cb061d7647d45b8bc' "$archive" | sha256sum --check
+          mkdir -p "${RUNNER_TEMP}/lidarr" && tar -xzf "$archive" -C "${RUNNER_TEMP}/lidarr"
+          echo "bin=$(dirname "$(find "${RUNNER_TEMP}/lidarr" -type f -name Lidarr.Core.dll -print -quit)")" >> "$GITHUB_OUTPUT"
+      - name: Pull the digest-pinned LinuxServer.io Lidarr image
+        shell: bash
+        run: for attempt in 1 2 3 4 5; do docker pull "$LIDARR_IMAGE" >/dev/null && break; sleep $((attempt * 30)); done
+      - name: Build the Add-only candidate (release guard, no disposable flag) and the test seeder
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build src/Crescendarr.Lidarr.Plugin/Crescendarr.Lidarr.Plugin.csproj -c Release --nologo --output "${RUNNER_TEMP}/addonly" \
+            -p:CrescendarrAddOnlyBuild=true -p:CrescendarrCommit="$(git rev-parse --short=12 HEAD)" -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
+          dotnet build tools/experiments/m17-seeder/Crescendarr.M17FixtureSeeder.csproj -c Release --nologo --output "${RUNNER_TEMP}/seeder" \
+            -p:CrescendarrDisposableHostBuild=true -p:LidarrBinDir="${{ steps.runtime.outputs.bin }}"
+      - name: "M32: published beta.3 reviews a correct tagged add (production finding); the candidate re-verifies it, zero library change"
+        shell: bash
+        run: |
+          python3 tools/experiments/run_addonly_beta3_review_lsio.py "${{ steps.runtime.outputs.bin }}" \
+            "${RUNNER_TEMP}/addonly/Lidarr.Plugin.Crescendarr.dll" "${RUNNER_TEMP}/seeder/Lidarr.Plugin.CrescendarrFixtureSeeder.dll" "$LIDARR_IMAGE"
+      - name: Remove the container
+        if: always()
+        shell: bash
+        run: docker rm -f crescendarr-m27-lidarr >/dev/null 2>&1 || true
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 90 }}
+          name: addonly-beta3-review-evidence
+          path: |
+            ${{ runner.temp }}/addonly-beta3-review-evidence.txt
+            ${{ runner.temp }}/crescendarr-addonly-beta3-review-*/container.log
+            ${{ runner.temp }}/crescendarr-addonly-beta3-review-*/crescendarr/ops/**/*.json

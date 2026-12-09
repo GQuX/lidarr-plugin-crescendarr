@@ -4,6 +4,9 @@
 //   CrescendarrApprove         re-proposes from a fresh snapshot and applies ONLY when the typed token still matches
 // Nothing here deletes an operation folder, a journal or a backup. "resolve" releases the album block without
 // claiming import completion or download settlement, and only when the album is verifiably consistent.
+// M32 "reverify": a reviewed Add-only operation whose ONLY review cause was the byte comparison of an added file is completed
+// when its additions are now proven under the metadata-aware contract (Reconciler.Reverify). It writes the journal and its own
+// record only: no file, row, lyric, edition, download or setting changes.
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -16,9 +19,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     {
 #if ADDONLY_BUILD
         // register-placed and link-placed-row act on the NEWLY placed file of an interrupted add; salvage rewrites existing lyrics.
-        private static readonly string[] OperatorActions = { "register-placed", "link-placed-row", "resolve" };
+        private static readonly string[] OperatorActions = { "register-placed", "link-placed-row", "resolve", "reverify" };
 #else
-        private static readonly string[] OperatorActions = { "register-placed", "link-placed-row", "salvage-lyrics", "resolve" };
+        private static readonly string[] OperatorActions = { "register-placed", "link-placed-row", "salvage-lyrics", "resolve", "reverify" };
 #endif
 
         private sealed class Proposal
@@ -31,6 +34,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             public int? RowId;
             public List<string> Reasons = new List<string>();
             public List<string> Plan = new List<string>();
+            public ReverifyPlan Reverify;
         }
 
         public void Execute(CrescendarrOperatorStatusCommand message)
@@ -184,6 +188,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     CrescendarrGuard.Emit(_logger, $"APPROVAL_APPLIED op={context.OperationId} action=resolve albumBlockReleased=true importCompleted=false downloadSettled=false");
                     Audit(context, "APPLIED action=resolve");
                     return;
+                case "reverify":
+                    ApplyReverify(context, fresh);
+                    return;
             }
         }
 
@@ -196,6 +203,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (!OperatorActions.Contains(action)) p.Reasons.Add("unknown action (allowed: " + string.Join(", ", OperatorActions) + ")");
             else if (prepared != null) p.Reasons.Add("operation cannot be loaded: " + prepared);
             else if (File.Exists(Path.Combine(context.OperationRoot, "resolution.json"))) p.Reasons.Add("operation is already resolved");
+            else if (File.Exists(Path.Combine(context.OperationRoot, OperationRecords.ReverifiedFile))) p.Reasons.Add("operation is already re-verified");
             else
             {
                 var host = HostSnapshot(context.Manifest, context.Artist.Id);
@@ -234,6 +242,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         break;
                     }
 
+                    case "reverify":
+                        ProposeReverify(context, state, host, fs, p);
+                        break;
                     case "resolve":
                     {
                         if (state != "RequiresReview") p.Reasons.Add($"operation is {state}; only a sticky RequiresReview operation can be resolved");
@@ -307,6 +318,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             switch (OperationRecords.Resolution(opRoot, out _))
             {
                 case RecordState.Valid: return "Resolved";
+                case RecordState.Invalid: return "Unreadable";
+            }
+
+            // M32: an operator re-verification completed the journal after review; it supersedes the earlier review outcome.
+            switch (OperationRecords.Reverified(opRoot, out _))
+            {
+                case RecordState.Valid: return Completed;
                 case RecordState.Invalid: return "Unreadable";
             }
 

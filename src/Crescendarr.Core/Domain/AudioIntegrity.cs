@@ -1,3 +1,7 @@
+#nullable enable
+using System;
+using System.Linq;
+
 namespace Crescendarr.Core.Domain;
 
 /// <summary>
@@ -29,6 +33,35 @@ public static class AudioIntegrity
     /// <summary>Null when the file is a continuous MPEG frame chain; otherwise the reason and byte offset.</summary>
     public static string? Mp3Problem(ReadOnlySpan<byte> data)
     {
+        var (position, end) = Mp3AudioBounds(data);
+        if (position >= end) return "no audio frames after the tags";
+        var frames = 0;
+        while (position < end)
+        {
+            if (end - position < 4)
+                return $"trailing {end - position} bytes at {position} do not form a complete MPEG frame header";
+            var length = FrameLength(data.Slice(position, 4));
+            if (length <= 0) return $"lost MPEG frame sync at byte {position} after {frames} frames (hole or corruption)";
+            if (length > end - position)
+                return $"truncated MPEG frame at byte {position} after {frames} frames (expected {length} bytes, found {end - position})";
+            position += length;
+            frames++;
+        }
+
+        // Even a complete final header is not evidence of a complete last frame.
+        // A file cut short after that header must fail closed, including one-byte truncations.
+        return frames == 0 ? "no audio frames" : null;
+    }
+
+    /// <summary>
+    /// The byte range [Start, End) that <see cref="Mp3Problem"/> treats as MPEG audio: after one leading ID3v2 tag (its
+    /// declared size, plus a footer when flagged), and before a trailing ID3v1 tag, a strictly self-consistent Lyrics3 v2.00
+    /// block immediately before that ID3v1 tag, and an APEv2 tag. Start may be at or after End (no audio): callers check
+    /// <see cref="Mp3Problem"/> first. Shared by the integrity check and the metadata-independent payload identity, so the
+    /// two can never disagree about where the audio is.
+    /// </summary>
+    public static (int Start, int End) Mp3AudioBounds(ReadOnlySpan<byte> data)
+    {
         var position = 0;
         if (data.Length >= 10 && data[0] == 'I' && data[1] == 'D' && data[2] == '3')
         {
@@ -51,23 +84,7 @@ public static class AudioIntegrity
             end -= size + (hasHeader ? 32 : 0);
         }
 
-        if (position >= end) return "no audio frames after the tags";
-        var frames = 0;
-        while (position < end)
-        {
-            if (end - position < 4)
-                return $"trailing {end - position} bytes at {position} do not form a complete MPEG frame header";
-            var length = FrameLength(data.Slice(position, 4));
-            if (length <= 0) return $"lost MPEG frame sync at byte {position} after {frames} frames (hole or corruption)";
-            if (length > end - position)
-                return $"truncated MPEG frame at byte {position} after {frames} frames (expected {length} bytes, found {end - position})";
-            position += length;
-            frames++;
-        }
-
-        // Even a complete final header is not evidence of a complete last frame.
-        // A file cut short after that header must fail closed, including one-byte truncations.
-        return frames == 0 ? "no audio frames" : null;
+        return (position, end);
     }
 
     /// <summary>M29 review: the diagnosis examines at most this many bytes after the break (resync search and zero-run).</summary>

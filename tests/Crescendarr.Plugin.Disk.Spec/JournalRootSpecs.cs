@@ -310,6 +310,33 @@ internal static class JournalRootSpecs
         Check(Resolution(new { resolvedBy = "operator", operationId = A, journalGeneration = 4, snapshotDigest = "", importCompleted = false, downloadSettled = false }) == RecordState.Invalid, "a resolution without digest is invalid");
         File.Delete(Path.Combine(op, "resolution.json"));
 
+        // M32: an operator re-verification record supersedes the review outcome only when it validates strictly.
+        RecordState Reverified(object value)
+        {
+            File.WriteAllText(Path.Combine(op, OperationRecords.ReverifiedFile), JsonSerializer.Serialize(value));
+            return OperationRecords.Reverified(op, out _);
+        }
+
+        Check(OperationRecords.Reverified(op, out _) == RecordState.Absent, "an absent re-verification is Absent");
+        object Good(string? id = null, string action = "reverify", bool imported = true, bool settled = false, long generation = 4, string previous = "RequiresReview", string? utc = "2026-12-09T00:00:00Z") =>
+            new { operationId = id ?? A, verifiedBy = "operator", action, journalGeneration = generation, snapshotDigest = "d", previousOutcome = previous, importCompleted = imported, downloadSettled = settled, utc };
+        Check(Reverified(Good()) == RecordState.Valid, "control: a valid re-verification");
+        Check(Reverified(new { }) == RecordState.Invalid, "an empty re-verification never completes an operation");
+        Check(Reverified(Good(id: B)) == RecordState.Invalid, "a re-verification naming another operation is invalid");
+        Check(Reverified(Good(action: "resolve")) == RecordState.Invalid, "another action is invalid");
+        Check(Reverified(Good(imported: false)) == RecordState.Invalid, "a re-verification that does not claim the import is invalid");
+        Check(Reverified(Good(settled: true)) == RecordState.Invalid, "a settlement claim is invalid");
+        Check(Reverified(Good(generation: 1)) == RecordState.Invalid, "a first-generation journal was never reviewed");
+        Check(Reverified(Good(previous: "Completed")) == RecordState.Invalid, "only a reviewed operation is re-verified");
+        Check(Reverified(Good(utc: null)) == RecordState.Invalid, "a re-verification without time is invalid");
+        File.WriteAllText(Path.Combine(op, OperationRecords.ReverifiedFile), "{\"operationId\":\"" + A + "\",\"verif");
+        Check(OperationRecords.Reverified(op, out _) == RecordState.Invalid, "a truncated re-verification is invalid");
+        File.Delete(Path.Combine(op, OperationRecords.ReverifiedFile));
+        File.WriteAllText(Path.Combine(op, "outcome.json"), JsonSerializer.Serialize(new { operationId = A, outcome = "RequiresReview", operationComplete = false, downloadSettled = false, detail = "why", utc = "2026-12-06T00:00:00Z" }));
+        Check(OperationRecords.OutcomeDetail(op) == "why", "the outcome's detail is read for the re-verification gate");
+        File.Delete(Path.Combine(op, "outcome.json"));
+        Check(OperationRecords.OutcomeDetail(op) == null, "no outcome, no detail");
+
         File.WriteAllText(Path.Combine(op, "operation.json"), JsonSerializer.Serialize(new { operationId = A, planId = "p", albumId = (int?)null }));
         Check(OperationRecords.Operation(op, out _, out _) == RecordState.Invalid, "an operation record with a null album is invalid");
         File.WriteAllText(Path.Combine(op, "operation.json"), JsonSerializer.Serialize(new { operationId = B, planId = "p", albumId = 7 }));

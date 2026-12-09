@@ -65,6 +65,40 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             return RecordState.Valid;
         }
 
+        public const string ReverifiedFile = "reverified.json";
+
+        /// <summary>
+        /// M32 reverified.json: {operationId == folder, verifiedBy operator, action reverify, journalGeneration, snapshotDigest,
+        /// previousOutcome RequiresReview, importCompleted true, downloadSettled false, utc}. Written only after the journal was saved
+        /// Completed by an approved re-verification; it supersedes the earlier review outcome (which is kept).
+        /// </summary>
+        public static RecordState Reverified(string opRoot, out string why)
+        {
+            var state = Load(opRoot, ReverifiedFile, out var root, out why);
+            if (state != RecordState.Valid) return state;
+            if (!OwnId(root, opRoot, out why)) return RecordState.Invalid;
+            bool Text(string name, string value) => root.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String && p.GetString() == value;
+            if (!Text("verifiedBy", "operator") || !Text("action", "reverify") || !Text("previousOutcome", "RequiresReview"))
+                return Invalid("verifiedBy, action or previousOutcome is missing or wrong", out why);
+            if (!root.TryGetProperty("journalGeneration", out var gen) || gen.ValueKind != JsonValueKind.Number || !gen.TryGetInt64(out var generation) || generation < 2)
+                return Invalid("journalGeneration is missing", out why);
+            if (!root.TryGetProperty("snapshotDigest", out var digest) || digest.ValueKind != JsonValueKind.String || string.IsNullOrEmpty(digest.GetString()))
+                return Invalid("snapshotDigest is missing", out why);
+            if (!root.TryGetProperty("importCompleted", out var imported) || imported.ValueKind != JsonValueKind.True ||
+                !root.TryGetProperty("downloadSettled", out var settled) || settled.ValueKind != JsonValueKind.False)
+                return Invalid("importCompleted must be true and downloadSettled false", out why);
+            if (!root.TryGetProperty("utc", out var utc) || utc.ValueKind != JsonValueKind.String || !utc.TryGetDateTime(out _))
+                return Invalid("utc is missing", out why);
+            return RecordState.Valid;
+        }
+
+        /// <summary>outcome.json's detail (the review reason the executor reported), or null.</summary>
+        public static string? OutcomeDetail(string opRoot)
+        {
+            if (Load(opRoot, "outcome.json", out var root, out _) != RecordState.Valid || !OwnId(root, opRoot, out _)) return null;
+            return root.TryGetProperty("detail", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null;
+        }
+
         /// <summary>review.json: {status in the review statuses}.</summary>
         public static RecordState Review(string opRoot, out string? status, out string why)
         {

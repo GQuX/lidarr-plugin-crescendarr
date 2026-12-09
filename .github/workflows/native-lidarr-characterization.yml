@@ -15,6 +15,8 @@ on:
       - 'src/Crescendarr.Core/Policies/IHostQualityPolicy.cs'
       - 'src/Crescendarr.Lidarr.Plugin/StockQualityPolicy.cs'
       - 'src/Crescendarr.Core/Recordings/**'
+      - 'src/Crescendarr.Core/Domain/AudioIntegrity.cs'
+      - 'src/Crescendarr.Core/Domain/AudioPayload.cs'
       - 'src/Crescendarr.Core/Preview/ProvisionalIdentity.cs'
       - 'src/Crescendarr.Lidarr.AuditPlugin/ProfileRanking.cs'
       - 'src/Crescendarr.Lidarr.AuditPlugin/Fpcalc*.cs'
@@ -71,6 +73,8 @@ jobs:
             crescendarr/src/Crescendarr.Lidarr.AuditPlugin/ProfileRanking.cs \
             crescendarr/src/Crescendarr.Lidarr.AuditPlugin/FpcalcIsolation.cs \
             crescendarr/src/Crescendarr.Lidarr.AuditPlugin/FpcalcRunner.cs \
+            crescendarr/src/Crescendarr.Core/Domain/AudioIntegrity.cs \
+            crescendarr/src/Crescendarr.Core/Domain/AudioPayload.cs \
             upstream-lidarr/src/NzbDrone.Core.Test/MediaFiles/
           # Upstream Core.Test relies on a platform assembly loaded via Assembly.Load
           # in AutoMoqer. An isolated test-project-only build does not stage it.

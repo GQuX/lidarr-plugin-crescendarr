@@ -55,6 +55,13 @@ internal static class Program
             ("M07 M19 rescan of an unstarted upgrade: re-identified as evidence (binding immutable), album completes, lyrics restored", M18Specs.RescanRebaseOfUnstartedUpgrade),
             ("M08 M19 ambiguous rescanned row: review, protective lyric-only salvage, resolution only when consistent", M18Specs.AmbiguousRebaseSalvage),
             ("M09 M19 crash between row insert and track link: operator-approved link, then completion", M18Specs.PostRowPreLink),
+            ("N01 M32 added file: exact incoming bytes, or the same audio payload with only metadata changed by stock, completes the add", M32Specs.UntaggedAndTagged),
+            ("N02 M32 beta.3 reproduced: without payload evidence a correct tagged add is reviewed (generation 3, in flight)", M32Specs.LegacyReproduced),
+            ("N03 M32 changed, truncated or unrelated audio, missing evidence, post-import change, conflicts, kept-audio change: reviewed", M32Specs.NegativesStayReviewed),
+            ("N04 M32 interruptions before move, after move, after tags, after boundary, after row: abandon / register / link", M32Specs.Interruptions),
+            ("N05 M32 operator re-verification completes the production operation in one generation; idempotent; codec round trip", M32Specs.ReverifyProduction),
+            ("N06 M32 re-verification refuses other review causes, missing or contrary evidence, any library change, unstarted additions", M32Specs.ReverifyRefusals),
+            ("N07 M32 CompleteReverified guards and the exact review-reason whitelist", M32Specs.EngineGuards),
         };
 
         // Optional local filter (comma-separated name prefixes); CI always runs everything.

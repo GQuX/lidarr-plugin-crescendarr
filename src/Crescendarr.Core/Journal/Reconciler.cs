@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Text.RegularExpressions;
+using Crescendarr.Core.Domain;
 using Crescendarr.Core.Inventory;
 
 namespace Crescendarr.Core.Journal;
@@ -11,10 +13,30 @@ public sealed record FileObservation(bool Exists, long? Length, string? Sha256, 
 {
     public static FileObservation Absent { get; } = new(false, null, null, false);
 
+    /// <summary>
+    /// The file's metadata-independent audio identity (<see cref="AudioPayload"/>), when the executor measured it. Only an
+    /// addition's destination is measured, and only when its whole-file hash differs from the bound incoming bytes.
+    /// </summary>
+    public AudioPayloadId? Payload { get; init; }
+
     public bool Is(ContentId content) => Exists && !Escapes && Length == content.Length && string.Equals(Sha256, content.Sha256, StringComparison.Ordinal);
 }
 
-public sealed record FilesystemSnapshot(bool Available, ImmutableDictionary<string, FileObservation> Files);
+public sealed record FilesystemSnapshot(bool Available, ImmutableDictionary<string, FileObservation> Files)
+{
+    /// <summary>Per addition (track ID): the evidence that a metadata-only change of the incoming file can be recognised.</summary>
+    public ImmutableDictionary<int, AdditionEvidence> Additions { get; init; } = ImmutableDictionary<int, AdditionEvidence>.Empty;
+}
+
+/// <summary>
+/// Evidence for one addition, supplied by the executor from the operation's own durable records.
+/// <see cref="IncomingPayload"/> is the audio payload identity of the bound incoming bytes: measured from the staged copy and
+/// written before the journal was published, or (operations recorded before that evidence existed) measured now from a file
+/// whose WHOLE-FILE hash equals the bound incoming content. <see cref="NativeResultSha256"/> is the whole-file hash the stock
+/// importer left at the destination, recorded on the importing thread after the move and the tag write and before the row
+/// insert (the post-move boundary); null when not recorded. <see cref="Source"/> says where the payload identity came from.
+/// </summary>
+public sealed record AdditionEvidence(AudioPayloadId? IncomingPayload, string? NativeResultSha256, string Source);
 
 public sealed record HostRelease(int ReleaseId, string ReleaseMbid, bool Monitored);
 
@@ -131,6 +153,25 @@ public sealed record TrackDecision(int TrackId, TrackCondition Condition, Immuta
 public sealed record NextAction(int? TrackId, RecoveryAction Action, ActionMode Mode, string Reason, int? NewTrackFileId = null, int? NewLyricFileId = null, int? AlbumLyricId = null);
 
 public sealed record Reconciliation(Verdict Verdict, NextAction? Next, ImmutableArray<string> Blockers, ImmutableArray<TrackDecision> Tracks);
+
+/// <summary>How an addition's destination relates to the bound incoming content.</summary>
+public enum AdditionContentState
+{
+    /// <summary>Nothing at the destination.</summary>
+    Absent = 1,
+
+    /// <summary>Exactly the bound incoming bytes.</summary>
+    IncomingBytes = 2,
+
+    /// <summary>The same audio payload as the incoming bytes; only metadata differs (and, when recorded, exactly what stock left).</summary>
+    MetadataOnlyChange = 3,
+
+    /// <summary>A file is there, but it is not proven to hold the incoming audio.</summary>
+    Unverified = 4,
+}
+
+/// <summary>M32: the outcome of <see cref="Reconciler.Reverify"/>; <see cref="Completed"/> is the journal to save when allowed.</summary>
+public sealed record ReverifyPlan(bool Allowed, ImmutableArray<string> Problems, OperationManifest? Completed, ImmutableSortedDictionary<int, int> Rows);
 
 /// <summary>
 /// Pure reconciliation of a saved manifest against fresh observations. It never assumes a
@@ -635,7 +676,8 @@ public static class Reconciler
         {
             if (linked is null || !PathCanonicalizer.PathsEqual(linked.Path, a.DestinationPath, style) || destinationRows.Count != 1)
                 return Bad("added track is not linked to exactly one row at its destination");
-            return d.Is(a.Incoming) ? (TrackCondition.Added, null, reasons) : Bad("added destination bytes differ from the bound incoming content");
+            return AdditionContentVerified(a, d, fs) ? (TrackCondition.Added, null, reasons)
+                : Bad("added destination is neither the bound incoming bytes nor the same audio payload with only metadata changed");
         }
 
         if (!p.InFlight)
@@ -646,14 +688,15 @@ public static class Reconciler
         }
 
         // Interrupted add: never infer success from absence.
-        if (d.Is(a.Incoming) && !i.Exists && destinationRows.Count == 1 && linked?.TrackFileId == destinationRows[0].TrackFileId)
+        var placed = AdditionContentVerified(a, d, fs);
+        if (placed && !i.Exists && destinationRows.Count == 1 && linked?.TrackFileId == destinationRows[0].TrackFileId)
             return (TrackCondition.Added, Auto(RecoveryAction.RecordStepDone, "native add observed complete", destinationRows[0].TrackFileId), reasons);
         if (hostTrack.TrackFileId == 0 && !d.Exists && destinationRows.Count == 0 && i.Is(a.Incoming))
             return (TrackCondition.AddNotStarted, Auto(RecoveryAction.AbandonStep, "native add observably not started"), reasons);
-        if (d.Is(a.Incoming) && !i.Exists && destinationRows.Count == 1 && hostTrack.TrackFileId == 0 && !host.Tracks.Any(x => x.TrackFileId == destinationRows[0].TrackFileId))
+        if (placed && !i.Exists && destinationRows.Count == 1 && hostTrack.TrackFileId == 0 && !host.Tracks.Any(x => x.TrackFileId == destinationRows[0].TrackFileId))
             return (TrackCondition.AddPlacedUnlinked, new NextAction(a.TrackId, RecoveryAction.LinkPlacedRow, ActionMode.OperatorApproval,
                 "row inserted but the track was never linked (crash between the stock row insert and SetFileIds): link the track to that row", destinationRows[0].TrackFileId), reasons);
-        if (d.Is(a.Incoming) && !i.Exists && destinationRows.Count == 0 && hostTrack.TrackFileId == 0)
+        if (placed && !i.Exists && destinationRows.Count == 0 && hostTrack.TrackFileId == 0)
             return (TrackCondition.AddPlacedUnlinked, new NextAction(a.TrackId, RecoveryAction.InsertFreshTrackFileForIncoming, ActionMode.OperatorApproval,
                 "incoming placed without a row (crash between the native move and the row insert): register the placed file and link the track"), reasons);
         return Bad("interrupted add left an unexplained state (conflicting destination, partial transfer or changed rows)");
@@ -749,8 +792,140 @@ public static class Reconciler
         var row = Row(host, tracks[0].TrackFileId);
         if (row is null || host.Tracks.Count(x => x.TrackFileId == row.TrackFileId) != 1) return null;
         if (host.TrackFiles.Count(f => string.Equals(f.Path, row.Path, StringComparison.OrdinalIgnoreCase)) != 1) return null;
-        return AcceptableAudio(m, trackId).Any(a => PathCanonicalizer.PathsEqual(row.Path, a.Path, m.Binding.PathStyle) && fs.Files.TryGetValue(a.Path, out var o) && o.Is(a.Content))
+        if (AcceptableAudio(m, trackId).Any(a => PathCanonicalizer.PathsEqual(row.Path, a.Path, m.Binding.PathStyle) && fs.Files.TryGetValue(a.Path, out var o) && o.Is(a.Content)))
+            return row;
+        return m.Binding.Additions.Any(a => a.TrackId == trackId && PathCanonicalizer.PathsEqual(row.Path, a.DestinationPath, m.Binding.PathStyle) &&
+                                            fs.Files.TryGetValue(a.DestinationPath, out var d) && AdditionContentVerified(a, d, fs))
             ? row : null;
+    }
+
+    /// <summary>
+    /// The verification contract for a newly ADDED file (and only for it; every existing library file, lyric, download and staged
+    /// copy keeps its exact whole-file check). The destination holds the addition when:
+    /// <list type="number">
+    /// <item>its bytes ARE the bound incoming content (stock wrote no tags), or</item>
+    /// <item>stock changed only its metadata: the destination has a measured audio payload identity (strict MP3 frame chain or
+    /// strict FLAC structure, <see cref="AudioPayload"/>) EQUAL to the incoming payload identity in the operation's evidence, of
+    /// the same container; and, when the post-move boundary recorded what the stock importer left at the destination, the file is
+    /// still exactly those bytes (nothing changed it after the native import).</item>
+    /// </list>
+    /// A truncated or partial transfer, changed or damaged audio, an unrelated file, an unsupported container and missing
+    /// evidence all fail: there is no similarity measure and no fingerprint.
+    /// </summary>
+    public static bool AdditionContentVerified(AdditionBinding addition, FileObservation destination, FilesystemSnapshot fs) =>
+        AdditionContent(addition, destination, fs) is AdditionContentState.IncomingBytes or AdditionContentState.MetadataOnlyChange;
+
+    /// <summary>How an addition's destination relates to the bound incoming content (reporting and verification).</summary>
+    public static AdditionContentState AdditionContent(AdditionBinding addition, FileObservation destination, FilesystemSnapshot fs)
+    {
+        ArgumentNullException.ThrowIfNull(addition);
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentNullException.ThrowIfNull(fs);
+        if (!destination.Exists) return AdditionContentState.Absent;
+        if (destination.Escapes || destination.Sha256 is null) return AdditionContentState.Unverified;
+        if (destination.Is(addition.Incoming)) return AdditionContentState.IncomingBytes;
+        if (!fs.Additions.TryGetValue(addition.TrackId, out var evidence) || evidence.IncomingPayload is null || destination.Payload is null)
+            return AdditionContentState.Unverified;
+        if (destination.Payload != evidence.IncomingPayload) return AdditionContentState.Unverified;
+        if (evidence.NativeResultSha256 is { } native && !string.Equals(native, destination.Sha256, StringComparison.Ordinal))
+            return AdditionContentState.Unverified;
+        return AdditionContentState.MetadataOnlyChange;
+    }
+
+    // ---------- M32: operator re-verification of a reviewed Add-only operation ----------
+
+    private static readonly Regex AdditionBytesReason = new(
+        @"^addition \d+: (interrupted add left an unexplained state \(conflicting destination, partial transfer or changed rows\)|added destination bytes differ from the bound incoming content)$",
+        RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
+    /// <summary>
+    /// True for the review reasons that a byte comparison of an ADDED file produced, and nothing else. Re-verification may only
+    /// re-decide those; any other cause (a concurrent refresh, a disabled setting, an identity, edition or lyric change, an
+    /// exhausted retry) stays reviewed, because a later look at the final state cannot prove what happened during the add.
+    /// </summary>
+    public static bool IsAdditionBytesReason(string? reason) =>
+        reason is not null && (AdditionBytesReason.IsMatch(reason) || reason.StartsWith("additions not proven by path and bytes: [", StringComparison.Ordinal));
+
+    /// <summary>
+    /// M32: may a reviewed Add-only operation be completed because its additions are now PROVEN under the metadata-aware contract?
+    /// Allowed only when: the operation binds no replacement; every review reason (journal and outcome) is an addition byte
+    /// comparison; every addition was started (re-verification never imports); a fresh reconciliation of the journal as if it were
+    /// active finds no blocker, observes every addition complete (<see cref="AdditionContentVerified"/>, the row at its destination,
+    /// the track linked to it, the incoming copy gone) and would do NOTHING but record those observations and complete (no file,
+    /// row, lyric or edition change is pending); and <see cref="AlbumConsistency"/> holds. The result is the completed journal:
+    /// one generation later, every addition recorded at its observed row, the review reasons kept as history.
+    /// </summary>
+    public static ReverifyPlan Reverify(OperationManifest manifest, HostSnapshot host, FilesystemSnapshot fs, string? outcomeDetail)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+        ArgumentNullException.ThrowIfNull(host);
+        ArgumentNullException.ThrowIfNull(fs);
+        var b = manifest.Binding;
+        var problems = new List<string>();
+        var rows = new SortedDictionary<int, int>();
+        if (!b.Tracks.IsEmpty) problems.Add("the operation binds replacements; only an Add-only operation can be re-verified");
+        if (b.Additions.IsEmpty) problems.Add("the operation binds no addition");
+        if (manifest.Status == OperationStatus.Active) problems.Add("the journal is active (recovery, not re-verification, continues it)");
+        var reasons = manifest.ReviewReasons.ToList();
+        if (outcomeDetail is { Length: > 0 }) reasons.Add(outcomeDetail);
+        if (reasons.Count == 0) problems.Add("no review reason is recorded");
+        problems.AddRange(reasons.Where(r => !IsAdditionBytesReason(r)).Select(r => $"review reason is not an added file's byte comparison: {r}"));
+        foreach (var a in manifest.Additions.Where(a => a.Phase != AdditionPhase.Added && !a.InFlight))
+            problems.Add($"addition {a.TrackId} was never started; re-verification never imports");
+        if (problems.Count > 0) return new ReverifyPlan(false, problems.ToImmutableArray(), null, ImmutableSortedDictionary<int, int>.Empty);
+
+        OperationManifest? completed = null;
+        if (manifest.Status == OperationStatus.Completed)
+        {
+            // The journal completed but the final check refused the outcome (or a re-verification stopped before its record).
+            foreach (var a in b.Additions)
+            {
+                var row = VerifiedCurrent(manifest, a.TrackId, host, fs);
+                if (row is null || row.TrackFileId != manifest.AdditionFor(a.TrackId).NewTrackFileId)
+                    problems.Add($"addition {a.TrackId}: not linked to its recorded row with verified content");
+                else rows[a.TrackId] = row.TrackFileId;
+            }
+
+            completed = manifest;
+        }
+        else
+        {
+            var view = manifest with { Status = OperationStatus.Active, ReviewReasons = ImmutableArray<string>.Empty };
+            var done = false;
+            for (var guard = 0; guard <= b.Additions.Length && !done && problems.Count == 0; guard++)
+            {
+                var r = ReconcileCore(view, host, fs);
+                if (r.Verdict is Verdict.RequiresReview or Verdict.OperatorApprovalRequired)
+                {
+                    problems.AddRange(r.Blockers.IsEmpty ? new[] { $"a fresh reconciliation requires {r.Next?.Action} ({r.Next?.Reason})" } : r.Blockers.AsEnumerable());
+                    break;
+                }
+
+                switch (r.Next)
+                {
+                    case { Action: RecoveryAction.RecordStepDone, TrackId: { } id, NewTrackFileId: { } row } when view.IsAddition(id):
+                        rows[id] = row;
+                        view = JournalEngine.MarkAdditionDone(view, id, row);
+                        break;
+                    case { Action: RecoveryAction.CompleteOperation }:
+                        done = true;
+                        break;
+                    default:
+                        problems.Add($"a fresh reconciliation would continue with {r.Next?.Action} ({r.Next?.Reason}); re-verification only records verified additions");
+                        break;
+                }
+            }
+
+            if (problems.Count == 0 && !done) problems.Add("a fresh reconciliation did not reach completion");
+            foreach (var a in manifest.Additions.Where(a => a.Phase == AdditionPhase.Added)) rows[a.TrackId] = a.NewTrackFileId!.Value;
+            if (problems.Count == 0)
+                completed = JournalEngine.CompleteReverified(manifest, manifest.Additions.Where(a => a.InFlight).ToImmutableSortedDictionary(a => a.TrackId, a => rows[a.TrackId]));
+        }
+
+        problems.AddRange(AlbumConsistency(manifest, host, fs));
+        return problems.Count == 0
+            ? new ReverifyPlan(true, ImmutableArray<string>.Empty, completed, rows.ToImmutableSortedDictionary())
+            : new ReverifyPlan(false, problems.Distinct().ToImmutableArray(), null, ImmutableSortedDictionary<int, int>.Empty);
     }
 
     private static ImmutableArray<string> SalvagePreconditions(OperationManifest m, HostSnapshot host, FilesystemSnapshot fs)
