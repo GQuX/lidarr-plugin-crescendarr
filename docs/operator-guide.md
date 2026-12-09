@@ -48,7 +48,11 @@ The **Test** button reports whether the host is inert, and why. More than one Cr
      - `register-placed`: a file was placed but has no row;
      - `link-placed-row`: a row exists but the track was not linked;
      - `salvage-lyrics`: restore or register lyrics only;
-     - `resolve`: release the album block once everything is verified. This is not import completion and not download settlement.
+     - `resolve`: release the album block once everything is verified. This is not import completion and not download settlement;
+     - `reverify` (Add-only): complete a reviewed Add-only operation whose **only** review cause was an added file's byte comparison,
+       when every addition is now proven: its exact bytes, or the same audio payload with only metadata rewritten by Lidarr's
+       "Write Audio Tags". It records the journal and `reverified.json` only, and changes no file, row, lyric, edition or download.
+       Steps and conditions: `docs/architecture/addonly-metadata-verification.md` section 7.
 - **Never delete `crescendarr/ops/<id>`.** After a destructive rescan it can hold the only copy of your lyrics.
 
 ## Add-only approval codes (lifecycle and revocation)
@@ -60,6 +64,19 @@ The **Test** button reports whether the host is inert, and why. More than one Cr
 - **To revoke:** clear "Approve Add-only (code)", or disable Add-only or Crescendarr, at any time **before the import starts**. The settings are re-read immediately before a cycle approves anything and again before an approved import starts. A revoked import changes nothing, and the plan is later shown with a new code. A code left in the field while Crescendarr or Add-only was disabled stays inert after re-enabling until you clear the field.
 - **Once an operation has started it cannot be cancelled from the field.** Disabling Crescendarr or Add-only stops it before its **next** track, never in the middle of one. System > Status keeps showing it; re-enable and run recovery.
 - Never edit Crescendarr's JSON state, journals or ledgers by hand. Details: `docs/architecture/addonly-edition-eligibility.md`.
+
+## Add-only with Lidarr's "Write Audio Tags"
+
+- Lidarr rewrites the tags of every newly imported file when Settings > Metadata > "Write Audio Tags" is New Files, All Files
+  or Sync. It can also embed the cover. You do **not** need to turn this off.
+- An added **MP3 or FLAC** is verified by its audio payload: the audio bytes must be exactly the verified incoming ones, and
+  only the metadata may differ. Existing library files, lyrics and downloads are still compared byte for byte.
+- With tag writing on, a download in any other format is listed under "Not importable now" (`TAGS_UNVERIFIABLE`) with no code,
+  because its import could not be proven afterwards.
+- Your **existing** files are never retagged by an Add-only import. In Sync mode, though, a metadata refresh of the album may
+  retag them. An operation running at that moment then stops for review, because protected files must stay byte-identical.
+- An operation that beta.3 reviewed only because Lidarr had rewritten the added file's tags can be completed with `reverify`
+  (see above).
 
 ## Known limits
 
