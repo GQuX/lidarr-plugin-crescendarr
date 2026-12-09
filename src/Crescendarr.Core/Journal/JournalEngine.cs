@@ -10,7 +10,8 @@ namespace Crescendarr.Core.Journal;
 /// <item>at most one step is in flight across the whole operation (per-album serialization);</item>
 /// <item>phases only advance one step, and only by completing the declared in-flight step;</item>
 /// <item>no lyric detach or native upgrade may be declared until every track's backup is verified;</item>
-/// <item>a RequiresReview or Completed operation accepts no further transitions.</item>
+/// <item>a RequiresReview or Completed operation accepts no further transitions, except the operator-approved
+/// <see cref="CompleteReverified"/> (M32) from RequiresReview to Completed.</item>
 /// </list>
 /// </summary>
 public static class JournalEngine
@@ -197,6 +198,31 @@ public static class JournalEngine
         if (!manifest.Binding.Tracks.All(t => IsFinal(manifest, t.TrackId))) throw new JournalTransitionException("Not every track reached its final phase.");
         if (manifest.Additions.Any(a => a.Phase != AdditionPhase.Added)) throw new JournalTransitionException("Not every addition was observed added.");
         return manifest with { Generation = manifest.Generation + 1, Status = OperationStatus.Completed };
+    }
+
+    /// <summary>
+    /// M32: the ONLY transition out of RequiresReview. An operator-approved re-verification (Reconciler.Reverify) proved that every
+    /// started addition of an Add-only operation (no replacements) is complete under the metadata-aware contract. Records each
+    /// in-flight addition at its observed row (the same freshness rules as <see cref="MarkAdditionDone"/>) and completes, in ONE
+    /// generation. The review reasons stay as history. Every addition must end Added; nothing else changes.
+    /// </summary>
+    public static OperationManifest CompleteReverified(OperationManifest manifest, IReadOnlyDictionary<int, int> observedRows)
+    {
+        ArgumentNullException.ThrowIfNull(manifest);
+        ArgumentNullException.ThrowIfNull(observedRows);
+        if (manifest.Status != OperationStatus.RequiresReview) throw new JournalTransitionException($"Operation is {manifest.Status}; only a reviewed operation can be re-verified.");
+        if (!manifest.Binding.Tracks.IsEmpty) throw new JournalTransitionException("Only an Add-only operation (no replacements) can be re-verified.");
+        if (manifest.Additions.Any(a => a.Phase != AdditionPhase.Added && !a.InFlight)) throw new JournalTransitionException("An addition never started; re-verification never imports.");
+        var active = manifest with { Status = OperationStatus.Active };
+        foreach (var a in manifest.Additions.Where(a => a.InFlight))
+        {
+            if (!observedRows.TryGetValue(a.TrackId, out var row)) throw new JournalTransitionException($"Addition {a.TrackId}: no observed row.");
+            active = MarkAdditionDone(active, a.TrackId, row);
+        }
+
+        if (observedRows.Keys.Any(id => !manifest.Additions.Any(a => a.TrackId == id && a.InFlight)))
+            throw new JournalTransitionException("A row was supplied for an addition that is not in flight.");
+        return Complete(active) with { Generation = manifest.Generation + 1, ReviewReasons = manifest.ReviewReasons };
     }
 
     private static int RequireFreshTrackFileId(OperationManifest manifest, TrackBinding track, int? id)

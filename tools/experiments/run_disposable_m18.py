@@ -44,7 +44,7 @@ LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan"
          "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval", "three-addonly-stale-approval", "three-addonly-stranded-staging",
          "three-addonly-foreign-journal", "three-addonly-tamper", "three-addonly-ui", "three-addonly-sibling-root",
          "three-addonly-identity-boundary", "three-addonly-identity-duration", "three-addonly-any-edition", "three-addonly-edition-change",
-         "three-addonly-revocation", "three-addonly-disable-midway", "three-addonly-refresh-race")
+         "three-addonly-revocation", "three-addonly-disable-midway", "three-addonly-refresh-race", "three-addonly-tagging", "three-addonly-tagging-crash")
 GOOD = "Crescendarr Synthetic Album [good]"
 MP3_256, FLAC = 3, 6
 
@@ -1268,7 +1268,9 @@ def lane_addonly_tamper(lane: Lane) -> None:
         text = host.text()[start:]
         note("TAMPER_RESULT " + " | ".join(re.findall(r"(?:ADD_ONLY_RESULT|IMPORT_OUTCOME)[^\n]*", text))[:500])
         check("outcome=Completed" not in text and "state=Completed" not in text, "a linked row with the wrong bytes is NOT reported Completed")
-        check("notAdded=[" in text and "notAdded=[]" not in text, "the unproven addition is reported as not added")
+        # M32: a file WAS added and linked; its integrity is not proven. That is never "nothing added".
+        check(f"addedUnverified=[{lane.track_id(3)}]" in text and "state=AddedIntegrityUnproven" in text and "state=NothingAdded" not in text,
+              "the placed-but-unproven addition is reported as added with unproven integrity, never as nothing added")
     finally:
         host.stop()
 
@@ -2029,6 +2031,135 @@ def lane_addonly_refresh_race(lane: Lane) -> None:
         host.stop()
 
 
+# ------------------------------------------------------------------ M32: stock "Write Audio Tags" on the added file
+
+def tag_writing(host: Host, mode: str = "newFiles", cover: bool = True) -> None:
+    """Lidarr's Settings > Metadata > "Write Audio Tags" (default No) and "Embed Cover Art", as on the production host."""
+    config = host.api("GET", "config/metadataprovider")
+    config.update({"writeAudioTags": mode, "embedCoverArt": cover, "scrubAudioTags": False})
+    host.api("PUT", f"config/metadataprovider/{config['id']}", config)
+    now = host.api("GET", "config/metadataprovider")
+    check(now["writeAudioTags"] == mode and now["embedCoverArt"] == cover, f"Lidarr Write Audio Tags = {mode}, Embed Cover Art = {cover}")
+
+
+def mp3_payload(path: Path) -> bytes:
+    """Independent of the plugin: the bytes left after removing a leading ID3v2 tag and trailing APEv2 / ID3v1 tags."""
+    data = path.read_bytes()
+    start = 0
+    if data[:3] == b"ID3":
+        start = 10 + ((data[6] & 0x7F) << 21 | (data[7] & 0x7F) << 14 | (data[8] & 0x7F) << 7 | (data[9] & 0x7F)) + (10 if data[5] & 0x10 else 0)
+    end = len(data)
+    if end - start >= 128 and data[end - 128:end - 125] == b"TAG":
+        end -= 128
+    if end - start >= 32 and data[end - 32:end - 24] == b"APETAGEX":
+        end -= int.from_bytes(data[end - 20:end - 16], "little") + (32 if data[end - 9] & 0x80 else 0)
+    return data[start:end]
+
+
+def tagged_addition_verified(lane: Lane, label: str, library_before: dict, editions: dict, lyric: Path, lyric_sha: str) -> None:
+    """The production finding, end to end: the added file differs as a whole, its audio is byte-identical, and the operation
+    proves it from its own records; nothing else in the album, the edition or the download changed."""
+    added, incoming = lane.audio(3), lane.watch / GOOD / lane.audio(3).name
+    view = lane.view(label)
+    check(view[3]["trackFileId"] > 0 and Path(view[3]["path"]) == added, f"{label}: the missing track is linked to a row at its destination")
+    check(sha(added) != lane.incoming[added.name], f"{label}: stock rewrote the added file's tags (whole-file SHA-256 differs from the incoming copy)")
+    check(mp3_payload(added) == mp3_payload(incoming), f"{label}: PAYLOADS_IDENTICAL (independent ID3-stripping comparison)")
+    note(f"TAGGING_FORENSICS {label} incoming={incoming.stat().st_size} imported={added.stat().st_size} payload={len(mp3_payload(added))} "
+         f"metadataDelta={added.stat().st_size - incoming.stat().st_size}")
+    op = lane.op_root()
+    evidence = json.loads((op / "addition-evidence.json").read_text())
+    entry = [e for e in evidence["Additions"] if e["TrackId"] == lane.track_id(3)][0]
+    check(entry["IncomingSha256"] == lane.incoming[added.name] and entry["Container"] == "Mp3" and entry["PayloadLength"] == len(mp3_payload(incoming)),
+          f"{label}: the operation recorded the incoming payload identity before it was published")
+    boundary = json.loads((op / f"boundary-{lane.track_id(3)}.json").read_text())
+    check(boundary["placedSha"] == sha(added), f"{label}: the post-move boundary recorded exactly the final native bytes (after stock's tag write)")
+    after = files_state(lane.library)
+    changed = {k for k in set(after) | set(library_before) if after.get(k) != library_before.get(k)}
+    check(changed == {str(added.relative_to(lane.library))}, f"{label}: exactly one library file changed, the added track: {sorted(changed)}")
+    album_untouched(lane, label)
+    check(sha(lyric) == lyric_sha, f"{label}: the missing track's pre-existing physical lyric is unchanged")
+    check(edition_rows(lane) == editions, f"{label}: the monitored edition and AnyReleaseOk are unchanged")
+    check({p.name: sha(p) for p in (lane.watch / GOOD).iterdir()} == lane.incoming, f"{label}: the completed download is intact")
+
+
+def lane_addonly_tagging(lane: Lane) -> None:
+    """M32 production finding on the real daemon: "Write Audio Tags" = New Files with an embedded cover, AnyReleaseOk on, a physical
+    lyric already present for the missing track. The Add-only import adds the track, stock rewrites its tags, and the operation
+    COMPLETES: the added file is proven by its audio payload (recorded before publication) and the boundary's native result."""
+    lane.sql('UPDATE "Albums" SET "AnyReleaseOk" = 1 WHERE "Id" = ?', (lane.seed["albumId"],))
+    lyric = lane.lyric(3)
+    lyric.write_text("[00:00.00] pre-existing lyric of the missing track\n", encoding="utf-8")
+    lyric_sha = sha(lyric)
+    host = lane.boot()
+    try:
+        plan = ready_plan(lane, host)
+        addonly_settings(host)
+        tag_writing(host, "newFiles", True)
+        before, editions = files_state(lane.library), edition_rows(lane)
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=300).group(0)
+        text = host.text()[start:]
+        note("TAGGING " + " | ".join(re.findall(r"(?:JOURNAL gen|ADD_ONLY_RESULT|IMPORT_OUTCOME|NATIVE_IMPORT)[^\n]*", text))[:900])
+        check("outcome=Completed" in outcome, "the Add-only import with stock tag writing COMPLETED")
+        check(f"added=[{lane.track_id(3)}] addedUnverified=[] notAdded=[]" in text and "state=Completed" in text, "the result names the added track, proven")
+        check("RequiresReview" not in text, "no review: a metadata-only change by stock is not an unexplained state")
+        journal = json.loads((lane.op_root() / "journal.json").read_text())
+        note(f"TAGGING_JOURNAL {json.dumps(journal)[:300]}")
+        tagged_addition_verified(lane, "tagging", before, editions, lyric, lyric_sha)
+        note("ADDONLY_TAGGING_LANE_COMPLETE")
+    finally:
+        host.stop()
+
+
+def lane_addonly_tagging_crash(lane: Lane) -> None:
+    """M32: SIGKILL inside the stock import AFTER the move and stock's tag write, before the row insert (the post-move boundary).
+    After the restart the placed file is a verified metadata-only change of the incoming bytes: recovery asks for the operator's
+    register-placed (never a re-import, never a scan); approved, it registers exactly that file and the operation completes."""
+    lyric = lane.lyric(3)
+    lyric.write_text("[00:00.00] pre-existing lyric of the missing track\n", encoding="utf-8")
+    lyric_sha = sha(lyric)
+    host = lane.boot()
+    try:
+        plan = ready_plan(lane, host)
+        addonly_settings(host)
+        tag_writing(host, "newFiles", True)
+        before, editions = files_state(lane.library), edition_rows(lane)
+        tid = lane.track_id(3)
+        (lane.faults / f"pause-post-move-{tid}").write_text("armed\n")
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        host.wait_log(rf"FAULT_PAUSED post-move-{tid}", deadline=240, start=start)
+        added = lane.audio(3)
+        at_kill = lane.view("tagging-at-kill")
+        check(added.exists() and sha(added) != lane.incoming[added.name] and mp3_payload(added) == mp3_payload(lane.watch / GOOD / added.name),
+              "at the boundary the file is already TAGGED by stock, with the incoming audio")
+        check(at_kill[3]["trackFileId"] == 0, "no row and no link yet")
+        host.kill()
+    except BaseException:
+        host.stop()
+        raise
+    host = lane.boot()
+    try:
+        state, text = recover(host)
+        note("TAGGING_CRASH_RECOVERY " + " | ".join(re.findall(r"(?:JOURNAL gen|ADD_ONLY_RESULT|IMPORT_OUTCOME)[^\n]*", text))[:700])
+        check("NATIVE_IMPORT" not in text, "recovery never re-imports the placed file")
+        check("verdict=OperatorApprovalRequired" in text and "InsertFreshTrackFileForIncoming" in text,
+              "recovery recognises the tagged placed file and asks for the operator's register-placed")
+        op = lane.op_root().name
+        allowed, token, line = propose(host, op, "register-placed")
+        check(allowed and token, "register-placed is proposed for exactly the placed file")
+        bytes_before = sha(lane.audio(3))
+        applied, text = approve(host, op, "register-placed", token)
+        note("TAGGING_CRASH_APPROVAL " + " | ".join(re.findall(r"(?:REGISTER_PLACED[^\n]*|ADD_ONLY_RESULT[^\n]*|IMPORT_OUTCOME[^\n]*)", text))[:700])
+        check(applied == "applied" and "outcome=Completed" in text, "the approved registration completed the operation")
+        check(sha(lane.audio(3)) == bytes_before, "registering changed nothing in the file (New Files mode does not retag existing files)")
+        tagged_addition_verified(lane, "tagging-crash", before, editions, lyric, lyric_sha)
+        note("ADDONLY_TAGGING_CRASH_LANE_COMPLETE")
+    finally:
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> None:
     fixture = "twelve" if name.startswith("twelve") else "three-second-album" if name in ("three-addonly-partial", "three-addonly-recovery", "three-addonly-disable-midway") else "three"
     lane = prepare(bin_dir, plugin, seeder, base, fixture)
@@ -2064,6 +2195,8 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "three-addonly-revocation": lambda: lane_addonly_revocation(lane),
         "three-addonly-disable-midway": lambda: lane_addonly_disable_midway(lane),
         "three-addonly-refresh-race": lambda: lane_addonly_refresh_race(lane),
+        "three-addonly-tagging": lambda: lane_addonly_tagging(lane),
+        "three-addonly-tagging-crash": lambda: lane_addonly_tagging_crash(lane),
     }[name]()
     note(f"M18_LANE_COMPLETE {name}")
 

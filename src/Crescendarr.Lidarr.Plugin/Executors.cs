@@ -83,7 +83,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
     }
 
     /// <summary>State shared by the journal-driven loop for one operation.</summary>
-    internal sealed class OperationContext
+    internal sealed partial class OperationContext
     {
         public string Root;
         public string OperationId;
@@ -461,6 +461,12 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     kept.Add(new KeptTrackBinding(track.Id, track.ForeignRecordingId, file.Id, file.Path, Content(file.Path)));
                 }
 
+                // M32: the exact audio payload identity of every staged incoming addition. When stock will rewrite the tags of a new
+                // file, an addition without one could not be proven afterwards: refused here, before any change.
+                var payloads = additions.Select(a => (Binding: a, Payload: MeasureIncoming(a))).ToList();
+                if (TagWritingProblem(_config, payloads.Select(x => (Path.GetFileName(x.Binding.IncomingPath), x.Payload))) is { } unverifiable)
+                    throw new CommandFailedException("Add-only refused before any change: " + unverifiable);
+
                 _reachedOperation = true;   // from here on this command may write its operation folder (approval outcome: OperationCreated)
 
                 // 4. Album-wide lyric backups BEFORE any destructive step, including unselected (superior) tracks.
@@ -479,6 +485,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 }
 
                 Disk.WriteDurable(Path.Combine(opRoot, "album-lyrics.json"), JsonSerializer.Serialize(albumLyricEvidence), replace: false);
+                // M32: write-ahead evidence for verifying the added files after stock's tag writer (before the journal exists).
+                AdditionEvidenceRecord.Write(opRoot, operationId, payloads);
                 Disk.WriteDurable(Path.Combine(opRoot, "operation.json"), JsonSerializer.Serialize(new
                 {
                     operationId, planId = plan.PlanId, downloadId = item.DownloadId, clientId, staging, downloadFolder = observed.Folder,
@@ -679,6 +687,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 context.LibraryIdentity = library.GetString();
             var downloadFolder = operation.GetProperty("downloadFolder").GetString();
             var candidates = operation.GetProperty("candidates").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString());
+            context.DownloadFolder = downloadFolder;
+            context.Candidates = candidates;
             context.LoadStagedDecisions = () => RefillAndDecide(context, downloadFolder, candidates);
             return null;
         }
@@ -1077,8 +1087,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 ? (manifest.AdditionBindingFor(trackId).DestinationPath, manifest.AdditionBindingFor(trackId).Incoming)
                 : (manifest.BindingFor(trackId).DestinationPath, manifest.BindingFor(trackId).Incoming);
             Disk.RequireConfined(context.Root, destination, "placed file");
-            if (!Disk.IsRegularFile(context.Root, destination) || Disk.Sha(destination) != incoming.Sha256 || _mediaFiles.GetFileWithPath(new List<string> { destination }).Count > 0 ||
-                _tracks.GetTrack(trackId).TrackFileId != 0)
+            if (!Disk.IsRegularFile(context.Root, destination) || !PlacedContentVerified(context, manifest, trackId, destination, incoming) ||
+                _mediaFiles.GetFileWithPath(new List<string> { destination }).Count > 0 || _tracks.GetTrack(trackId).TrackFileId != 0)
             {
                 CrescendarrGuard.Emit(_logger, $"REGISTER_REFUSED track={trackId} preconditions no longer hold");
                 return false;
@@ -1093,13 +1103,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return false;
             }
 
+            var placedSha = Disk.Sha(destination);
             var results = _importer.Import(new List<ImportDecision<LocalTrack>> { decision }, false, null, ImportMode.Auto);
             // Postconditions: exactly one Imported result, the track linked to a row at the destination, and the audio
-            // bytes unchanged (stock ExistingFile imports may rewrite tags when tag writing is enabled).
+            // unchanged. Stock ExistingFile imports rewrite tags when "Write Audio Tags" is AllFiles or Sync: for an addition that
+            // is a metadata-only change, recorded as the new native result only when the audio payload is still exactly the incoming one.
+            if (manifest.IsAddition(trackId)) RecordRetaggedPlacement(context, manifest.AdditionBindingFor(trackId), placedSha);
             var linked = _tracks.GetTrack(trackId).TrackFileId;
             var row = linked > 0 ? ExistingRows(new[] { linked }).FirstOrDefault() : null;
             var ok = results.Count == 1 && results[0].Result == ImportResultType.Imported && row?.Path == destination &&
-                Disk.IsRegularFile(context.Root, destination) && Disk.Sha(destination) == incoming.Sha256;
+                Disk.IsRegularFile(context.Root, destination) && PlacedContentVerified(context, manifest, trackId, destination, incoming);
             CrescendarrGuard.Emit(_logger, $"REGISTER_PLACED track={trackId} ok={ok} path=\"{destination}\" row={row?.Id} results=[{Results(results)}] (operator approved)");
             return ok;
         }
@@ -1119,7 +1132,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             Disk.RequireConfined(context.Root, destination, "placed file");
             var row = ExistingRows(new[] { rowId }).FirstOrDefault();
             var track = _tracks.GetTrack(trackId);
-            if (row == null || row.Path != destination || !Disk.IsRegularFile(context.Root, destination) || Disk.Sha(destination) != incoming.Sha256 ||
+            if (row == null || row.Path != destination || !Disk.IsRegularFile(context.Root, destination) || !PlacedContentVerified(context, manifest, trackId, destination, incoming) ||
                 track.TrackFileId != 0 || _trackRepository.GetTracksByFileId(rowId).Count != 0)
             {
                 CrescendarrGuard.Emit(_logger, $"LINK_REFUSED track={trackId} row={rowId} preconditions no longer hold");
@@ -1264,17 +1277,26 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (context.AddOnly && context.Manifest != null && outcome != JournalUnavailable)
             {
                 // #7 honesty, AFTER final verification: an addition counts only when its track's file row points at the bound
-                // destination AND the file there has the bound incoming bytes. A linked row alone proves nothing.
+                // destination AND the file there holds the incoming audio (exact bytes, or a verified metadata-only change by stock's
+                // tag writer). A linked row alone proves nothing. M32: a file that WAS placed (or linked) but is not proven is
+                // reported as such, never as "nothing added".
                 var proven = context.Manifest.Binding.Additions.Where(a => AdditionProven(context, a)).Select(a => a.TrackId).ToList();
+                var unproven = context.Manifest.Binding.Additions.Where(a => !proven.Contains(a.TrackId) && AdditionPlaced(context, a)).Select(a => a.TrackId).ToList();
                 var notProven = context.Manifest.Binding.Additions.Select(a => a.TrackId).Except(proven).ToList();
+                var notAdded = notProven.Except(unproven).ToList();
                 if (outcome == Completed && notProven.Count > 0)
                 {
                     outcome = RequiresReview;
                     detail = $"additions not proven by path and bytes: [{string.Join(",", notProven)}]";
                 }
 
-                CrescendarrGuard.Emit(_logger, $"ADD_ONLY_RESULT op={context.OperationId} outcome={outcome} added=[{string.Join(",", proven)}] notAdded=[{string.Join(",", notProven)}] replaced=0 " +
-                    (outcome == Completed ? "state=Completed" : proven.Count > 0 && notProven.Count > 0 ? "state=PartialApplied" : proven.Count == 0 ? "state=NothingAdded" : "state=" + outcome));
+                var resultState = outcome == Completed ? "Completed"
+                    : unproven.Count > 0 ? "AddedIntegrityUnproven"
+                    : proven.Count > 0 && notAdded.Count > 0 ? "PartialApplied"
+                    : proven.Count == 0 ? "NothingAdded" : outcome;
+                CrescendarrGuard.Emit(_logger, $"ADD_ONLY_RESULT op={context.OperationId} outcome={outcome} added=[{string.Join(",", proven)}] " +
+                    $"addedUnverified=[{string.Join(",", unproven)}] notAdded=[{string.Join(",", notAdded)}] replaced=0 state={resultState}" +
+                    (unproven.Count > 0 ? " meaning=\"a file was placed or linked for these tracks but its final integrity is NOT proven; review it, nothing was replaced\"" : string.Empty));
             }
 
             // Completion cleanup: operation-owned staged copies only. Backups, journal and the completed download stay.
@@ -1403,6 +1425,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     {
                         role = "add", a.TrackId, a.RecordingMbid, phase = manifest.AdditionFor(a.TrackId).Phase.ToString(), inFlight = manifest.AdditionFor(a.TrackId).InFlight,
                         expected = new { path = a.DestinationPath, sha = a.Incoming.Sha256, recordedTrackFileId = manifest.AdditionFor(a.TrackId).NewTrackFileId },
+                        content = storageDown ? null : ContentSummary(context, a),
                         observed = Observed(a.TrackId, a.DestinationPath)
                     })).Concat(b.Kept.Select(k => (object)new
                     {
@@ -1461,7 +1484,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 var fileId = _tracks.GetTrack(add.TrackId).TrackFileId;
                 if (fileId <= 0) return false;
                 var row = _mediaFiles.Get(fileId);
-                return row != null && row.Path == add.DestinationPath && Disk.IsRegularFile(context.Root, add.DestinationPath) && Disk.Sha(add.DestinationPath) == add.Incoming.Sha256;
+                return row != null && row.Path == add.DestinationPath && Disk.IsRegularFile(context.Root, add.DestinationPath) && AdditionContentVerified(context, add);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
             {
@@ -1880,7 +1903,25 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 }
             }
 
-            return new FilesystemSnapshot(available, files.ToImmutable());
+            // M32: an added file whose bytes differ from the incoming copy gets its audio payload identity measured, so the reconciler
+            // can recognise a metadata-only change by stock's tag writer (and nothing else).
+            var evidence = AdditionEvidenceFor(context, manifest, a => files.TryGetValue(a.DestinationPath, out var o) && o.Exists && !o.Is(a.Incoming));
+            foreach (var a in manifest.Binding.Additions)
+            {
+                if (!files.TryGetValue(a.DestinationPath, out var observed)) continue;
+                evidence.TryGetValue(a.TrackId, out var mine);
+                try
+                {
+                    files[a.DestinationPath] = WithPayload(a.DestinationPath, observed, a, mine);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    context.StorageProblem = $"an added file could not be read ({error.GetType().Name}): {a.DestinationPath}";
+                    return new FilesystemSnapshot(false, files.ToImmutable());
+                }
+            }
+
+            return new FilesystemSnapshot(available, files.ToImmutable()) { Additions = evidence };
         }
 
         // ------------------------------------------------------------------ helpers

@@ -16,6 +16,8 @@ using NzbDrone.Core.MediaFiles.TrackImport.Identification;
 using NzbDrone.Core.Music;
 using NzbDrone.Core.Parser.Model;
 
+using Crescendarr.Core.Domain;
+
 namespace NzbDrone.Core.Plugins.Crescendarr
 {
     public sealed partial class HostAdapter
@@ -107,8 +109,33 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
             // Eligibility is decided where the proposal is made, by the SAME read-only edition gate the executor runs again
             // immediately before import: an import already known to be refused is never offered an approval code.
-            if (EditionEligibilityProblem(o) is { } ineligible) { o.Blocked = ineligible; o.EligibilityBlocker = ineligible; }
+            if ((EditionEligibilityProblem(o) ?? TagVerificationProblem(o)) is { } ineligible) { o.Blocked = ineligible; o.EligibilityBlocker = ineligible; }
             return o;
+        }
+
+        /// <summary>
+        /// M32: when stock will rewrite the tags of a newly imported file ("Write Audio Tags" not No), an addition is provable afterwards
+        /// only through its audio payload identity (MP3, FLAC). The SAME rule the executor applies before any change. Null when eligible.
+        /// </summary>
+        private string TagVerificationProblem(Observation o)
+        {
+            if (_config.WriteAudioTags == NzbDrone.Core.Configuration.WriteAudioTagsType.No) return null;
+            var paths = o.Plan?.Decisions.Where(d => d.Action == global::Crescendarr.Core.Domain.MergeAction.AddMissing && o.ByCandidate.ContainsKey(d.CandidateKey))
+                .Select(d => o.ByCandidate[d.CandidateKey].Item.Path).ToList();
+            if (paths == null || paths.Count == 0) return null;
+            AudioPayloadResult Measure(string path)
+            {
+                try
+                {
+                    return AdditionEvidenceRecord.MeasureFile(path);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    return new AudioPayloadResult(null, "unreadable: " + error.GetType().Name);
+                }
+            }
+
+            return CrescendarrImportExecutor.TagWritingProblem(_config, paths.Select(p => (Path.GetFileName(p), Measure(p))));
         }
 
         /// <summary>
