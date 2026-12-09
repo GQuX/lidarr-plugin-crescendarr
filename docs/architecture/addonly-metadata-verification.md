@@ -212,7 +212,13 @@ rescan.
 4. Queue `CrescendarrPropose {"operationId": "<id>", "action": "reverify"}`. The log line `PROPOSAL ... allowed=True token=...`
    and `proposal.json` list what will be recorded, the content state (`MetadataOnlyChange`) and the evidence used.
 5. Queue `CrescendarrApprove {"operationId": "<id>", "action": "reverify", "token": "<token>"}`. It re-proposes from a fresh
-   snapshot and applies only if the token still matches. Look for
+   snapshot and applies only if the token still matches. The token binds:
+   - the operation and the action;
+   - the journal generation and status;
+   - Lidarr's release (monitored), track-link, track-file and lyric rows;
+   - the whole-file hash of every bound path;
+   - the measured payload of the added file;
+   - the payload evidence: the incoming identity, its source and the recorded native result. Look for
    `APPROVAL_APPLIED ... action=reverify ... mutations=journal-only`.
 6. System > Status no longer lists the operation. The next cycle records the download as `Imported`.
 
