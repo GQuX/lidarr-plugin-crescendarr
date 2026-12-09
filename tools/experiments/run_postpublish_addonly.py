@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Post-publication verification of the PUBLISHED v0.27.0-addonly-beta.2 against the REAL GitHub release API.
+"""Post-publication verification of the PUBLISHED v0.27.0-addonly-beta.3 against the REAL GitHub release API.
 
 Disposable CI runner only: the digest-pinned LinuxServer.io Lidarr 3.1.6.5079 container with a throwaway /config.
-  A. update discovery: the PUBLISHED v0.27.0-addonly-beta.1 is installed (inert, listed in System > Plugins); Lidarr must
-     offer v0.27.0-addonly-beta.2; the stock installer must download exactly the validated DLL; after restart the build is
-     INERT, creates no writer state and is listed as 0.27.0.0 (addonly-beta.2).
+  A. update discovery: the PUBLISHED v0.27.0-addonly-beta.2 is installed (inert, listed in System > Plugins); Lidarr must
+     offer v0.27.0-addonly-beta.3; the stock installer must download exactly the validated DLL; after restart the build is
+     INERT, creates no writer state and is listed as 0.27.0.0 (addonly-beta.3).
   B. fresh install: the installer gets exactly the validated DLL; it loads inert; the Connect defaults are Disabled with
      no opt-in.
 Usage: run_postpublish_addonly.py <image>
@@ -28,13 +28,14 @@ from run_disposable_m27 import URL, plugins  # noqa: E402
 from run_postpublish_beta2 import container, download, github, rate_limited, remove_container  # noqa: E402
 
 REPO = "GQuX/lidarr-plugin-crescendarr"
-TAG = "v0.27.0-addonly-beta.2"
-COMMIT = "36a9d9bbe3d9080d979eedd0a45b448e0852dfb6"
-ZIP_SHA256 = "efd0a24fd2933af3cee38672c49d3ac849fa201f9713c020f043e4aaaa5b5b78"
-DLL_SHA256 = "c7cb8129809573fb0fffa7c05ff2270ce8aeb8f73aaff6d35b73a637c3355dfe"
-PREVIOUS_TAG = "v0.27.0-addonly-beta.1"
-PREVIOUS_ZIP_SHA256 = "25e754959d50727da16735586623885b1c1e79146108d90a754090ab8cc72abd"
-PREVIOUS_DLL_SHA256 = "4b4c516458e59c203feee7d239cfa8e3a7d8dcd8c59592d06763e866531ebb8d"
+TAG = "v0.27.0-addonly-beta.3"
+COMMIT = "a53e9418ebc54dd8d2b3c1d8390ac4d954a00e16"
+ZIP_SHA256 = "7effb455b9c5df3f33381205dd47bfee58b8c9ca7882669a3bda67cc6925b7d6"
+DLL_SHA256 = "6363a0a6336717835abaca44d29c0e6fbbabbe04559953ef92beed5864a0d3a6"
+EMBEDDED_VERSION = b"0.27.0-addonly-beta.3+a53e9418ebc5"   # <version>+<12-char validated commit>, stamped by CI
+PREVIOUS_TAG = "v0.27.0-addonly-beta.2"
+PREVIOUS_ZIP_SHA256 = "efd0a24fd2933af3cee38672c49d3ac849fa201f9713c020f043e4aaaa5b5b78"
+PREVIOUS_DLL_SHA256 = "c7cb8129809573fb0fffa7c05ff2270ce8aeb8f73aaff6d35b73a637c3355dfe"
 PLUGIN_DIR = Path("plugins") / "GQuX" / "lidarr-plugin-crescendarr"
 
 
@@ -52,9 +53,9 @@ def published() -> bytes:
         check(z.namelist() == ["Lidarr.Plugin.Crescendarr.dll"] and hashlib.sha256(z.read("Lidarr.Plugin.Crescendarr.dll")).hexdigest() == DLL_SHA256, "the ZIP holds exactly the approved DLL")
     previous = releases[PREVIOUS_TAG]
     data = download([a for a in previous["assets"] if a["name"].endswith(".zip")][0]["browser_download_url"])
-    check(hashlib.sha256(data).hexdigest() == PREVIOUS_ZIP_SHA256, "the public v0.27.0-addonly-beta.1 ZIP has its published SHA-256")
+    check(hashlib.sha256(data).hexdigest() == PREVIOUS_ZIP_SHA256, "the public v0.27.0-addonly-beta.2 ZIP has its published SHA-256")
     dll = zipfile.ZipFile(io.BytesIO(data)).read("Lidarr.Plugin.Crescendarr.dll")
-    check(hashlib.sha256(dll).hexdigest() == PREVIOUS_DLL_SHA256, "v0.27.0-addonly-beta.1 DLL identity")
+    check(hashlib.sha256(dll).hexdigest() == PREVIOUS_DLL_SHA256, "v0.27.0-addonly-beta.2 DLL identity")
     return dll
 
 
@@ -76,16 +77,17 @@ def update_path(image: str, base: Path, previous: bytes) -> None:
     host = container(image, data, base, "update")
     try:
         host.start("CRESCENDARR READY")
-        check("READY configured=false" in host.text().rsplit("WRITER_BUILD_READY", 1)[-1], "the existing installation runs v0.27.0-addonly-beta.1, inert")
+        check("READY configured=false" in host.text().rsplit("WRITER_BUILD_READY", 1)[-1], "the existing installation runs v0.27.0-addonly-beta.2, inert")
         before = listing(host)
         rate_limited(host, before)
         note(f"UPDATE_OFFER {before}")
-        check(before.get("installedVersion") == "0.27.0.0 (addonly-beta.1)", "the installed version is the published v0.27.0-addonly-beta.1")
-        check(before["updateAvailable"] is True and "0.27.0.0 (addonly-beta.2)" == (before.get("availableVersion") or ""),
-              "against the REAL GitHub API, Lidarr offers v0.27.0-addonly-beta.2 as the update to v0.27.0-addonly-beta.1")
+        check(before.get("installedVersion") == "0.27.0.0 (addonly-beta.2)", "the installed version is the published v0.27.0-addonly-beta.2")
+        check(before["updateAvailable"] is True and "0.27.0.0 (addonly-beta.3)" == (before.get("availableVersion") or ""),
+              "against the REAL GitHub API, Lidarr offers v0.27.0-addonly-beta.3 as the update to v0.27.0-addonly-beta.2")
         check(status(host.command({"name": "InstallPlugin", "githubUrl": URL}, deadline=300)) == "completed", "the stock installer installed the update")
         check(sorted(p.name for p in folder.iterdir()) == ["Lidarr.Plugin.Crescendarr.dll"] and sha(folder / "Lidarr.Plugin.Crescendarr.dll") == DLL_SHA256,
               "the installer downloaded EXACTLY the approved DLL")
+        check(EMBEDDED_VERSION in (folder / "Lidarr.Plugin.Crescendarr.dll").read_bytes(), "the installed DLL embeds " + EMBEDDED_VERSION.decode())
         host.restart("CRESCENDARR READY")
         ready = re.findall(r"CRESCENDARR (?:WRITER_BUILD_READY|READY)[^\n]*", host.text())
         note("UPDATED_READY " + " | ".join(r[:200] for r in ready[-2:]))
@@ -94,8 +96,8 @@ def update_path(image: str, base: Path, previous: bytes) -> None:
         check(not (data / "crescendarr-writer" / "journal-store.json").exists() and not (base / "crescendarr").exists(), "the update created no writer state")
         after = listing(host)
         note(f"UPDATE_INSTALLED_LISTING {after}")
-        check(after.get("installedVersion") == "0.27.0.0 (addonly-beta.2)" and after.get("owner") == "GQuX",
-              "System > Plugins lists the updated build as GQuX/lidarr-plugin-crescendarr 0.27.0.0 (addonly-beta.2)")
+        check(after.get("installedVersion") == "0.27.0.0 (addonly-beta.3)" and after.get("owner") == "GQuX",
+              "System > Plugins lists the updated build as GQuX/lidarr-plugin-crescendarr 0.27.0.0 (addonly-beta.3)")
     finally:
         host.stop()
         remove_container()
