@@ -324,15 +324,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 ? $"Crescendarr Add-only: approval code {(r.Code == AddOnlyRules.AnyCode ? "(any)" : r.Code)} was NOT accepted ({r.Reason}); nothing was imported or recovered. " +
                   "A refused code is never acted on later on its own: clear \"Approve Add-only (code)\", wait for the next cycle, then type the code currently shown."
                 : null;
-            // An ACCEPTED code whose import was then refused before any change: say so, instead of a silent "Accepted".
+            // An ACCEPTED code whose import did not complete: say what its outcome proves (ApprovalOutcomes.StatusMessage), never a
+            // silent "Accepted" and never a claim the outcome does not support.
             if (approval.Previous is { Verdict: AddOnlyRules.VerdictAccepted or AddOnlyRules.VerdictAlreadyUsed } accepted &&
                 CrescendarrImportExecutor.ReadApprovalOutcomes(_appFolder.AppDataFolder).LastOrDefault(o => o.Code == accepted.Code) is { } ended &&
-                ended.Outcome is ApprovalOutcomes.RefusedBeforeChange or ApprovalOutcomes.Unknown)
+                ApprovalOutcomes.StatusMessage(ended) is { } endedMessage)
             {
-                refusal = $"Crescendarr Add-only: approval code {ended.Code} was accepted, but its import " +
-                    (ended.Outcome == ApprovalOutcomes.RefusedBeforeChange ? "was refused before any change" : "ended without a verifiable result") +
-                    $" ({ended.Reason}). Nothing was imported and the code is used up; it is never acted on again. Clear \"Approve Add-only (code)\": " +
-                    "when the proposal is eligible it is shown with a new code.";
+                refusal = endedMessage;
             }
 
             if (approval.ConsumedProblem != null)
@@ -877,7 +875,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             }
 
             list.Add(outcome);
-            Disk.WriteDurable(path, JsonSerializer.Serialize(list.TakeLast(200).ToList()), replace: true);
+            Disk.WriteDurable(path, JsonSerializer.Serialize(ApprovalOutcomes.Retain(list)), replace: true);
         }
 
         public static string RecoveriesPath(string appData) => Path.Combine(appData, JournalRoot.MarkerFolder, "recoveries.json");
@@ -972,6 +970,22 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             Disk.WriteDurable(Path.Combine(folder, "proposals.md"), md.ToString(), replace: true);
 
             var code = (approveCode ?? string.Empty).Trim().ToUpperInvariant();
+#if ADDONLY_BUILD
+            // The code was captured when the cycle started. Immediately before acting, the settings are read again: a code the
+            // owner cleared, changed or disabled meanwhile never authorizes anything (AddOnlyRules / ApprovalOutcomes.CycleProblem).
+            Faults.Point(_logger, root, "before-approval");   // disposable hosts only
+            var fresh = CrescendarrGuard.ReleaseSettings;
+            var (cycleProblem, refuseCaptured) = ApprovalOutcomes.CycleProblem(fresh != null, fresh != null && fresh.Mode != (int)CrescendarrMode.Disabled,
+                fresh?.EnableAddOnly == true, fresh?.ApproveCode, code);
+            if (cycleProblem != null)
+            {
+                if (refuseCaptured)
+                    Disk.WriteDurable(ApprovalStatusPath(_appFolder.AppDataFolder),
+                        JsonSerializer.Serialize(new ApprovalVerdict(code, AddOnlyRules.VerdictRefused, cycleProblem, null)), replace: true);
+                CrescendarrGuard.Emit(_logger, $"APPROVAL_DEFERRED code={(code.Length == 0 ? "(none)" : code)} reason=\"{cycleProblem}\"");
+                return;
+            }
+#endif
             var state = LoadApprovalState(_appFolder.AppDataFolder, root);
             var shownBefore = shownProposals.Select(p => new ShownCode(p.Code, AddOnlyRules.PlanTarget + p.PlanId))
                 .Concat(shownRecoveries.Select(r => new ShownCode(r.Code, AddOnlyRules.RecoveryTarget + r.PlanId))).ToList();

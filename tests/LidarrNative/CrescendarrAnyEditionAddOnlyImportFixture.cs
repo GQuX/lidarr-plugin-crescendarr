@@ -28,6 +28,7 @@ using NzbDrone.Core.Parser.Model;
 using NzbDrone.Core.Profiles.Qualities;
 using NzbDrone.Core.Qualities;
 using NzbDrone.Core.Test.Framework;
+using NzbDrone.Test.Common;
 
 namespace NzbDrone.Core.Test.MediaFiles
 {
@@ -288,6 +289,48 @@ namespace NzbDrone.Core.Test.MediaFiles
             Mocker.Resolve<IEventAggregator>().PublishEvent(new AlbumEditedEvent(updated, stored));
             Assert.That(Db.All<Track>().All(t => t.TrackFileId == 0), Is.True, "every track was unlinked by stock");
             Assert.That(_pushed.Count, Is.EqualTo(1), "and a rescan was queued");
+        }
+
+        [Test]
+        public void characterization_refresh_between_validation_and_set_monitored_is_masked_by_stock()
+        {
+            // The exact race (review item 3): 1. Crescendarr validates monitored release A. 2. A concurrent metadata refresh
+            // persists monitored = B (RefreshAlbumService.MonitorSingleRelease writes the release rows; it publishes no
+            // AlbumEditedEvent, so no track file is unlinked). 3. Stock ImportApprovedTracks calls SetMonitored(A). 4. The final
+            // state shows A again: FINAL EQUALITY CANNOT REVEAL THE INTERVENING CHANGE. Crescendarr therefore detects the
+            // overlapping refresh itself from Lidarr's command list (ConcurrentRefresh.Overlap) and stops for review.
+            Seed(anyReleaseOk: true);
+            var decision = Candidate(_monitored, _tracks[Missing], "08-race.mp3");
+            Assert.That(Gate(decision, CrescendarrEditionPolicy.PreserveMonitoredEdition).Reason, Is.EqualTo(CrescendarrEditionPreflightReason.ExactEditionConfirmed));
+
+            Mocker.Resolve<IReleaseRepository>().SetMonitored(_alternate);   // the refresh's persisted effect, between check and use
+            Assert.That(Db.All<AlbumRelease>().Single(r => r.Id == _alternate.Id).Monitored, Is.True, "the refresh switched the edition");
+            Assert.That(Db.All<Track>().Where(t => t.Id != _tracks[Missing].Id && t.AlbumReleaseId == _monitored.Id).All(t => t.TrackFileId > 0), Is.True,
+                "a refresh's monitored-release write alone unlinks nothing");
+
+            var results = Mocker.Resolve<ImportApprovedTracks>().Import(new List<ImportDecision<LocalTrack>> { decision }, false, importMode: ImportMode.Move);
+            Assert.That(results.Count(r => r.Result == ImportResultType.Imported), Is.EqualTo(1));
+            var releases = Db.All<AlbumRelease>().ToDictionary(r => r.Id);
+            Assert.That(releases[_monitored.Id].Monitored, Is.True, "stock SetMonitored(A) set the edition BACK to A");
+            Assert.That(releases[_alternate.Id].Monitored, Is.False);
+            AssertOriginalsUntouched();
+            AssertEditionAndPreference(true);   // indistinguishable from an undisturbed import: the masking this test characterizes
+            Assert.That(_pushed, Is.Empty, "no rescan was queued by the importer's AlbumEditedEvent(album, album)");
+        }
+
+        [Test]
+        public void characterization_refresh_that_removed_the_validated_release_makes_stock_set_monitored_throw()
+        {
+            // If the refresh DELETED release A (gone from MusicBrainz), SetMonitored(A) finds no row to monitor and stock's
+            // Ensure throws before any file is moved: the native add fails closed (the journal then records no addition).
+            Seed(anyReleaseOk: true);
+            var decision = Candidate(_monitored, _tracks[Missing], "08-gone.mp3");
+            Db.Delete(Db.All<AlbumRelease>().Single(r => r.Id == _monitored.Id));
+            Assert.That(() => Mocker.Resolve<ImportApprovedTracks>().Import(new List<ImportDecision<LocalTrack>> { decision }, false, importMode: ImportMode.Move),
+                Throws.Exception);
+            ExceptionVerification.ExpectedWarns(1);   // stock's Ensure failure is logged as a warning
+            Assert.That(Db.All<TrackFile>().Count, Is.EqualTo(11), "no track file was added");
+            Assert.That(File.Exists(decision.Item.Path), Is.True, "the staged file was not moved");
         }
     }
 }

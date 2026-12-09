@@ -43,7 +43,8 @@ LANES = ("three-postmove-upgrade", "three-postmove-add", "three-postmove-noscan"
          "three-guards", "twelve-postmove", "three-journal-removed", "three-journal-replaced", "three-journal-admission", "three-addonly", "three-addonly-history-ambiguous", "three-addonly-config-change",
          "three-addonly-rescan-queued", "three-addonly-partial", "three-addonly-recovery", "three-addonly-never-upgrade", "three-addonly-approval", "three-addonly-stale-approval", "three-addonly-stranded-staging",
          "three-addonly-foreign-journal", "three-addonly-tamper", "three-addonly-ui", "three-addonly-sibling-root",
-         "three-addonly-identity-boundary", "three-addonly-identity-duration", "three-addonly-any-edition", "three-addonly-edition-change")
+         "three-addonly-identity-boundary", "three-addonly-identity-duration", "three-addonly-any-edition", "three-addonly-edition-change",
+         "three-addonly-revocation", "three-addonly-disable-midway", "three-addonly-refresh-race")
 GOOD = "Crescendarr Synthetic Album [good]"
 MP3_256, FLAC = 3, 6
 
@@ -1745,7 +1746,7 @@ def lane_addonly_any_edition(lane: Lane) -> None:
         check(files_state(library) == before and not ops_present(lane) and edition_rows(lane) == editions, "nothing changed: library, operations, editions")
         messages = health()
         note(f"ANY_EDITION_HEALTH {[m[:300] for m in messages if 'Crescendarr' in m]}")
-        check(any(f"approval code {code} was accepted, but its import was refused before any change" in m for m in messages),
+        check(any(f"approval code {code} was accepted, but its import was refused before it changed anything" in m for m in messages),
               "System > Status says the accepted code's import was refused (not a silent 'Accepted')")
 
         text = cycle("any-edition-4-code-left-in-field")
@@ -1844,8 +1845,177 @@ def lane_addonly_edition_change(lane: Lane) -> None:
         host.stop()
 
 
+def rearm(lane: Lane, point: str) -> None:
+    """Arm a fault pause; the hook consumes its arm file but not the release file, so a stale release is removed first."""
+    release = lane.faults / f"release-{point}"
+    if release.exists():
+        release.unlink()
+    (lane.faults / f"pause-{point}").write_text("armed\n")
+
+
+def lane_addonly_revocation(lane: Lane) -> None:
+    """Review item 1: stale settings never authorize a mutation. The cycle captures its settings when it starts; the approval
+    step re-reads them immediately before acting (fault point before-approval). An accepted, queued import re-reads them at
+    command admission (fault point before-import-admission). Cases: (a) field cleared during the cycle; (b) Add-only disabled
+    during the cycle; (c) Crescendarr disabled during the cycle; (d) field cleared after acceptance, before execution; (e) Add-only
+    disabled after acceptance, before execution; (f) Crescendarr disabled after acceptance, before execution. Nothing changes in
+    any case; a code typed before a disable stays inert after re-enabling until the field is cleared; a revoked import is recorded
+    (RefusedBeforeChange) and the plan is offered a new code; finally the current code still imports normally."""
+    host = lane.boot()
+    try:
+        cycle, health, proposals = addonly_cycle_tools(lane, host)
+        writer_state = lane.data / "crescendarr-writer"
+        ready_plan(lane, host)
+        addonly_settings(host)
+        writer_connect(host, 1)
+        library = lane.library
+        before = files_state(library)
+
+        def unchanged(label: str) -> None:
+            check(files_state(library) == before and not ops_present(lane), f"{label}: nothing changed, no operation")
+
+        def current_code(reason: str) -> str:
+            writer_connect(host, 1, "", extra={"enableAddOnly": True})
+            cycle(reason + "-cleared")
+            cycle(reason + "-shown")
+            return proposals()[0]["Code"]
+
+        def paused_cycle(point: str, code: str, reason: str):
+            rearm(lane, point)
+            writer_connect(host, 1, code)
+            start = len(host.text())
+            host.push({"name": "CrescendarrCycle", "reason": reason})
+            host.wait_log(r"FAULT_PAUSED " + point, deadline=240, start=start)
+            return start
+
+        # (a)-(c): settings change while the cycle is paused before its approval step.
+        for label, change in (("a-cleared", lambda c: writer_connect(host, 1, "")),
+                              ("b-addonly-off", lambda c: writer_connect(host, 1, c, extra={"enableAddOnly": False})),
+                              ("c-crescendarr-off", lambda c: writer_connect(host, 0, c))):
+            code = current_code("revoke-" + label)
+            start = paused_cycle("before-approval", code, "revoke-" + label)
+            change(code)
+            (lane.faults / "release-before-approval").write_text("go\n")
+            line = host.wait_log(r"APPROVAL_DEFERRED[^\n]*", deadline=240, start=start).group(0)
+            host.wait_log(r"CYCLE_SUMMARY", deadline=240, start=start)
+            text = host.text()[start:]
+            note(f"REVOKE_{label} " + line[:300])
+            check("APPROVAL_ACCEPTED" not in text and "OPERATION_PUBLISHED" not in text, f"({label}) a code captured before the change authorizes nothing")
+            if label != "a-cleared":
+                verdict = json.loads((writer_state / "approval-status.json").read_text())
+                check(verdict["Verdict"] == "Refused" and verdict["Code"] == code, f"({label}) the captured code is refused durably")
+                # Re-enabled with the code still in the field: still never acted on.
+                writer_connect(host, 1, code, extra={"enableAddOnly": True})
+                text = cycle(f"revoke-{label}-reenabled")
+                check("APPROVAL_ACCEPTED" not in text and f"APPROVAL_CODE_STALE code={code}" in text, f"({label}) after re-enabling, the code left in the field stays inert")
+            unchanged(label)
+
+        # (d)-(f): accepted and queued; the approval is withdrawn before the import starts.
+        used = set()
+        for label, change in (("d-cleared", lambda c: writer_connect(host, 1, "")),
+                              ("e-addonly-off", lambda c: writer_connect(host, 1, c, extra={"enableAddOnly": False})),
+                              ("f-crescendarr-off", lambda c: writer_connect(host, 0, c))):
+            code = current_code("revoke-" + label)
+            check(code not in used, f"({label}) a fresh code is shown ({code})")
+            rearm(lane, "before-import-admission")
+            writer_connect(host, 1, code)
+            start = len(host.text())
+            text = cycle("revoke-" + label + "-approve")
+            check(f"APPROVAL_ACCEPTED code={code}" in text, f"({label}) accepted and queued")
+            host.wait_log(r"FAULT_PAUSED before-import-admission", deadline=240, start=start)
+            change(code)
+            (lane.faults / "release-before-import-admission").write_text("go\n")
+            line = host.wait_log(r"APPROVAL_OUTCOME code=" + code + r"[^\n]*", deadline=240, start=start).group(0)
+            text = host.text()[start:]
+            note(f"REVOKE_{label} " + line[:300])
+            check("outcome=RefusedBeforeChange" in line and "revoked before it started" in text and "IMPORT_REFUSED" in text,
+                  f"({label}) the queued import is refused at admission and recorded as refused before any change")
+            check("STAGING_" not in text and "OPERATION_PUBLISHED" not in text, f"({label}) nothing was staged or published")
+            unchanged(label)
+            used.add(code)
+
+        # The lifecycle still works: the current code imports exactly the missing track.
+        code = current_code("revoke-final")
+        check(code not in used, "after three revoked imports the plan shows yet another new code")
+        writer_connect(host, 1, code)
+        start = len(host.text())
+        text = cycle("revoke-final-approve")
+        check(f"APPROVAL_ACCEPTED code={code}" in text, "the current code is accepted")
+        outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=300).group(0)
+        check("outcome=Completed" in outcome, "and its import completes")
+        album_untouched(lane, "revocation-final")
+        check(lane.view("revocation-final")[3]["trackFileId"] > 0, "track 3 was added")
+        note("ADDONLY_REVOCATION_LANE_COMPLETE")
+    finally:
+        host.stop()
+
+
+def lane_addonly_disable_midway(lane: Lane) -> None:
+    """Review item 1, last case: Crescendarr is disabled DURING a two-track Add-only operation (paused immediately before the
+    second native add). The operation stops before the next add, never inside a step: the first addition stays, the second is
+    not made, the state is an honest PartialApplied under review, and System > Status still shows the operation while disabled."""
+    host = lane.boot()
+    try:
+        plan = second_plan(lane, host)
+        addonly_settings(host)
+        rearm(lane, "before-native-2")
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        host.wait_log(r"FAULT_PAUSED before-native-2", deadline=240, start=start)
+        writer_connect(host, 0)
+        note("DISABLE_MIDWAY Crescendarr mode=Disabled while paused before the second native add")
+        (lane.faults / "release-before-native-2").write_text("go\n")
+        outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=240).group(0)
+        text = host.text()[start:]
+        note("DISABLE_MIDWAY " + " | ".join(re.findall(r"(?:ADD_ONLY_RESULT|IMPORT_OUTCOME|JOURNAL_REVIEW)[^\n]*", text))[:600])
+        tracks = second_tracks(lane)
+        check("outcome=RequiresReview" in outcome and "disabled during the operation" in text, "disabling stops the operation before the next add")
+        check(sum(1 for _, f in tracks if f > 0) == 1 and text.count("NATIVE_IMPORT kind=add") == 1, f"exactly the first addition was made ({tracks})")
+        check("state=PartialApplied" in text, "honest partial state, never Completed")
+        album_untouched(lane, "disable-midway")
+        host.command({"name": "CheckHealth"})
+        messages = [h.get("message", "") for h in host.api("GET", "health")]
+        note(f"DISABLE_MIDWAY_HEALTH {[m[:200] for m in messages if 'Crescendarr' in m]}")
+        check(any("need an operator" in m or "unresolved" in m for m in messages), "while disabled, System > Status still shows the unresolved operation")
+        note("ADDONLY_DISABLE_MIDWAY_LANE_COMPLETE")
+    finally:
+        host.stop()
+
+
+def lane_addonly_refresh_race(lane: Lane) -> None:
+    """Review item 3 on the real daemon: a stock RefreshAlbum of the album runs inside the add window (while the approved
+    operation is paused at its last point before the native add). Final monitored-release equality would not reveal an
+    intervening change (stock SetMonitored would set the bound release back; characterized natively), so the overlap itself,
+    read from Lidarr's command list, stops the operation for review BEFORE the add. Nothing is added; the edition is unchanged."""
+    lane.sql('UPDATE "Albums" SET "AnyReleaseOk" = 1 WHERE "Id" = ?', (lane.seed["albumId"],))
+    host = lane.boot()
+    try:
+        plan = ready_plan(lane, host)
+        addonly_settings(host)
+        editions = edition_rows(lane)
+        rearm(lane, "before-native-1")
+        start = len(host.text())
+        host.push(addonly_body(plan))
+        host.wait_log(r"FAULT_PAUSED before-native-1", deadline=240, start=start)
+        refresh = host.command({"name": "RefreshAlbum", "albumId": lane.seed["albumId"]}, deadline=300)
+        note(f"REFRESH_RACE RefreshAlbum status={status(refresh)} (ran while the operation was paused inside its add window)")
+        (lane.faults / "release-before-native-1").write_text("go\n")
+        outcome = host.wait_log(r"IMPORT_OUTCOME[^\n]*", start=start, deadline=240).group(0)
+        text = host.text()[start:]
+        note("REFRESH_RACE " + " | ".join(re.findall(r"(?:IMPORT_OUTCOME|JOURNAL_REVIEW)[^\n]*", text))[:600])
+        check("outcome=RequiresReview" in outcome and "metadata refresh (RefreshAlbum" in text and "overlapped the add window" in text,
+              "the overlapping refresh is detected from the command list and stops the operation for review")
+        check("NATIVE_IMPORT" not in text and lane.view("refresh-race")[3]["trackFileId"] == 0, "nothing was added")
+        album_untouched(lane, "refresh-race")
+        rows = edition_rows(lane)
+        check(rows["releases"] == editions["releases"], "the monitored edition is unchanged")
+        note("ADDONLY_REFRESH_RACE_LANE_COMPLETE")
+    finally:
+        host.stop()
+
+
 def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> None:
-    fixture = "twelve" if name.startswith("twelve") else "three-second-album" if name in ("three-addonly-partial", "three-addonly-recovery") else "three"
+    fixture = "twelve" if name.startswith("twelve") else "three-second-album" if name in ("three-addonly-partial", "three-addonly-recovery", "three-addonly-disable-midway") else "three"
     lane = prepare(bin_dir, plugin, seeder, base, fixture)
     {
         "three-postmove-upgrade": lambda: lane_postmove(lane, 1, [2]),
@@ -1876,6 +2046,9 @@ def run(bin_dir: Path, plugin: Path, seeder: Path, name: str, base: Path) -> Non
         "three-addonly-identity-duration": lambda: lane_addonly_identity_duration(lane),
         "three-addonly-any-edition": lambda: lane_addonly_any_edition(lane),
         "three-addonly-edition-change": lambda: lane_addonly_edition_change(lane),
+        "three-addonly-revocation": lambda: lane_addonly_revocation(lane),
+        "three-addonly-disable-midway": lambda: lane_addonly_disable_midway(lane),
+        "three-addonly-refresh-race": lambda: lane_addonly_refresh_race(lane),
     }[name]()
     note(f"M18_LANE_COMPLETE {name}")
 

@@ -108,6 +108,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         /// Lidarr: every native add re-reads it and stops for review if the owner changed it during the operation.
         /// </summary>
         public bool? AlbumAnyReleaseOk;
+
+        /// <summary>Add-only: when the current native add's window opened (UTC); cleared once checked clean after the add.</summary>
+        public DateTime? NativeWindowStart;
         public string StorageProblem;
         public List<string> Salvaged = new List<string>();
         public List<string> SalvageSkipped = new List<string>();
@@ -184,6 +187,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         {
             // Ownership: the writer reservation is taken BEFORE any state is read for a mutation decision.
             // Taken FIRST: it lives on local AppData and cannot block, unlike RequireRoot's storage checks (#72 matrix).
+            _reachedOperation = false;
+            _ownOperationExists = false;
             using var reservation = Reserve(null, "import", out var unreserved);
             if (reservation == null)
             {
@@ -191,6 +196,21 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 RecordApprovalOutcome(message, Refused, unreserved);
                 return;
             }
+
+#if ADDONLY_BUILD
+            // Command admission: an approved import starts only if its approval still stands in the FRESH settings (Crescendarr
+            // and Add-only enabled, the approval field still holding the approving code). Settings only: no storage probe here.
+            if (StorageGate.Latched == null && CrescendarrGuard.TryRoot(out var admissionRoot, out _))
+                Faults.Point(_logger, admissionRoot, "before-import-admission");   // disposable hosts only
+            var fresh = CrescendarrGuard.ReleaseSettings;
+            if (ApprovalOutcomes.AdmissionProblem(fresh != null, fresh != null && fresh.Mode != (int)CrescendarrMode.Disabled, fresh?.EnableAddOnly == true,
+                    fresh?.ApproveCode, message.ApprovalCode) is { } revoked)
+            {
+                CrescendarrGuard.Emit(_logger, $"IMPORT_REFUSED download=\"{message.DownloadId}\" reason=\"{revoked}\" mutations=0");
+                RecordApprovalOutcome(message, Refused, revoked);
+                return;
+            }
+#endif
 
 #if SELECTIVE_IMPORT
             var selective = message.Selective;
@@ -219,25 +239,21 @@ namespace NzbDrone.Core.Plugins.Crescendarr
 
         private string _lastRefusal;
 
+        /// <summary>Set by RunImport immediately before this command may write its operation folder (album-lyric backups onward).</summary>
+        private bool _reachedOperation;
+
+        /// <summary>Set by RunImport when it refuses because an operation for the SAME plan already exists.</summary>
+        private bool _ownOperationExists;
+
         /// <summary>
         /// The approval lifecycle's end: what the import an approval queued actually did, recorded durably (approval-outcomes.json)
-        /// and shown in System &gt; Status. "Refused before any change" is recorded only when no operation exists for the plan.
+        /// and shown in System &gt; Status. Classified from this command's own progress (ApprovalOutcomes.Classify), never from a
+        /// storage probe: an unavailable or latched store can never be read as "nothing was changed".
         /// </summary>
         private void RecordApprovalOutcome(CrescendarrImportCommand message, string outcome, string reason)
         {
             if (string.IsNullOrEmpty(message.ApprovalCode)) return;
-            bool? operationExists = null;
-            try
-            {
-                if (CrescendarrGuard.TryRoot(out var root, out _))
-                    operationExists = Disk.Occupied(Path.Combine(root, "crescendarr", "ops", OperationId(message.PlanId)));
-            }
-            catch (Exception error) when (error is not OutOfMemoryException)
-            {
-                operationExists = null;   // unknown: never classified as refused before change
-            }
-
-            var kind = ApprovalOutcomes.Classify(outcome, operationExists);
+            var kind = ApprovalOutcomes.Classify(outcome, _reachedOperation, _ownOperationExists);
             var record = new ApprovalOutcome(message.ApprovalCode, message.PlanId, kind, reason ?? string.Empty, DateTime.UtcNow);
             try
             {
@@ -309,6 +325,7 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             var blocking = UnfinishedOperations(root, _appFolder.AppDataFolder, observed.Album.Id);
             if (blocking.Count > 0)
             {
+                _ownOperationExists = blocking.Contains(operationId);
                 return Refuse(downloadId, $"album has an unfinished operation [{string.Join(",", blocking)}]; it is not auto-resumed and blocks new imports until an operator resolves it", observed);
             }
 
@@ -326,8 +343,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                 return Refuse(downloadId, "Add-only: " + addOnlyProblem, observed);
             }
 
+            // A stock metadata refresh of this artist or album that is running now could change the monitored release while the
+            // operation runs: refuse before anything is staged (the plan is offered again once it has ended).
+            if (addOnly && ConcurrentRefreshProblem(observed.Artist.Id, observed.Album.Id, DateTime.UtcNow) is { } refreshing)
+            {
+                return Refuse(downloadId, "Add-only: " + refreshing + "; retry after it has ended", observed);
+            }
+
             if (Disk.Occupied(opRoot))
             {
+                _ownOperationExists = true;
                 return Refuse(downloadId, "operation already exists; only the recovery command may continue it", observed);
             }
 
@@ -435,6 +460,8 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     if (!staged.TrackFiles.TryGetValue(track.TrackFileId, out var file)) throw new CommandFailedException($"Kept track {track.Id} has no readable track-file row.");
                     kept.Add(new KeptTrackBinding(track.Id, track.ForeignRecordingId, file.Id, file.Path, Content(file.Path)));
                 }
+
+                _reachedOperation = true;   // from here on this command may write its operation folder (approval outcome: OperationCreated)
 
                 // 4. Album-wide lyric backups BEFORE any destructive step, including unselected (superior) tracks.
                 var albumLyrics = new List<AlbumLyricBinding>();
@@ -802,6 +829,16 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                     return StorageUnavailable + ":" + context.StorageProblem;
                 }
 
+                // After a native add: a metadata refresh that overlapped the add window could have changed the monitored release
+                // and had it set back by stock SetMonitored(bound release), which final equality cannot see. The overlap is the
+                // evidence: stop for review before completing or adding more. Same for the owner's album preferences.
+                if (context.AddOnly && context.NativeWindowStart is { } addWindow && manifest.Status == OperationStatus.Active)
+                {
+                    if ((ConcurrentRefreshProblem(context, addWindow) ?? AlbumPreferenceProblem(context)) is { } concurrent)
+                        return Review("add-only: " + concurrent + "; the edition cannot be proven unchanged during the add");
+                    context.NativeWindowStart = null;
+                }
+
                 var verdict = Reconciler.Reconcile(manifest, host, fs);
                 var next = verdict.Next;
                 CrescendarrGuard.Emit(_logger, $"JOURNAL gen={manifest.Generation} verdict={verdict.Verdict} next={next?.Action}:{next?.TrackId}:{next?.Mode} \"{next?.Reason}\"" +
@@ -897,6 +934,9 @@ namespace NzbDrone.Core.Plugins.Crescendarr
                         manifest = JournalEngine.MarkAdditionInFlight(manifest, trackId);
                         Save(context.OperationRoot, manifest);
                         List<ImportResult> results;
+                        // The add window opens BEFORE the last pre-add point: a stock metadata refresh overlapping it is detected from
+                        // Lidarr's command list (before the add, and again after it).
+                        if (context.AddOnly) context.NativeWindowStart = DateTime.UtcNow;
                         Faults.Point(_logger, context.Root, "before-native-" + (nativeCount + 1));
                         // Fresh validation IMMEDIATELY before the native call: nothing runs between it and the import.
                         if (context.AddOnly && AddOnlyStepProblem(context, trackId) is { } stale)
@@ -1483,6 +1523,13 @@ namespace NzbDrone.Core.Plugins.Crescendarr
             if (context.Manifest != null && context.Manifest.IsAddition(trackId) &&
                 LibraryBoundaryProblem(context.Manifest.AdditionBindingFor(trackId).DestinationPath) is { } outside) return outside;
             if (AddOnlySettingsProblem() is { } settings) return "stock settings changed after approval: " + settings;
+#if ADDONLY_BUILD
+            // Disabled during an operation: stop before the NEXT add (never inside a step); the journal keeps it recoverable.
+            var current = CrescendarrGuard.ReleaseSettings;
+            if (current == null || current.Mode == (int)CrescendarrMode.Disabled || !current.EnableAddOnly)
+                return "Crescendarr or Add-only was disabled during the operation; it stops before the next add (re-enable, then recover)";
+#endif
+            if (context.NativeWindowStart is { } windowStart && ConcurrentRefreshProblem(context, windowStart) is { } refreshed) return refreshed;
             var fresh = _tracks.GetTrack(trackId);
             if (fresh.TrackFileId != 0) return $"track {trackId} gained a file after approval (a stock import or rescan raced the operation)";
             if (IdentityStepProblem(context, fresh) is { } identity) return identity;
@@ -1529,6 +1576,21 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
 
 #endif
+        /// <summary>A stock metadata refresh covering this album that overlapped [<paramref name="from"/>, now] (Lidarr's command list).</summary>
+        private string ConcurrentRefreshProblem(OperationContext context, DateTime from) => ConcurrentRefreshProblem(context.Artist.Id, context.Album.Id, from);
+
+        private string ConcurrentRefreshProblem(int artistId, int albumId, DateTime from)
+        {
+            var commands = _commandQueue.All().Select(c => c.Body switch
+            {
+                NzbDrone.Core.Music.Commands.RefreshAlbumCommand a => new CommandWindow("RefreshAlbum", a.AlbumId, Array.Empty<int>(), c.StartedAt, c.EndedAt),
+                NzbDrone.Core.Music.Commands.RefreshArtistCommand r => new CommandWindow("RefreshArtist", null, r.ArtistIds ?? new List<int>(), c.StartedAt, c.EndedAt),
+                NzbDrone.Core.Music.Commands.BulkRefreshArtistCommand b => new CommandWindow("BulkRefreshArtist", null, b.ArtistIds ?? new List<int>(), c.StartedAt, c.EndedAt),
+                _ => null,
+            }).Where(w => w != null).ToList();
+            return ConcurrentRefresh.Overlap(commands, artistId, albumId, from, DateTime.UtcNow);
+        }
+
         /// <summary>Add-only preserves the monitored edition whatever the album's AnyReleaseOk; every other writer path needs it locked.</summary>
         internal static NzbDrone.Core.MediaFiles.TrackImport.CrescendarrEditionPolicy EditionPolicy(bool addOnly) => addOnly
             ? NzbDrone.Core.MediaFiles.TrackImport.CrescendarrEditionPolicy.PreserveMonitoredEdition

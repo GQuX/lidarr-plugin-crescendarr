@@ -57,7 +57,9 @@ The **Test** button reports whether the host is inert, and why. More than one Cr
 - Albums that allow **any** edition (Lidarr's default) do not need to be locked. Add-only always targets the album's **current** monitored release and never changes the edition or the album's preference.
 - A typed code is accepted once and queues exactly one import. What happened to that import is recorded (`approval-outcomes.json`) and shown in System > Status when it did not complete.
 - An accepted code never acts again: not after a restart, not after re-enabling, and not when the album becomes eligible. If its import was refused before any change, the proposal is shown with a **new** code. Clear the field, wait one cycle, then type the new code.
-- **To revoke:** clear "Approve Add-only (code)", or disable Add-only or Crescendarr. Never edit Crescendarr's JSON state, journals or ledgers by hand. Details: `docs/architecture/addonly-edition-eligibility.md`.
+- **To revoke:** clear "Approve Add-only (code)", or disable Add-only or Crescendarr, at any time **before the import starts**. The settings are re-read immediately before a cycle approves anything and again before an approved import starts. A revoked import changes nothing, and the plan is later shown with a new code. A code left in the field while Crescendarr or Add-only was disabled stays inert after re-enabling until you clear the field.
+- **Once an operation has started it cannot be cancelled from the field.** Disabling Crescendarr or Add-only stops it before its **next** track, never in the middle of one. System > Status keeps showing it; re-enable and run recovery.
+- Never edit Crescendarr's JSON state, journals or ledgers by hand. Details: `docs/architecture/addonly-edition-eligibility.md`.
 
 ## Known limits
 

@@ -212,6 +212,35 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         }
     }
 
+    /// <summary>One stock command as seen in Lidarr's in-memory command list (finished commands stay listed for at least 5 minutes).</summary>
+    public sealed record CommandWindow(string Name, int? AlbumId, IReadOnlyCollection<int> ArtistIds, DateTime? Started, DateTime? Ended);
+
+    public static class ConcurrentRefresh
+    {
+        /// <summary>
+        /// A stock metadata refresh that covers the album and overlaps [from, to]: RefreshAlbum (this album, or all albums),
+        /// RefreshArtist / BulkRefreshArtist (this artist, or all artists). Such a refresh can change the album's monitored
+        /// release, and the native importer's SetMonitored(bound release) would silently set it back, so final equality of the
+        /// monitored release cannot prove that no change happened in between: the overlap itself is the evidence.
+        /// </summary>
+        public static string? Overlap(IEnumerable<CommandWindow> commands, int artistId, int albumId, DateTime from, DateTime to)
+        {
+            foreach (var c in commands)
+            {
+                var covers = c.Name switch
+                {
+                    "RefreshAlbum" => c.AlbumId == null || c.AlbumId == albumId,
+                    "RefreshArtist" or "BulkRefreshArtist" => c.ArtistIds.Count == 0 || c.ArtistIds.Contains(artistId),
+                    _ => false,
+                };
+                if (covers && c.Started is { } started && started <= to && (c.Ended is not { } ended || ended >= from))
+                    return $"a stock metadata refresh ({c.Name}, started {started:O}{(c.Ended is { } e ? ", ended " + e.ToString("O") : ", still running")}) overlapped the add window";
+            }
+
+            return null;
+        }
+    }
+
     /// <summary>The durable verdict on the code currently typed in the settings (shown in System &gt; Status when refused).</summary>
     public sealed record ApprovalVerdict(string Code, string Verdict, string Reason, string? Target);
 
@@ -227,14 +256,82 @@ namespace NzbDrone.Core.Plugins.Crescendarr
         public const string Completed = "Completed";
         public const string RefusedBeforeChange = "RefusedBeforeChange";
         public const string OperationCreated = "OperationCreated";
+        public const string OperationExists = "OperationExists";
         public const string Unknown = "Unknown";
 
-        /// <summary>RefusedBeforeChange only when it is PROVEN that no operation exists for the plan; otherwise never.</summary>
-        public static string Classify(string? importOutcome, bool? operationExists) =>
-            importOutcome == "Completed" ? Completed
-            : operationExists == true ? OperationCreated
-            : operationExists == false ? RefusedBeforeChange
-            : Unknown;
+        /// <summary>
+        /// Classified from what THIS import command did, as the executor tracked it in memory (no storage probe, so an
+        /// unavailable, latched or replaced store can never be read as "no operation"):
+        /// <paramref name="reachedOperation"/>: the command passed the point after which it may write its operation folder;
+        /// <paramref name="ownOperationExists"/>: it was refused because an operation for the SAME plan already exists.
+        /// RefusedBeforeChange therefore means "this command changed nothing": it was refused or failed before it could write
+        /// anything but its own staging copies (released or kept and reported by StagingOwnership). An operation that may
+        /// exist elsewhere (unreadable store) is still protected: its journal refuses any further import of the plan.
+        /// </summary>
+        public static string Classify(string? importOutcome, bool reachedOperation, bool ownOperationExists, bool known = true) =>
+            !known ? Unknown
+            : importOutcome == "Completed" ? Completed
+            : reachedOperation ? OperationCreated
+            : ownOperationExists ? OperationExists
+            : RefusedBeforeChange;
+
+        /// <summary>
+        /// System &gt; Status text for an accepted code whose import did not complete (null for Completed). Each message claims
+        /// only what its outcome proves.
+        /// </summary>
+        public static string? StatusMessage(ApprovalOutcome o) => o.Outcome switch
+        {
+            Completed => null,
+            RefusedBeforeChange => $"Crescendarr Add-only: approval code {o.Code} was accepted, but its import was refused before it changed anything ({o.Reason}). " +
+                "That import changed nothing and the code is used up; it is never acted on again. Clear \"Approve Add-only (code)\": when the proposal " +
+                "is eligible it is shown with a new code.",
+            OperationCreated => $"Crescendarr Add-only: approval code {o.Code} was accepted and its import created an operation that did not complete ({o.Reason}). " +
+                "The operation's journal and recovery own it now: see the operation warning in System > Status and CrescendarrOperatorStatus. " +
+                "The code is used up; no new code is offered for this plan.",
+            OperationExists => $"Crescendarr Add-only: approval code {o.Code} was accepted, but an operation for this plan already exists ({o.Reason}); " +
+                "nothing new was started. Its journal and recovery own it: see System > Status. The code is used up; no new code is offered for this plan.",
+            _ => $"Crescendarr Add-only: approval code {o.Code} was accepted, but the result of its import could not be verified ({o.Reason}). " +
+                "Do not assume nothing changed: check System > Status for an operation that needs an operator and run CrescendarrOperatorStatus. " +
+                "The code is used up; no new code is offered for this plan.",
+        };
+
+        /// <summary>
+        /// Retention: RefusedBeforeChange records are NEVER pruned (each one is a plan's attempt count; losing it would bring
+        /// back an older, used code and leave the plan unapprovable), and there is at most one per manually approved import.
+        /// Every other record is kept for the latest <paramref name="keepOthers"/> only.
+        /// </summary>
+        public static List<ApprovalOutcome> Retain(IEnumerable<ApprovalOutcome> outcomes, int keepOthers = 200)
+        {
+            var list = outcomes.ToList();
+            var others = list.Where(o => o.Outcome != RefusedBeforeChange).ToList();
+            var dropped = new HashSet<ApprovalOutcome>(others.Take(Math.Max(0, others.Count - keepOthers)), ReferenceEqualityComparer.Instance);
+            return list.Where(o => !dropped.Contains(o)).ToList();
+        }
+
+        /// <summary>
+        /// Command admission (fresh settings, read immediately before an approved import starts): the approval is revoked when
+        /// Crescendarr or Add-only was disabled, or the approval field no longer holds the code that approved it.
+        /// </summary>
+        public static string? AdmissionProblem(bool configured, bool enabled, bool addOnly, string? freshCode, string approvedCode)
+        {
+            if (string.IsNullOrEmpty(approvedCode)) return null;   // a direct command (API), not an approval
+            if (!configured || !enabled || !addOnly) return "Crescendarr or Add-only was disabled after the approval; the approved import was revoked before it started";
+            var fresh = (freshCode ?? string.Empty).Trim().ToUpperInvariant();
+            return fresh == approvedCode ? null : "the approval field was cleared or changed after the approval; the approved import was revoked before it started";
+        }
+
+        /// <summary>
+        /// The cycle's approval step uses settings read when the cycle STARTED; immediately before acting they are read again.
+        /// Disabled meanwhile: the captured code is refused (sticky: the field must be cleared and the code typed again).
+        /// Field changed meanwhile: nothing is decided this cycle; the next cycle evaluates the current value.
+        /// </summary>
+        public static (string? Problem, bool RefuseCaptured) CycleProblem(bool configured, bool enabled, bool addOnly, string? freshCode, string capturedCode)
+        {
+            if (!configured || !enabled || !addOnly)
+                return ("Crescendarr or Add-only was disabled during the cycle; nothing was approved. Clear the field and type the code again once enabled", capturedCode.Length > 0);
+            var fresh = (freshCode ?? string.Empty).Trim().ToUpperInvariant();
+            return fresh == capturedCode ? (null, false) : ("the approval field changed during the cycle; the current value is evaluated in the next cycle", false);
+        }
 
         public static int RefusedAttempts(IEnumerable<ApprovalOutcome> outcomes, string planId) =>
             outcomes.Count(o => o.PlanId == planId && o.Outcome == RefusedBeforeChange);
