@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -165,7 +166,15 @@ def run(bin_dir: Path, candidate_dll: Path, seeder: Path, image: str, base: Path
         check(again == "rejected", "a second re-verification is refused (already re-verified)")
 
         # 5. The registry and proposals afterwards.
-        host.command({"name": "CrescendarrCycle", "reason": "m32-after"})
+        # After the container restart stock's blackhole client lists the download again only after its own refresh: cycle (bounded)
+        # until the download is observed, then the registry decision is checked.
+        for attempt in range(10):
+            start = len(host.text())
+            host.command({"name": "CrescendarrCycle", "reason": f"m32-after-{attempt}"})
+            if "CYCLE_SUMMARY observed=1" in host.text()[start:]:
+                break
+            time.sleep(15)
+        note("AFTER_CYCLE " + " | ".join(m for m in host.text()[start:].splitlines() if "CYCLE_DOWNLOAD" in m or "CYCLE_SUMMARY" in m)[:700])
         check(registry_record(lane)["state"] == "Imported", "the download is recorded Imported")
         check(json.loads((writer / "proposals.json").read_text()) == [], "nothing new is proposed for the album")
         check(files_state(lane.library) == library_reviewed, "the cycle changed nothing")
