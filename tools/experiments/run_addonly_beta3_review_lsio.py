@@ -80,7 +80,10 @@ def run(bin_dir: Path, candidate_dll: Path, seeder: Path, image: str, base: Path
     try:
         # 1-2. beta.3, the production shape, one approved import.
         host.start("CRESCENDARR READY")
-        check("0.27.0-addonly-beta.3+a53e9418ebc5" in host.text(), "the published beta.3 runs in the LinuxServer.io container")
+        listed = [p for p in host.api("GET", "system/plugins") if p.get("name") == "lidarr-plugin-crescendarr"]
+        check(sha(folder / "Lidarr.Plugin.Crescendarr.dll") == BETA3_DLL_SHA256 and "WRITER_BUILD_READY" in host.text()
+              and [p.get("installedVersion") for p in listed] == ["0.27.0.0 (addonly-beta.3)"],
+              "the published beta.3 (exact DLL) runs in the LinuxServer.io container, listed as 0.27.0.0 (addonly-beta.3)")
         ready_plan(lane, host)
         addonly_settings(host)
         tag_writing(host, "newFiles", True)
